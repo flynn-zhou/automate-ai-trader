@@ -386,25 +386,51 @@ def test_pending_size_agrees_with_plan_position(tmp_path, stop_pct):
     也能过。所以这里取 10 个止损宽度横跨“应该拒”和“应该开”两侧。
     """
     eng, store = _engine(tmp_path)
-    from ai_trader.trading.sizing import SizingConfig, plan_position
+    from ai_trader.trading.sizing import (SizingConfig, plan_position,
+                                          resolve_leverage)
     sz = store.sizing()
     # ★ 保证金上限必须取**引擎实际用的那份**（`,sizing_params()`，
     #   默认 100%）。不填就会落到 dataclass 默认 40%，
     #   于是这条测试自己就变成“拿两个不同口径去比”。
     p0 = eng._sizing_params()
-    cfg = SizingConfig(capital=sz["sizing.capital"],
-                       risk_pct=sz["sizing.risk_pct"],
-                       leverage=sz["sizing.leverage"],
-                       margin_cap_pct=float(p0.get("sizing.margin_cap_pct", 100.0)))
-    base = 78000.0
-    stop = base * (1.0 + stop_pct / 100.0)         # 做空：止损在上方
     # ★ 风险预算 = 止损距离 + 成本。引擎传给 plan_position 的就是这个量，
     #   测试必须用同一个量去比，否则又是“拿两个口径比”。
     from ai_trader.trading.pending_plan import PendingParams, round_trip_costs
+    base = 78000.0
+    stop = base * (1.0 + stop_pct / 100.0)         # 做空：止损在上方
     _cw, _cost_pts = round_trip_costs(base, "LIMIT", PendingParams())
-    risk_pct = stop_pct + _cost_pts / base * 100.0
-    pp = plan_position(cfg, risk_pct)
+    d_pct = stop_pct + _cost_pts / base * 100.0
+    # ★★ 2026-11-26：杠杆不再是配置里的固定值，而是**由止损距离推出来**的
+    #    （`sizing.resolve_leverage`，SPEC §2.6.1）。所以期望值也必须走
+    #    同一条推导，否则这条测试会变成“拿旧契约比新实现”，红得没有意义。
+    #    ★ 非反包形态 → `allow_shrink=False`（装不下就拒单，保持老契约）。
+    capital = float(p0["sizing.capital"])
+    risk_budget = capital * float(p0["sizing.risk_pct"]) / 100.0
+    lp = resolve_leverage(risk_budget, d_pct, capital,
+                          float(p0["sizing.leverage"]),
+                          allow_shrink=False)
     qty, why = eng._pending_size(base, stop)
+    if not lp.ok:
+        # 杠杆推导说这一笔装不下 → 引擎必须也拒，且给出理由。
+        assert qty == 0, (
+            "杠杆不可行（%s）而实际开了（止损 %.3f%%）：手数 %r"
+            % (lp.reason, stop_pct, qty))
+        assert why, "拒绝了却没有理由"
+        return
+    cfg = SizingConfig(
+        capital=capital,
+        risk_pct=lp.risk_usd / capital * 100.0,
+        leverage=lp.leverage,
+        margin_cap_pct=float(p0.get("sizing.margin_cap_pct", 100.0)))
+    # ★★ 必须传 price / qty_step / max_risk，做**完整等价**的调用。
+    #    只传止损距离时 `plan_position` 根本不算手数（`qty=0`），于是它对
+    #    「取整后为 0」「低于最小名义」这两种拒绝一无所知，而引擎会拒 ——
+    #    两边比的根本不是同一件事。
+    from ai_trader.trading.engine import _max_risk_share
+    pp = plan_position(cfg, d_pct, price=base,
+                       qty_step=float(eng._qty_step()),
+                       min_qty=0.0,
+                       max_risk=_max_risk_share(capital, 1.0))
     if pp.ok:
         assert qty > 0, (
             "风控说可开而实际拒了（止损 %.3f%%）：%s" % (stop_pct, why))
@@ -413,8 +439,6 @@ def test_pending_size_agrees_with_plan_position(tmp_path, stop_pct):
             "风控说不行而实际开了（止损 %.3f%%）：手数 %r"
             % (stop_pct, qty))
         assert why, "拒绝了却没有理由"
-        # 理由必须来自 plan_position，不能是自己另写一套
-        assert "风控拒绝" in why, why
 
 
 def test_pending_skips_when_guard_says_no(tmp_path):

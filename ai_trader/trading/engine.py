@@ -18,7 +18,8 @@ from typing import Any, Optional
 from ..trade_db import TradeDB, ADOPT_REASON, reconcile_orders
 from . import features as feat_mod
 from . import signals as sig_mod
-from .events import (GATE_MARGIN, GATE_SIZING, GATE_UNATTENDED, EntryIntent,
+from .events import (GATE_MARGIN, GATE_SINGLE_POSITION, GATE_SIZING,
+                     GATE_UNATTENDED, EntryIntent,
                      GateResult)
 from .order_router import OrderRouter
 from .risk import RiskState, build_plan, check_risk_state, roll_day
@@ -69,6 +70,23 @@ PENDING_FILL_REASON = "挂单成交"
 #: 与 `PendingOrder.status` 的原生值对齐，不做归一化 —— 归一化会把
 #: 「部分成交」压成「成交」，`_pending_book_fill` 就会按全额落账。
 _FILLED_STATES = ("FILLED", "PARTIALLY_FILLED")
+
+
+def _engulf_kind() -> str:
+    """反包K 的形态名。★ 唯一来源是 `engulf.KIND_ENGULF`，不写字面量。
+
+    ★ 懒 import，理由与 `_risk_scale_for` 完全相同：顶层 import `engulf`
+      会卷进 `pending_plan` → `thesis` 的初始化顺序，制造循环依赖。
+
+    ★ 为什么要这个薄包装：形态名决定**三件事**，都必须跟它走 ——
+        · 手数兜底口径（`_min_qty_for`：单笔 0.03 而不是三档 0.01）
+        · 单仓门是否生效（`_gate_pending_single_position`）
+        · 装不下时压风险还是拒单（`resolve_leverage(allow_shrink=...)`）
+      任一处写死中文字面量，改名就静默失效，而失效方向恰好是
+      「少拦一道 / 手数差三倍」，不会报错。
+    """
+    from . import engulf as _E
+    return _E.KIND_ENGULF
 
 
 def _risk_scale_for(kind: Any) -> float:
@@ -3040,6 +3058,74 @@ class DecisionEngine:
             return bool(self._pending_dry)
         return bool(getattr(self.tcfg, "pending_dry_run", True))
 
+    async def _pending_cancel_on_conflict(self) -> int:
+        """已有持仓时，撤掉还没成交的**反包K** 挂单。返回撤掉几张。
+
+        ★ 为什么需要它（SPEC §2.7 方案A，用户 2026-11-26 选定）：
+
+          三条形态是"多张预期并存"的设计，反包K 是"单仓"。若三引线先成交、
+          反包K 的限价单还挂在交易所上，那张单之后照样可能成交 —— 于是
+          同一时刻有两笔仓，而 `sizing.risk_pct` 只保证"每张单"的风险预算，
+          总敞口会翻倍。`_gate_pending_single_position` 只能拦住**新**的下单，
+          拦不住**已经挂出去**的单，所以这里必须主动撤。
+
+        ★ 只撤反包K：
+          撤别的形态等于改变它们的策略语义（它们本来就允许多单并存）。
+
+        ★ 撤单是安全动作：撤的是**未成交**的挂单，不可能亏钱；
+          撤不掉最多是留着，`_gate_pending_single_position` 仍会拦住
+          后续更危险的加仓。所以这里失败只记日志，不抛。
+
+        ★ 判据用 `working_orders`（交易所侧真实挂单）还是 state？
+          用 state：`ARMED`（已挂出、未成交）就是要撤的那一批。
+          `EXPECTED` 还没挂出去，交给单仓门拦即可，不必造 cancel 动作
+          （造了会撤一张不存在的单，日志里全是噪音）。
+        """
+        from . import pending_thesis_store as _PTS
+        from . import thesis as _T
+
+        pos = getattr(self, "pos", None) or {}
+        adop = getattr(self, "adopted_pos", None) or {}
+        if abs(float(pos.get("qty") or 0.0)) <= 0 \
+                and abs(float(adop.get("qty") or 0.0)) <= 0:
+            return 0                      # 空仓：没有冲突
+
+        try:
+            rows = self.pending.live(limit=200)
+        except Exception:
+            logger.warning("[挂单] 冲突撤单读不到 live 列表", exc_info=True)
+            return 0
+        kind_now = _engulf_kind()
+        n = 0
+        for row in rows or ():
+            try:
+                th = _PTS.thesis_of(row)
+                if str(getattr(th, "kind", "") or "") != kind_now:
+                    continue
+                if str(row.get("state") or "") != _T.ARMED:
+                    continue
+                tid = str(row.get("thesis_id") or "")
+                if not tid:
+                    continue
+                # 推一条 cancel 动作，由同一轮的 `_apply_pending_action` 执行。
+                # bar_ts 用 0：撤单与"哪根 K"无关，且 0 不会和状态机的
+                # 推进游标冲突（那是成交判据用的）。
+                self.pending.put_action(
+                    thesis_id=tid, kind="cancel",
+                    state_after=_T.CANCELLED, bar_ts=0, price=0.0,
+                    payload={"reason": "conflict_with_position"})
+                n += 1
+                logger.warning("[挂单] %s 反包K 挂单与已有持仓冲突，撤销", tid)
+            except Exception as e:
+                logger.error("[挂单] 冲突撤单处理 %r 失败：%s", row, e)
+        if n:
+            try:
+                self.db.log_risk("pending_cancel_on_conflict",
+                                 "已撤 %d 张反包K 挂单（已有持仓）" % n)
+            except Exception:
+                pass
+        return n
+
     def _pending_harvest(self, b15, b5=None) -> None:
         """从计划源采集**当前这一根 K** 上新生的计划。
 
@@ -4037,6 +4123,20 @@ class DecisionEngine:
         #   现在唯一的调用点在 `_step` 里（3 秒粒度、与策略无关），
         #   这里只保留"有没有人工仓"这个事实用于压制新挂单。
         _adopted = self._is_adopted()
+
+        # ★★ 冲突撤单：已有持仓 → 把还没成交的反包K 挂单撤掉（SPEC §2.7 方案A）。
+        #
+        #    必须放在 `_pending_harvest` **之前**：撤单会产生新的 cancel 动作，
+        #    同一轮就能被下面的 `rows` 循环推进掉；放之后就要等下一根 5m，
+        #    而反包单是限价单，多挂 5 分钟就可能成交成第二笔仓。
+        try:
+            await self._pending_cancel_on_conflict()
+        except Exception as e:
+            logger.error("[挂单] 冲突撤单失败：%s", e, exc_info=True)
+            try:
+                self.db.log_risk("pending_conflict_cancel_error", str(e)[:220])
+            except Exception:
+                pass
 
         # ★ 先采集新计划，再取 live 列表：
         #   采集出来的新计划应该在**同一根 K** 被推进一步，
@@ -5066,7 +5166,9 @@ class DecisionEngine:
     def _pending_size(self, entry: float, stop: float,
                       order_type: str = "",
                       risk_scale: float = 1.0,
-                      min_qty: float = 0.0) -> Tuple[float, str]:
+                      min_qty: float = 0.0,
+                      out: Optional[Dict[str, Any]] = None
+                      ) -> Tuple[float, str]:
         """按**项目已定的仓位口径**算一笔挂单的手数。返回 ``(qty, 拒绝理由)``。
 
         Args:
@@ -5153,7 +5255,7 @@ class DecisionEngine:
             return 0.0, "仓位参数不可用（读不到 Web 配置），拒绝开仓"
 
         try:
-            from .sizing import SizingConfig, plan_position
+            from .sizing import SizingConfig, plan_position, resolve_leverage
             # ★★ `risk_scale` 必须缩**风险预算**（`risk_pct`），
             #    绝不能去改传给 `plan_position()` 的止损距离。
             #
@@ -5170,14 +5272,67 @@ class DecisionEngine:
             #      正解是「风险小 3 倍，止损还是那个止损」—— 改 `risk_pct`。
             #
             #    系数 1.0 时 `risk_pct` 原样不变，行为与改前逐字一致。
+            capital = float(params["sizing.capital"])
+            _margin_cap_pct = float(
+                params.get("sizing.margin_cap_pct", 100.0))
+            lev_cap = float(params["sizing.leverage"])
+            # ★★ 只有反包K 允许「装不下就压风险」（用户 2026-11-26 裁决，
+            #    方案甲-2）。原有三条形态必须保持老契约「风险恰好用满 R，
+            #    装不下就拒单」—— 否则 `qty × (止损+成本) = R` 这条被测试
+            #    钉死的不变式会破（实测 2U 被压成 0.94U）。
+            #
+            #    kind 从 `out` 里取：`_gate_pending_size` 在调用前把
+            #    `intent.meta["kind"]` 写进了 ctx —— 那是闸门之间传数据的
+            #    唯一通道（ctx 的设计用途就是它）。从 `thesis_id` 解析是
+            #    错的做法：拼接字符串，改命名格式就静默失效。
+            _allow_shrink = (str((out or {}).get("kind") or "") ==
+                             _engulf_kind())
+            # 这一笔的风险预算（U）= 本金 x 风险% x 档位系数。
+            # 用户口径是「最多损失 20U」，所以它同时是**上限**。
+            # ★★ 风险预算按**形态**选键，不用一刀切。
+            #
+            #    `sizing.risk_pct` 是共用键（三引线/倒V/EMA 拒绝 都在实盘用它）。
+            #    反包K 要 20U 而老形态要 8U —— 共用一个键就必然互相改：
+            #    实测把共用键从 8.0 抬到 20.0，老形态在 0.5% 止损带仓位
+            #    放大 1.90 倍、0.3% 带由能开变拒单。所以反包K 走独立键
+            #    `sizing.risk_pct_engulf`，0/缺省 = 回落共用键（行为逐字不变）。
+            _risk_pct = float(params["sizing.risk_pct"])
+            if _allow_shrink:
+                _own = float(params.get("sizing.risk_pct_engulf") or 0.0)
+                if _own > 0:
+                    _risk_pct = _own
+            _risk_budget = capital * _risk_pct / 100.0 * _scale
+            # ★★ 杠杆由**止损距离**推出来，不是配置里的固定值。
+            #
+            #    用户 2026-11-26：「杠杆是结果不是前提…先算出止损位」。
+            #    同一个风险预算下，止损越窄 → 名义仓位越大 → 需要越高杠杆。
+            #    固定 22 倍只对「止损 >= 0.36%」成立，窄止损时保证金装不下。
+            #
+            #    裁决见 `sizing.resolve_leverage()`：
+            #      杠杆 = min(配置上限, 安全上限)
+            #      风险 = min(预算, 装得下的量)   ← 装不下就压风险，不拒单
+            lp = resolve_leverage(_risk_budget, risk_frac * 100.0,
+                                  capital, lev_cap,
+                                  allow_shrink=_allow_shrink)
+            if not lp.ok:
+                return 0.0, "杠杆不可行：%s" % (lp.reason or "参数非法")
+            if lp.risk_capped:
+                # ★ 风险被压小必须留痕：否则「单笔最多亏 20U」在窄止损上
+                #   会静默变成 11U，看日志的人只会以为赚得比预期少。
+                logger.info("[杠杆] %s（本金 %.1fU，上限 %g 倍）",
+                            lp.reason, capital, lev_cap)
+            # 把**实际采用**的风险折回 risk_pct，让 plan_position 全链路
+            # （定仓 / 红线 / 保证金复查）都用同一个数。
+            _eff_risk_pct = (lp.risk_usd / capital * 100.0) if capital else 0.0
             cfg = SizingConfig(
-                capital=float(params["sizing.capital"]),
-                risk_pct=float(params["sizing.risk_pct"]) * _scale,
-                leverage=float(params["sizing.leverage"]),
+                capital=capital,
+                risk_pct=_eff_risk_pct,
+                # ★ 杠杆也是这一笔的实际值，不是配置值。
+                #   `derive()` 用推爆仓距离、`plan_position` 用推保证金 ——
+                #   两处都必须看到真实杠杆，否则安全检查会按错的杠杆判。
+                leverage=lp.leverage,
                 # 保证金上限：与守卫同一份（默认 100% = 不额外截断）。
-                # 注意这不是“放宽”—— 它只在**风险定仓**路径上生效，
-                # 真正限制仓位的仍然是 R/止损%。
-                margin_cap_pct=float(params.get("sizing.margin_cap_pct", 100.0)))
+                margin_cap_pct=_margin_cap_pct)
             # ★ 传入的是**含成本**的风险距离 —— 这才是真正会亏的那个量。
             #   计划层已把止损往里让出成本（d_max - cost），
             #   所以 risk_frac ≈ d_max，正好贴着爆仓安全上限，不会超。
@@ -5196,6 +5351,14 @@ class DecisionEngine:
                                    float(cfg.capital), _scale))
         except Exception as e:
             return 0.0, "仓位参数不可用：%s" % str(e)[:120]
+        # ★ 杠杆必须被看到：`_gate_pending_margin` 要用它算保证金，
+        #   `_place_pending_order` 要按它去交易所设杠杆（否则 55 倍下
+        #   宽止损会先爆仓后止损）。`out` 由调用方传同一个 ctx 进来。
+        if out is not None:
+            out["leverage"] = float(lp.leverage)
+            out["risk_usd"] = float(lp.risk_usd)
+            out["leverage_reason"] = str(lp.reason or "")
+            out["stop_pct"] = float(risk_frac * 100.0)
 
         # ★★ 兜底使实际风险超过设定 R 时，必须**留下痕迹**。
         #
@@ -5301,7 +5464,12 @@ class DecisionEngine:
                 getattr(thesis_obj, "kind", "")),
                 "min_qty": _min_qty_for(
                     getattr(thesis_obj, "kind", ""),
-                    _capital_or_zero(self))},
+                    _capital_or_zero(self)),
+                # ★ 形态名必须带下去：`_gate_pending_single_position` 要按
+                #   kind 判断「单仓门只对反包K 生效」。从 `thesis_id` 里解析
+                #   是最糟的做法 —— 那是拼接字符串，改命名格式就静默失效，
+                #   而失效方向恰好是「少拦了一道」，不会报错。
+                "kind": str(getattr(thesis_obj, "kind", "") or "")},
         )
         # ctx 只承载"闸门之间要传递的数据"（手数），不放任何交易状态。
         ctx = {"qty": 0.0, "size_why": ""}
@@ -5347,7 +5515,9 @@ class DecisionEngine:
         缓存反而会让"配置改了但链还是旧的"这种问题重新出现）。
         """
         return OrderRouter(
-            gates=[self._gate_pending_unattended, self._gate_pending_size,
+            gates=[self._gate_pending_unattended,
+                   self._gate_pending_single_position,
+                   self._gate_pending_size,
                    self._gate_pending_margin],
             placer=self._place_pending_order)
 
@@ -5369,16 +5539,69 @@ class DecisionEngine:
                    key="pending_blocked_by_guard", min_gap_s=3600)
         return GateResult(gate=GATE_UNATTENDED, ok=False, detail=str(g_why or ""))
 
+    async def _gate_pending_single_position(self, intent, ctx):
+        """单仓门：**已有持仓时不许再开反包K**（SPEC §2.7 方案A）。
+
+        ★ 只对 `engulf.KIND_ENGULF` 生效，其它形态行为逐字不变。
+
+          为什么不能一刀切：原有三条形态的设计就是**多张预期并存**
+          （三引线/倒V/EMA 拒绝各自独立触发），它们共享一个持仓槽是靠
+          `guard.can_open()` 里的持仓一致性检查，而不是"有仓就不挂"。
+          把单仓门套到它们头上等于改策略，不是修 bug。
+
+          为什么要这道门：反包K 是**反转族**、单档、满风险口径
+          （`risk_scale=1.0`），同一时刻挂两张就等于双倍风险暴露，
+          而 `sizing.risk_pct` 只保证"每张单"的风险预算。
+
+        ★ 为什么放在**闸门**而不是采集阶段：
+          采集阶段拦，会让「三引线先成交、反包随后才被采集」这种时序
+          完全绕过检查 —— 因为那时仓已经开了，但反包计划还没生出来。
+          门必须在**执行那一刻**判。
+
+        `self.pos`（系统仓）和 `self.adopted_pos`（接管的人工仓）
+        都算"有仓"：人工仓同样占用保证金和风险预算。
+        """
+        from . import engulf as _E
+        kind = str((intent.meta or {}).get("kind", "") or "").strip()
+        if kind != _E.KIND_ENGULF:
+            return None                      # 非反包：这道门不管
+        held = []
+        # ★ 一律用 getattr 读：闸门会被单独调用（测试里的假引擎、以及
+        #   未来的别的策略入口），不该因为缺少某个槽位就抛 AttributeError
+        #   —— 抛了就变成「因为门本身崩了所以放行/拒单」，是最坏的一种。
+        pos = getattr(self, "pos", None) or {}
+        if abs(float(pos.get("qty") or 0.0)) > 0:
+            held.append("系统仓 %.6f" % abs(float(pos.get("qty") or 0.0)))
+        adop = getattr(self, "adopted_pos", None) or {}
+        if abs(float(adop.get("qty") or 0.0)) > 0:
+            held.append("接管仓 %.6f" % abs(float(adop.get("qty") or 0.0)))
+        if not held:
+            return None
+        detail = "已有持仓（%s），反包K 同一时刻只允许一笔" % "、".join(held)
+        logger.warning("[挂单] %s 被单仓门拦下：%s", intent.thesis_id, detail)
+        self.db.log_risk("pending_blocked_single_position",
+                         "%s: %s" % (intent.thesis_id, detail[:180]))
+        # ★ 节流：持仓会持续一段时间，每根 K 都推一条等于把手机频道静音。
+        self._push("【拒单】已有持仓", "%s\n%s" % (intent.thesis_id, detail),
+                   key="pending_blocked_single_position", min_gap_s=3600)
+        return GateResult(gate=GATE_SINGLE_POSITION, ok=False, detail=detail)
+
     async def _gate_pending_size(self, intent, ctx) -> Optional[GateResult]:
         """仓位闸：手数由 `_pending_size()` 唯一决定，这里只搬运结论。"""
         # ★ 风险系数与手数兜底都从 intent.meta 取（由 `_pending_place` 按
         #   kind 与本金写入）。缺省 1.0 / 0.0 = 与改前行为一致。
         _meta = intent.meta or {}
+        # ★ 形态名必须**先**写进 ctx：`_pending_size` 靠它判断这一笔
+        #   能不能「装不下就压风险」（只有反包K 允许，见那里的长注释）。
+        ctx["kind"] = str(_meta.get("kind", "") or "")
         qty, why = self._pending_size(
             intent.entry, intent.stop,
             str(intent.order_type or "").upper(),
             risk_scale=float(_meta.get("risk_scale", 1.0)),
-            min_qty=float(_meta.get("min_qty", 0.0) or 0.0))
+            min_qty=float(_meta.get("min_qty", 0.0) or 0.0),
+            # ★ 把这一笔的杠杆/实际风险带回 ctx：保证金闸要用真实杠杆算
+            #   「需要多少保证金」，下单时还要按它去交易所设杠杆。
+            out=ctx)
         if qty <= 0:
             logger.warning("[挂单] %s 计划不可行，本次不挂单：%s",
                            intent.thesis_id, why)
@@ -5432,7 +5655,8 @@ class DecisionEngine:
             return GateResult(gate=GATE_MARGIN, ok=True,
                               detail="执行器不支持查可用保证金，跳过")
 
-        need = self._pending_need_margin(ctx.get("qty"), intent.entry)
+        need = self._pending_need_margin(ctx.get("qty"), intent.entry,
+                                         ctx.get("leverage"))
         if need <= 0:
             # 算不出需要多少，就不该用这个数去拦单 —— 但也不能默认放行。
             return GateResult(gate=GATE_MARGIN, ok=False,
@@ -5487,13 +5711,20 @@ class DecisionEngine:
                    key="pending_margin_short", min_gap_s=3600)
         return GateResult(gate=GATE_MARGIN, ok=False, detail=why)
 
-    def _pending_need_margin(self, qty, entry) -> float:
+    def _pending_need_margin(self, qty, entry, leverage=None) -> float:
         """这张单需要多少保证金 = 名义 ÷ 杠杆。
 
-        ★ 杠杆取 `_sizing_params()["sizing.leverage"]` —— 与
-          `_pending_size()` 算仓位时用的**同一个来源**。
-          另取一个"交易所实际杠杆"会造出两个真相：算仓位用 22 倍、
-          查保证金用别的倍数，于是"算出来能开"和"实际开不了"永远对不上。
+        ★ 杠杆取**这一笔的实际杠杆**（由止损距离推出来的），与
+          `_pending_size()` 定仓时用的是**同一个来源**。
+
+        ★★ 为什么必须能传进来（不能只读配置）：杠杆现在是
+          `min(配置上限, 止损距离推出来的安全上限)`，逐笔不同
+          （反包实测 20.8~55 倍）。拿配置上限 55 去算一笔实际只用
+          22.9 倍的单，算出的保证金会**偏小一半**，于是"够不够"
+          判错方向，实盘被交易所按 -2019 拒掉。
+
+        `leverage` 缺省（None）时退回旧行为读配置值 —— 纸面执行器与
+        旧调用点行为逐字不变。
         """
         try:
             q = float(qty or 0.0)
@@ -5502,11 +5733,16 @@ class DecisionEngine:
             return 0.0
         if q <= 0 or px <= 0:
             return 0.0
-        params = self._sizing_params() or {}
         try:
-            lev = float(params.get("sizing.leverage", 0) or 0)
+            lev = float(leverage or 0.0)
         except (TypeError, ValueError):
             lev = 0.0
+        if lev <= 0:
+            params = self._sizing_params() or {}
+            try:
+                lev = float(params.get("sizing.leverage", 0) or 0)
+            except (TypeError, ValueError):
+                lev = 0.0
         if lev <= 0:
             return 0.0
         return q * px / lev
@@ -5594,6 +5830,35 @@ class DecisionEngine:
         qty = float(ctx.get("qty") or 0.0)
         side = str(intent.side or "").upper()
         otype = str(intent.order_type or "LIMIT").upper()
+        # ★★ 按**这一笔**的杠杆去交易所设一次，再下单。
+        #
+        #    杠杆现在是「由止损距离推出来的」（见 `_pending_size`），逐笔
+        #    不同（反包实测 20.8~55 倍）。交易所侧的杠杆决定**爆仓距离**：
+        #
+        #        liq_dist = (1/L − mmr) × 100%
+        #
+        #    如果账户停在 55 倍（启动时 main.py 设的），而这一笔的止损是
+        #    1.547%（三引线实测），liq_dist 只有 1.318% —— **爆仓早于止损**，
+        #    止损单永远不会被触发，仓位先被强平。所以必须逐笔设。
+        #
+        #    ★ 只对 live 执行器生效（纸面没有「交易所杠杆」这个概念）。
+        #      设失败**不中止下单**：这一笔在此之前已经通过 `resolve_leverage`
+        #      的安全判定（`liq_dist >= 2.5 × 止损`），账户杠杆即便停在配置
+        #      上限也仍然安全 —— 降级为记一笔风险事件，不制造新的拒单源。
+        lev = float(ctx.get("leverage") or 0.0)
+        setter = getattr(self.ex, "set_leverage", None)
+        if lev > 1.0 and setter is not None:
+            try:
+                await setter(lev)
+                logger.info("[挂单] %s 已把交易所杠杆设为 %.1f 倍"
+                            "（止损 %.3f%%，安全上限见 sizing）",
+                            tid, lev, float(ctx.get("stop_pct") or 0.0))
+            except Exception as e:
+                logger.error("[挂单] %s 设杠杆 %.1f 倍失败，按原杠杆继续：%s",
+                             tid, lev, str(e)[:160])
+                self.db.log_risk(
+                    "pending_set_leverage_failed",
+                    "%s: lev=%.1f %s" % (tid, lev, str(e)[:180]))
         # 下单接口认 buy/sell，不认 long/short —— 这里转一次，别把口径带下去。
         api_side = "BUY" if side == "LONG" else "SELL"
         order, err = await self.ex.place_order(
@@ -5932,6 +6197,11 @@ class DecisionEngine:
         snap = {
             "sizing.capital": float(getattr(self.tcfg, "paper_balance", 0.0) or 0.0),
             "sizing.risk_pct": float(getattr(self.tcfg, "risk_pct", 0.0) or 0.0),
+            # ★ 反包K 专属风险%（0 = 未设置 → 回落共用键）。
+            #   `getattr` 而不是直接取：`TradingCfg` 是用户可替换的配置对象，
+            #   缺这个字段的旧配置必须退化成"沿用共用键"，不能抛。
+            "sizing.risk_pct_engulf": float(
+                getattr(self.tcfg, "risk_pct_engulf", 0.0) or 0.0),
             "sizing.leverage": float(getattr(self.tcfg, "max_leverage", 0.0) or 0.0),
             # 保证金上限没有对应的 TradingCfg 字段，配置页也不暴露它，
             # 默认 100% = 不额外截断。

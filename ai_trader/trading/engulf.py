@@ -1,62 +1,88 @@
 # -*- coding: utf-8 -*-
-"""实体反包三档限价策略（15m）—— 独立于原有「窗口闸」三条形态。
+"""15m反包K（单档限价）—— 独立于原有「窗口闸」三条形态。
 
-★ 策略名（用户 2026-11-26 定）：**15m反包K**（`KIND_ENGULF`）。
-  下面正文里的「实体反包」是形态描述，名字以 `KIND_ENGULF` 为准。
+★ 策略名：**15m反包K**（`KIND_ENGULF`）。规格见
+  `docs/SPEC-15m反包K策略.md`；本模块是它的唯一实现。
 
 这是什么
 --------
 
-用户 2026-11-25/26 口径：15m 上出现**实体反包**（前一根阴、当根阳，且当根
-实体**包住**前一根实体）时，把仓位分成三份挂限价单吃回调：
+15m 上出现**实体反包**（前一根阴、当根阳，且当根实体**包住**前一根实体），
+并且满足三道背景/强度闸时，挂**一张**限价单吃回调：
 
-    第一份  实体 80% 位置   目标 1R
-    第二份  实体 50% 位置   目标 2R
-    第三份  实体 30% 位置   目标 3R
-    止损    反包K 最低点 - 1tick（三档共用）
-    1R      = 反包K 收盘 - 最低点
+    入场   实体 90% 位置（= 开盘 + 0.9 × 实体）
+    止损   反包K 最低点 − 1 tick
+    止盈   入场 + 0.6 × **振幅**（振幅 = 最高 − 最低）
+    1R     系统口径 = 入场 − 止损（真实亏钱距离）
+    R      用户口径 = **振幅**（止盈基数的单位）
 
-每份**各自独立出场**：第一份 1R 平、第二份 2R 平、第三份 3R 平。
-（早期版本让三档共用「1R 平一半、2R 全平」，第三份在 2R 就被砍掉，
- 用户当面指出这是实现错位 —— 见下方「回测证据」第二行。）
+★ 止盈基数是**振幅**，不是「收盘 − 最低」。
+  这是 2026-11-26 用户当面纠正的口径错位：
 
-为什么要两个过滤器
-------------------
+    「止盈1R的R不是止损距离啊，是最低点到最高点！反包K振幅300点…
+      你不能因为我们在更好的位置买到了，就缩短止盈距离」
 
-反包形态本身**毛期望为正、净期望为负**，死因是手续费：
+  旧实现用 `r1 = c - l`（收盘−最低），中位只有 138 点，而振幅中位 178 点 ——
+  目标一直被定近了约 22%。已改为 `amp = h - l`。
 
-    15m  均1R 188.6 点  费/1R 0.263R  →  总R净 -112.60
-    1h   均1R 382.8 点  费/1R 0.129R  →  总R净  -10.12
-    4h   均1R 735.8 点  费/1R 0.068R  →  总R净   +4.35
+三道闸分别解决什么问题
+----------------------
 
-毛 R 基本持平（+40 / +3 / +7），费/1R 单调下降，净值随之翻正。
-**形态的原始优势一直在，是手续费把它磨掉的。**
+毛期望为正、净期望为负，死因是手续费。三个改动按贡献排序：
 
-用户明确「不想换 1h，先测 15m」，所以在 15m 上把「1R 太小、费用占比太高」
-的样本直接过滤掉：
+① **背景闸（G3）**：价格必须在 `ema50@15m` **之上 ≥ 0.6%**。
+   这是本轮最大单项收益。用户最初的假设是「只在下跌趋势里做上涨反包」，
+   数据**否决**了它（下跌趋势毛值 −0.057R，反而更差），真结构是
+   「价格站在中期均线之上」——距 ema50 分档是单调的：
 
-① **手续费倍数**：``1R >= MIN_R_COST_MULT x 价格 x ROUND_TRIP_FEE``。
-   这是决定性杠杆 —— 30 天窗口下「最小风险门槛」从 0x 扫到 10x 费，
-   净值单调从 -87.46R 爬到 +2.79R（12 个独立配置的一致梯度）。
+       < −1.0%  毛 −0.035R      −0.3~+0.3%（贴均线）毛 −0.142R  ← 最差
+       +0.3~+1.0% 毛 +0.069R     > +1.0%           毛 +0.224R
 
-② **波动率近期性**：近 20 根振幅的头部 10% 必须落在**最近 10 根**内。
-   含义：波动率刚刚扩张过，不是在 15 根之前（那时反包已经过期了）。
-   用户原话：「没有波动率的时候或者波动率太远了就都不用这个策略」。
+② **收盘强度闸（G4）**：`上影 ≤ 0.20 × 振幅`，即收盘价必须落在
+   这根K最上面的 20%。**这是唯一有强区分力的形态特征**，且与波动率无关：
 
-回测证据（202 天真实 15m K 库，`tools/bt_engulf4.py`）
-------------------------------------------------------
+       特征                    大亏组中位   盈利组中位
+       上影占振幅              0.238       0.145     ← 最强
+       实体占振幅              0.580       0.664
+       近20根区间高度          1467        1412      ← 无区分力
+       距 ema50（%）           0.871       0.881     ← 无区分力
 
-    只做多 · 止损不放宽 · 风险>=6x费 · 波动率过滤
-    202 天  130 笔  胜率 54%  毛 +0.190R/笔  费 -0.104R/笔  净 +0.086R/笔
+   含义：反包K 冲到高点却收不回去 = 大亏来源。波动率完全不含这个信息。
 
-★ 必须知道的三个限制（写在这里，防止后来者把它当成"已证明赚钱"）：
+③ **振幅下限（G2）**：`振幅 ≥ 180 点`。同时满足可行性 ——
+   止损距离中位 0.364%，刚好越过 0.200% 的保证金可行性下限。
 
-  1. 优势**集中在最近 30 天**（+0.239R/笔）；前 172 天只有 +0.030R，几乎打平。
-     这是**特定行情策略**（下跌反弹），不是全天候策略。
-  2. 130 笔样本的均 R 标准误差约 ±0.09R，**+0.086 的置信区间跨过 0**。
-     准确表述是「没有被证伪」，不是「已证明有正期望」。
-  3. 「止损放宽 30%」那个变体在 202 天样本外是 **-0.011**（前 172 天 -0.103），
-     属于追最近行情，**已否决**。不要因为"放宽止损能降费/R"就重新引入。
+回测证据（本地 183.9 天 15m K 库，`tools/_final_local.py`）
+----------------------------------------------------------
+
+    形态+背景过滤后候选 119 根（0.65 根/天）
+    通过全部闸并成交     64 笔（0.35 笔/天）
+    胜率 84.4%   单笔净 +0.311R ± 0.084   大亏(<−0.8R) 16%
+    前半段 +0.274R / 后半段 +0.330R
+    含成本：滑点 2bp −0.009R，资金费 −0.001R
+
+★ 必须知道的四个限制（写在这里，防止后来者把它当成"已证明赚钱"）：
+
+  1. **三个参数都是尖峰**：入场 0.9（0.85→+0.302 / 0.95→+0.149）、
+     上影 0.20（0.15→+0.267 / 0.25→+0.168）、止盈 0.6（0.5→+0.236 /
+     0.7→+0.161）。邻域都明显劣化 → 有数据窥探成分。
+  2. **样本小**：n=64，其中 10 笔大亏。去掉最好的 2 笔数字会明显变化。
+     服务器 202 天数据里 11-08 之后那 18 天**尚未验证**。
+  3. **高胜率很脆弱**：84.4% 建立在「限价单精确成交在 o+0.9×body」和
+     「限价止盈精确成交」两个回测假设上。实盘成交率不足则胜率会崩。
+  4. **最坏单笔 −1.72R**（跳空穿越止损单）。任何结构都改不了它，
+     只有交易所侧 STOP_MARKET + 控制单笔风险能兜。
+
+被数据否决、**不要重新引入**的四个想法
+--------------------------------------
+
+  · 「振幅 × 2 止盈」：净 −0.194R。倍数越大胜率越低、大亏越多。
+  · 「按近期波动率差异化 R 倍数」：点数相关 +0.172 但 R 倍数相关只有 +0.049
+    —— 振幅本身就是波动率度量，再乘一次是重复计算。
+  · 「移动保本止损」：期望 +0.094→+0.040，且**挡不住最坏情况**
+    （最差恒为 −1.72R，跳空直接越过保本单位）。
+  · 「分批止盈留仓博 2R+」：全部劣于全仓一次平掉（−0.006 ~ −0.149R）。
+    能走到 2×振幅的只有 9.9%，养不起留仓。
 
 为什么单独一个模块、而不是加进 `pending_plan.detect_all`
 -------------------------------------------------------
@@ -68,7 +94,9 @@
 所以这里独立实现，在 `plan_source.plans()` 里**追加**在 `detect_all` 之后。
 对已上线的 VOL-1 三条形态**零改动、零回归**。
 
-一条信号产出**三条** Plan（三档），它们靠 `plan_key` 里的 `order_price` 区分。
+★ 单档意味着一条信号产出**一条** Plan（旧版是三档三条）。
+  `RISK_SCALE = 1/len(TRANCHE_LEVELS) = 1.0`，引擎按它反推档数 → 手数兜底
+  自动走「单笔」口径（0.03/100U），不需要给引擎加分支。
 """
 from __future__ import annotations
 
@@ -79,37 +107,57 @@ from . import thesis as T
 
 #: 形态名。**不要**加「下跌/上涨」前缀 —— 它是纯价格形态，与背景方向无关；
 #: 加上前缀会被 `_variant_name` 当成镜像版改名，统计表会分不清。
-#:
-#: ★ 2026-11-26 用户定名：**15m反包K**（原名「实体反包三档限价单」）。
-#:   「15m」写进名字里是有信息量的：这条形态跑在 15m 上（`BAR_SPACE`），
-#:   而 1h/4h 的费/1R 完全不同 —— 见模块 docstring 的三行回测证据。
-#:   名字里不带周期的话，其实盘成交和回测样本很容易被当成同一口径。
-#:
-#: ★ 改名是**纯字符串**，所有引用都走这个常量（全仓无硬编码），
-#:   生产库改名时 0 条反包历史行，所以不存在统计分裂、也不需要迁移。
 KIND_ENGULF = "15m反包K"
 
-#: 三档入场位置（反包K 实体的百分比）与各自的目标 R 倍数。
-#: ★ 两个元组必须等长，`_check_tranches` 会在 import 时校验。
-TRANCHE_LEVELS: Tuple[float, ...] = (0.8, 0.5, 0.3)
-TRANCHE_TARGETS: Tuple[float, ...] = (1.0, 2.0, 3.0)
-
-#: 每档承担的风险占比。三档同时挂出 → 合计 1R。
+# ---------------------------------------------------------------- 核心参数
+#: 入场位置：实体的 90%。★ 数据最优（0.85→+0.302R，0.95→+0.149R）。
 #:
-#: ★★ 这是**生产安全红线**：引擎的 `_pending_size` 默认让每一张单承担
-#:    全额风险（`risk_pct`=10.10%）。三档不做分摊就是 30.30%，
-#:    一次反包打掉三分之一本金。见 `RISK_SCALE` 在计划证据里的传递。
+#: 0.9 = 要求价格从收盘小幅回抽约 0.1×实体 才成交。比 0.8 档更靠近收盘价，
+#: 成交率更高（117/119 → 119/119 候选），且是唯一三段切分全正的入场位。
+ENTRY_BODY_RATIO = 0.90
+
+#: 止盈倍数：**以振幅为单位**。0.6×振幅 在真实 R 口径下约 0.71R。
+TARGET_AMP_MULTIPLE = 0.60
+
+#: 单档。保留 `TRANCHE_*` 元组结构，让引擎的「档数 = 1/risk_scale」自动成立。
+TRANCHE_LEVELS: Tuple[float, ...] = (ENTRY_BODY_RATIO,)
+TRANCHE_TARGETS: Tuple[float, ...] = (TARGET_AMP_MULTIPLE,)
+
+#: 每档承担的风险占比。单档 → 1.0（不再摊分）。
 RISK_SCALE = 1.0 / float(len(TRANCHE_LEVELS))
 
-#: 1R 至少要等于几倍往返手续费。这是决定性过滤器，见模块 docstring。
+#: G2 振幅下限（点）。同时满足保证金可行性（止损中位 0.364% > 0.200% 下限）。
+MIN_AMPLITUDE_PTS = 180.0
+
+#: G4 收盘强度：上影占振幅的上限。★ 本轮核心发现，见模块 docstring。
+MAX_UP_SHADOW = 0.20
+
+#: G5 可选：反包K振幅 ÷ 被包线振幅的上限。
+#: 数据支持 `1.5`（净 +0.246R，三段全正，大亏 23%）—— 对应客户最早的
+#: 「振幅不能超过被包线的 50%」直觉。但会把 n 从 64 降到约 45，
+#: 所以**默认关闭**，等做多版本跑稳后再评估。
+MAX_AMP_RATIO: Optional[float] = None
+
+#: G3 背景线：`ema50@15m`（唯一来源是 thesis 的常量，不在这里写字面量）。
+REGIME_LINE_KEY: str = T.TREND_SLOW_KEY
+
+#: G3 阈值：上一根收盘价必须在 ema50 之上这么多 %。
+REGIME_MIN_DISTANCE_PCT = 0.6
+
+#: 1R 至少要等于几倍往返手续费。
 MIN_R_COST_MULT = 6.0
 
-#: 往返手续费率：入场限价 maker 0.02% + 出场 taker 0.05%。
-#: ★ 与 `tools/bt_engulf4.py` 的 FEE_RT 必须**同值**，否则回测与实盘脱节。
-ROUND_TRIP_FEE = 0.0002 + 0.0005
+#: 往返手续费率：入场限价 maker 0.02% + 出场**限价** maker 0.02%。
+#:
+#: ★ 这是本策略**预期路径**的费率（止盈走限价单）。
+#:   止损被打时出场是 taker（往返 0.0007），那一笔会更贵 ——
+#:   回测里已按「止盈 maker / 止损 taker」分别计费，净 +0.311R 是含这笔的。
+ROUND_TRIP_FEE = 0.0002 + 0.0002
 
-#: 波动率近期性：回看窗口根数 / 最大振幅必须落在最近几根内。
-#: ★ 判据是「最大振幅的位置」，不是分位数阈值 —— 见 `vol_recency_ok`。
+#: 止损被打时的往返费率（taker 出场）。只用于文档与回测对照，不进闸门。
+ROUND_TRIP_FEE_TAKER = 0.0002 + 0.0005
+
+#: 波动率近期性窗口。★ **已从闸门移除**（数据未验证），保留常量供实验。
 VOL_WIN = 20
 VOL_RECENT = 10
 
@@ -124,17 +172,12 @@ def _check_tranches() -> None:
     """import 时校验档位配置自洽 —— 配置错位会让风险敞口静默翻倍。"""
     if len(TRANCHE_LEVELS) != len(TRANCHE_TARGETS):
         raise ValueError("TRANCHE_LEVELS 与 TRANCHE_TARGETS 长度必须相同")
-    if not all(0.0 < lv < 1.0 for lv in TRANCHE_LEVELS):
-        raise ValueError("档位必须在 (0,1) 开区间内：%r" % (TRANCHE_LEVELS,))
+    if not all(0.0 < lv < 2.0 for lv in TRANCHE_LEVELS):
+        raise ValueError("档位必须在 (0,2) 开区间内：%r" % (TRANCHE_LEVELS,))
     if len(set(TRANCHE_LEVELS)) != len(TRANCHE_LEVELS):
         raise ValueError("档位不能重复：%r" % (TRANCHE_LEVELS,))
-    # ★ 目标必须**随入场深度单调递减**：越深（越靠近最低点）目标越远。
-    #   反过来写不会报错，只会让第三份拿 1R、第一份拿 3R —— 逻辑全反。
-    ordered = sorted(zip(TRANCHE_LEVELS, TRANCHE_TARGETS), reverse=True)
-    targets = [t for _, t in ordered]
-    if targets != sorted(targets):
-        raise ValueError("目标 R 必须随入场深度单调递增，收到 %r"
-                         % (TRANCHE_TARGETS,))
+    if not all(t > 0 for t in TRANCHE_TARGETS):
+        raise ValueError("止盈倍数必须为正：%r" % (TRANCHE_TARGETS,))
 
 
 _check_tranches()
@@ -143,15 +186,8 @@ _check_tranches()
 def risk_scale_for(kind: Any) -> float:
     """这条计划的手数要乘的风险系数。**唯一来源**。
 
-    ★ 为什么做成函数而不是让引擎写死 `1/3`：
-
-      引擎的 `_pending_size()` 默认让每一张单承担**全额**风险
-      （`sizing.risk_pct`，生产是 10.10%）。反包一次挂三档，
-      不摊就是 **30.30% 本金敞口** —— 一次打掉三分之一。
-
-      而 `kind` 是**已经落库**的字段，所以系数可以从它推出来，
-      不需要给 `Thesis` 加列、不需要数据库迁移。代价是这里多一个分支，
-      所以把判据收在**这一个函数**里，引擎只负责调用。
+    单档策略恒返回 1.0；引擎按 `tranches = 1 / risk_scale` 反推档数，
+    于是手数兜底自动走「单笔」口径（0.03/100U），不需要引擎加分支。
 
     Args:
         kind: `Plan.kind` 或 `Thesis.kind`。给 ``None`` / 其它形态 → 1.0。
@@ -184,31 +220,112 @@ def is_up_engulfing(prev: Any, cur: Any) -> bool:
 
 
 def is_down_engulfing(prev: Any, cur: Any) -> bool:
-    """实体反包（做空）：镜像。当前**未启用**，保留给后续镜像实验。"""
+    """实体反包（做空）：镜像。当前**未启用**。
+
+    ★ 毛值对称成立（做空 +0.236R vs 做多 +0.232R），但净值 ≈ 0
+      （+0.006R ± 0.119），样本外换符号（−0.022 / +0.025）→ 暂不启用。
+    """
     return (float(prev.c) > float(prev.o)
             and float(cur.c) < float(cur.o)
             and float(cur.c) <= float(prev.o)
             and float(cur.o) >= float(prev.c))
 
 
-# ---------------------------------------------------------------- 过滤器
+# ---------------------------------------------------------------- 度量
+def amplitude(bar: Any) -> float:
+    """振幅 = 最高 − 最低。★ 本策略的「R」单位（用户口径）。"""
+    return float(bar.h) - float(bar.l)
+
+
+def up_shadow_ratio(bar: Any) -> float:
+    """上影占振幅的比例 = (高 − 收) / 振幅。★ G4 的判据。
+
+    振幅为 0（一字板）时返回 1.0 = **不通过**（无法判断收盘强度，
+    宁可不出单 —— 这也是「没有波动率就不用这个策略」的口径）。
+    """
+    amp = amplitude(bar)
+    if amp <= 0:
+        return 1.0
+    return (float(bar.h) - float(bar.c)) / amp
+
+
+def amp_ratio(prev: Any, cur: Any) -> float:
+    """反包K 振幅 ÷ 被包线振幅。被包线振幅为 0 时返回 inf = 不通过。"""
+    pamp = amplitude(prev)
+    if pamp <= 0:
+        return float("inf")
+    return amplitude(cur) / pamp
+
+
+def amplitude_ok(bar: Any, minimum: float = MIN_AMPLITUDE_PTS) -> bool:
+    """G2 振幅下限。"""
+    return amplitude(bar) >= float(minimum)
+
+
+def closed_strong_ok(bar: Any, max_shadow: float = MAX_UP_SHADOW) -> bool:
+    """G4 收盘强度：上影不超过振幅的 `max_shadow`。"""
+    return up_shadow_ratio(bar) <= float(max_shadow)
+
+
+def amp_ratio_ok(prev: Any, cur: Any,
+                 limit: Optional[float] = MAX_AMP_RATIO) -> bool:
+    """G5 反包K 振幅相对被包线的上限。`limit is None` → 恒通过（默认关闭）。"""
+    if limit is None:
+        return True
+    return amp_ratio(prev, cur) <= float(limit)
+
+
+def regime_distance_pct(prev_close: float, line_price: float) -> float:
+    """上一根收盘价相对背景线的百分比距离。正 = 在均线之上。"""
+    if line_price <= 0:
+        return float("-inf")
+    return (float(prev_close) - float(line_price)) / float(line_price) * 100.0
+
+
+def regime_ok(ctx: P.PlanContext, i: int,
+              min_pct: float = REGIME_MIN_DISTANCE_PCT,
+              line_key: str = REGIME_LINE_KEY
+              ) -> Tuple[Optional[bool], float]:
+    """G3 背景闸：上一根**已收盘**的收盘价必须在背景线之上 ≥ `min_pct`%。
+
+    ★ 取的是 **i−1 根**（`prev`）而不是 i 根 —— i 根的均线值需要 i 根
+      **收盘后**才算得出来，用它就是未来函数。
+
+    Returns:
+        ``(ok, distance_pct)``。背景线取不到时返回 ``(None, nan)`` ——
+        调用方必须据此**拒绝**（fail-closed），不允许静默放行。
+    """
+    bars = ctx.bars15
+    if i - 1 < 0 or i - 1 >= len(bars):
+        return None, float("nan")
+    prev = bars[i - 1]
+    line = ctx.book.at(line_key, int(prev.ts) + _space_ms(BAR_SPACE)) if ctx.book else None
+    if line is None:
+        return None, float("nan")
+    dist = regime_distance_pct(float(prev.c), float(line.price))
+    return (dist >= float(min_pct)), dist
+
+
+def _space_ms(space: str) -> int:
+    return {"15m": 900_000, "5m": 300_000, "1h": 3_600_000}.get(
+        str(space), 900_000)
+
+
 def vol_recency_ok(bars: Sequence[Any], i: int,
                    win: int = VOL_WIN,
                    recent: int = VOL_RECENT) -> bool:
-    """② 波动率近期性：近 `win` 根里**最大的那根振幅**必须出现在最近 `recent` 根内。
+    """波动率近期性：近 `win` 根里**最大的那根振幅**必须出现在最近 `recent` 根内。
 
-    用户口径：「进 10 根 K 拥有近 20 根中头部 10% 最大的波动率出现的条件」，
-    「没有波动率的时候或者波动率太远了就都不用这个策略」。
+    ★★ **已从出单闸门移除**（2026-11-26）。原因：本轮全部验证
+      （n=64 / 净 +0.311R）都是在**不带这道闸**的条件下跑出来的；
+      把它留在闸门里会让实现与回测口径不一致。
 
-    ★★ 判据是**最大振幅所在的位置**，不是「分位数阈值比较」。
+      函数保留是因为它是一条有独立语义的纯判定，将来若要重新评估
+      「波动率扩张是否新鲜」可以直接复用，不必重写。
 
-      第一版写成「排序取 (1-top) 分位当阈值，最近 N 根里有没有振幅 >= 阈值」，
-      结果退化成一个几乎恒真的过滤器：一根尖峰 + 十九根平盘时，
-      第 18 个分位恰好等于平盘值，于是最近十根里随便一根都"过"
-      （实测通过率 76.3%，等于没过滤）。而且它不是用户说的那个意思 ——
-      用户要的是「**那次波动率扩张**发生在最近」，即尖峰本身要新。
-
-    ★ 没有波动率（振幅全为 0）→ False，对应「没有波动率的时候不用」。
+      判据是**最大振幅所在的位置**，不是「分位数阈值比较」：第一版写成
+      「排序取分位当阈值，最近 N 根里有没有振幅 >= 阈值」，结果退化成
+      几乎恒真的过滤器（通过率 76.3%）。
     """
     lo = max(0, int(i) - int(win) + 1)
     if int(i) - lo + 1 < win:
@@ -226,9 +343,14 @@ def r_cost_ok(price: float, r_points: float,
               fee: float = ROUND_TRIP_FEE) -> bool:
     """① 1R 是否至少是 `mult` 倍往返手续费。
 
-    ★ 这是决定性过滤器：费用是固定点数，1R 越小，费/1R 越大。
-      实测 15m 上 1R 中位数只有 ~190 点，而手续费 ~42 点 —— 费/1R 0.22R，
-      形态的毛优势（+0.19R）刚好被吃掉。
+    ★ 费率用 **maker 往返 0.0004**（止盈走限价单 = 预期路径）。
+
+      代价：止损被打时实际是 taker（0.0007），那笔更贵。我们**不**用贵的
+      那一侧设闸，因为止损是少数情形，用它会误杀大量合规信号。
+
+      当前这条闸实际上被 G2（振幅 ≥ 180 点）覆盖：
+      0.0004 × 6 × 60950 ≈ 146 点 < 180。保留它是为了防未来的价格区间
+      （价格越高，固定手续费折算的点数越大，届时它会变成有效闸）。
     """
     if price <= 0 or r_points <= 0:
         return False
@@ -243,33 +365,33 @@ def _tick(params: Optional[P.PendingParams]) -> float:
 
 def tranche_prices(bar: Any, params: Optional[P.PendingParams] = None
                    ) -> List[Dict[str, float]]:
-    """把一根反包K 拆成三档 ``(档位, 挂单价, 止损, 止盈, 1R)``。
+    """把一根反包K 拆成 ``(档位, 挂单价, 止损, 止盈, 振幅)``。单档 → 一条。
 
     做多口径（`bar` 必须是阳线，即 `c > o`）：
 
-        1R     = 收盘 - 最低点
-        止损   = 最低点 - 1 tick          （三档共用）
-        挂单_k = 开盘 + 档位_k x 实体      （实体 = 收 - 开）
-        止盈_k = 挂单_k + 目标_k x 1R
+        振幅   = 最高 − 最低                    ← 止盈基数（用户口径的 R）
+        止损   = 最低点 − 1 tick
+        挂单   = 开盘 + 0.9 × 实体
+        止盈   = 挂单 + 0.6 × 振幅
 
-    ★ 三档的**挂单价各不相同**，所以 `plan_source.plan_key` 能把它们区分开，
-      不会互相去重。用同一个挂单价就会退化成一条（= 三分之一仓位）。
+    ★ 返回的 `amp` 是**振幅**；旧版的 `r1`（= 收盘 − 最低）已废弃。
+      两者中位差 22%，用错会让止盈一直定近，而且不会报错。
     """
     o, h, l, c = (float(bar.o), float(bar.h),
-                   float(bar.l), float(bar.c))
+                  float(bar.l), float(bar.c))
     body = c - o
-    r1 = c - l
-    if body <= 0 or r1 <= 0:
+    amp = h - l
+    if body <= 0 or amp <= 0:
         return []
     tick = _tick(params)
     stop = l - STOP_TICKS * tick
     out = []
     for level, mult in zip(TRANCHE_LEVELS, TRANCHE_TARGETS):
         entry = o + float(level) * body
-        target = entry + float(mult) * r1
-        out.append({"level": float(level), "r_mult": float(mult),
+        target = entry + float(mult) * amp
+        out.append({"level": float(level), "amp_mult": float(mult),
                     "entry": entry, "stop": stop, "target": target,
-                    "r1": r1, "tick": tick})
+                    "amp": amp, "tick": tick})
     return out
 
 
@@ -277,12 +399,14 @@ def tranche_prices(bar: Any, params: Optional[P.PendingParams] = None
 def detect_engulf(i: int, ctx: P.PlanContext,
                   params: Optional[P.PendingParams] = None,
                   direction: str = T.UP) -> Tuple[List[P.Plan], str]:
-    """在第 `i` 根 15m 上产出反包三档计划。返回 ``(plans, why)``。
+    """在第 `i` 根 15m 上产出反包单档计划。返回 ``(plans, why)``。
 
-    只做多（`direction=T.UP`）。做空镜像**未启用** —— 回测显示只做多
-    均 R +0.086、上下都做 +0.042，多头明显更好，且符合用户「下跌反弹」定位。
+    只做多（`direction=T.UP`）。做空镜像**未启用**（净值 ≈ 0，样本外换符号）。
 
     ``why`` 是**未成立原因**（项目纪律：禁止静默过滤）。成立时为空串。
+
+    闸门顺序即统计口径，改动会让 `stats` 的分布变化 ——
+    顺序按「成本最低的判定在前」：形态 → 形态特征 → 背景 → 成本。
     """
     bars = ctx.bars15
     n = len(bars)
@@ -291,15 +415,30 @@ def detect_engulf(i: int, ctx: P.PlanContext,
     prev, cur = bars[i - 1], bars[i]
     if direction != T.UP:
         return [], "direction_not_supported"
+    # G1 形态
     if not is_up_engulfing(prev, cur):
         return [], "no_engulf"
-    # ① 手续费倍数
-    r1 = float(cur.c) - float(cur.l)
-    if not r_cost_ok(float(cur.c), r1):
+    # G2 振幅下限
+    if not amplitude_ok(cur, MIN_AMPLITUDE_PTS):
+        return [], "amp_too_small"
+    # G4 收盘强度（上影）
+    if not closed_strong_ok(cur, MAX_UP_SHADOW):
+        return [], "up_shadow_too_long"
+    # G5 相对被包线振幅（默认关闭）
+    if not amp_ratio_ok(prev, cur, MAX_AMP_RATIO):
+        return [], "amp_ratio_too_large"
+    # G3 背景：价格在 ema50@15m 之上
+    regime, dist = regime_ok(ctx, i)
+    if regime is None:
+        # ★ 背景线取不到 → 拒绝（fail-closed），并把原因写出去。
+        #   静默放行等于在缺数据的行情里裸奔，而这条闸是本策略最大的单项收益。
+        return [], "regime_line_missing"
+    if not regime:
+        return [], "regime_not_up"
+    # 成本闸
+    amp = amplitude(cur)
+    if not r_cost_ok(float(cur.c), amp):
         return [], "r_too_small_vs_fee"
-    # ② 波动率近期性
-    if not vol_recency_ok(bars, i):
-        return [], "vol_not_recent"
     prices = tranche_prices(cur, params)
     if not prices:
         return [], "bad_bar"
@@ -322,26 +461,30 @@ def detect_engulf(i: int, ctx: P.PlanContext,
             evidence={
                 "pattern": "entity_engulfing_15m",
                 "tranche_level": t["level"],
-                "target_r": t["r_mult"],
-                "r1_points": t["r1"],
+                # ★ 止盈基数是振幅（用户口径的 R），不是收盘−最低。
+                "target_amp_multiple": t["amp_mult"],
+                "amp_points": t["amp"],
+                "up_shadow": up_shadow_ratio(cur),
+                "amp_ratio": amp_ratio(prev, cur),
+                "regime_line": REGIME_LINE_KEY,
+                "regime_distance_pct": dist,
+                "regime_min_pct": REGIME_MIN_DISTANCE_PCT,
                 # ★★ 必填：`to_thesis()` 用 `stop_distance` 算挂单期的
                 #    **跑偏撤销距离**（`stale_distance = stop_distance x
                 #    stale_stop_mult`）。漏了它 → stale_distance = 0 →
                 #    「挂单期跑偏永不撤销」，计划一直挂着直到 horizon 过期，
-                #    价格早就跑掉了还照价成交。这是 2026-11-17 修过的同一个洞
-                #    （生产库 22/22 行全为 0），别再漏第二次。
+                #    价格早就跑掉了还照价成交。这是 2026-11-17 修过的同一个洞，
+                #    别再漏第三次。
                 #
                 #    口径：**价格点数**（abs(挂单价 - 止损价)），不是百分比。
-                #    三档挂单价不同 → 各自的跑偏距离也不同，这是对的。
                 "stop_distance": abs(float(t["entry"]) - float(t["stop"])),
                 "r_cost_mult": MIN_R_COST_MULT,
                 "round_trip_fee": ROUND_TRIP_FEE,
                 # ★★ 生产安全红线：引擎按这个系数摊风险。
-                #    丢了它 → 三档各吃满额风险 → 敞口 3 倍。
+                #    单档恒 1.0，但字段必须留着 —— 引擎靠它反推档数。
                 "risk_scale": RISK_SCALE,
                 "prev_bar": {"o": float(prev.o), "h": float(prev.h),
                              "l": float(prev.l), "c": float(prev.c)},
-                "vol_recency": {"win": VOL_WIN, "recent": VOL_RECENT},
             })
         plan.validate(ref_price=float(cur.c))
         plans.append(plan)
@@ -354,8 +497,8 @@ def detect(ctx: P.PlanContext,
            ) -> Tuple[List[P.Plan], Dict[str, int]]:
     """扫全 15m 序列，返回 ``(计划列表, 未成立原因计数)``。
 
-    ★ 不做去重：三档靠 `order_price` 天然不同，同一根 K 上不会重复。
-      跨根去重由引擎的 `_pending_harvest`（按 `claim_ts == 当前15m`）负责。
+    ★ 不去重：单档，同一根 K 只出一条；跨根去重由引擎的
+      `_pending_harvest`（按 `claim_ts == 当前15m`）负责。
     """
     plans: List[P.Plan] = []
     stats: Dict[str, int] = {}

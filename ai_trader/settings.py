@@ -47,6 +47,23 @@ CREATE TABLE IF NOT EXISTS app_settings (
 K_CAPITAL = "sizing.capital"
 K_RISK = "sizing.risk_pct"
 K_LEVERAGE = "sizing.leverage"
+#: ★★ 15m反包K **专属**的单笔风险预算（U 的百分比口径，与本金相乘）。
+#:
+#:   为什么不复用 `K_RISK`：`sizing.risk_pct` 是**所有挂单形态共用**的键
+#:   （`engine._pending_size` 一处取值）。反包K 要 20%，而三引线/倒V/
+#:   EMA 拒绝 仍在 8.0 上跑 —— 共用一个键就必然互相改。
+#:
+#:   实测把共用键从 8.0 抬到 20.0 的副作用（本金 100U、杠杭 55x）：
+#:
+#:       止损 0.30% → 0.0350 手 变成**拒单**
+#:       止损 0.50% → 0.0300 手 变成 0.0570 手（**放大 1.90 倍**）
+#:       止损 0.80% → 0.0300 手 变成 0.0370 手（放大 1.23 倍）
+#:       止损 >=1.0% → 不变（兜底 0.03 已经在起作用）
+#:
+#:   那三条形态正在实盘跑，不能因为反包K 上线就静默改掉它们的敞口。
+#:
+#:   0 = **未设置**，此时反包K 沿用 `K_RISK`（与改动前行为逐字一致）。
+K_RISK_ENGULF = "sizing.risk_pct_engulf"
 #: ★ 惊喜K线阈值（点）。用户要求它在 Web 上可改：
 #:   「500 会调整的，放在 web 配置里面」。
 K_SURPRISE = "strategy.surprise_pts"
@@ -55,6 +72,7 @@ K_SURPRISE = "strategy.surprise_pts"
 # ★ 2026-11-17：本金从 100.0 改成 50.0 —— 这里曾经跟不上 `config.paper_balance`，
 #   结果是“页面显示 50U、库空时按 100U 算仓位”。两个来源 ≈ 必定分叉。
 DEFAULTS = {K_CAPITAL: 50.0, K_RISK: 5.0, K_LEVERAGE: 22.0,
+            K_RISK_ENGULF: 0.0,
             K_SURPRISE: DEFAULT_SURPRISE_PTS}
 
 
@@ -143,6 +161,26 @@ class SettingsStore:
                 K_LEVERAGE: float(self.get(K_LEVERAGE, DEFAULTS[K_LEVERAGE]))}
 
     @synchronized
+    def risk_pct_engulf(self) -> float:
+        """15m反包K 的专属单笔风险%（0 = 未设置，沿用 `sizing.risk_pct`）。
+
+        ★ 单独一个访问器而不是并进 `sizing()`：`sizing()` 的三元组被
+          `validate()` / `apply_to()` / Web 预览共同依赖，往里加第四个键
+          会牵动校验规则和页面。这里只做"读一个可选键"这一件事。
+        """
+        return float(self.get(K_RISK_ENGULF, DEFAULTS[K_RISK_ENGULF]))
+
+    @synchronized
+    def set_risk_pct_engulf(self, risk_pct: float) -> None:
+        """设置反包K 专属风险%（0 = 取消独立设置，回落到共用键）。"""
+        v = float(risk_pct)
+        if v != v or v in (float("inf"), float("-inf")):
+            raise ValueError("反包K 风险% 不能是 NaN / inf")
+        if v < 0 or v > 100:
+            raise ValueError("反包K 风险% 必须在 [0, 100]（0 = 沿用共用键）")
+        self.put(K_RISK_ENGULF, v)
+
+    @synchronized
     def strategy(self) -> Dict[str, float]:
         """策略层的运行时参数（目前只有惊喜K线阈值）。
 
@@ -225,6 +263,10 @@ class SettingsStore:
         #   所以页面上改完下一根 5m 就生效，不需要重启。
         s[K_SURPRISE] = self.strategy()[K_SURPRISE]
         trading_cfg.surprise_pts = s[K_SURPRISE]
+        # ★ 反包K 专属风险%（0 = 未设置 → 引擎回落到 `sizing.risk_pct`）。
+        #   同样就地写，改完下一根 5m 生效。
+        s[K_RISK_ENGULF] = self.risk_pct_engulf()
+        trading_cfg.risk_pct_engulf = s[K_RISK_ENGULF]
         return s
 
     # ---------- 四行派生（给 Web 展示）----------

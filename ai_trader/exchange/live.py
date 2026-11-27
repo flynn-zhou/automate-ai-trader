@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import time
 from typing import List, Optional, Tuple
 from urllib.parse import urlencode
@@ -46,6 +47,10 @@ class LiveExecutor(Executor):
         self._session: Optional[aiohttp.ClientSession] = None
         self._spec_cache = None
         self._lev_set = 0.0
+        #: 已设成**整数倍**的杠杆。缓存比较用这个而不是浮点，
+        #: 否则 22.90 与 22.97 会被判成"变了"而重复打接口，
+        #: 且日志会说设成了 23（round）而实际是 22（详见 set_leverage）。
+        self._lev_set_int = 0
         self.halted: str = ""          # 非空 = 已熔断，不再开仓
         # 熔断置位时刻 + 自动过期时长，理由与 spot.py 的 _maybe_clear_halt 完全一致：
         # 熔断只该拦开仓，不该拦平仓；否则一次瞬态核对失败就让止损失效，
@@ -325,13 +330,41 @@ class LiveExecutor(Executor):
         return float(getattr(self.feed, "last_price", 0.0) or 0.0)
 
     async def set_leverage(self, lev: float) -> None:
-        lev = max(1.0, min(float(lev), float(self.cfg.trading.max_leverage)))
-        if abs(lev - self._lev_set) < 1e-9:
+        """把交易所杠杆设成 `lev`。**向下取整**，绝不向上。
+
+        ★★ 为什么必须 floor（2026-11-26）：
+
+          杠杆决定爆仓距离 ``liq_dist = (1/L − mmr) × 100%``，要求
+          ``liq_dist >= 安全倍数 × 止损%``。反解出的是**连续值**：
+
+              三引线止损 1.547% → 安全上限 22.90 倍
+
+          若四舍五入成 23 倍：``1/23 − 0.005 = 3.848%``，
+          ``3.848 / 2.5 = 1.539% < 1.547%`` → **爆仓早于止损**，
+          止损单永远不会触发，仓位先被强平。
+
+          向上取整会让「刚好算出来的安全上限」变成不安全 —— 方向正好错。
+          向下取整只会让爆仓距离更远（保证金多一点），永远是安全那一侧。
+
+        ★ 缓存比较用**取整后**的值：以前比的是取整前的 `lev`，于是
+          22.90 与 22.97 会被判成"变了"而重复发请求，但两次都设成 22 ——
+          白打一次接口，且日志会说设成了 23（`round`）而实际是 22。
+        """
+        cap = float(self.cfg.trading.max_leverage)
+        want = max(1.0, min(float(lev), cap))
+        # 向下取整到整数倍（交易所只认整数），且不低于 1
+        as_int = int(math.floor(want))
+        if as_int < 1:
+            as_int = 1
+        if as_int == self._lev_set_int:
             return
         await self._req("POST", "/fapi/v1/leverage",
-                        {"symbol": self.cfg.trading.symbol, "leverage": int(round(lev))})
-        self._lev_set = lev
-        logger.info("[实盘] 杠杆已设置为 %dx", int(round(lev)))
+                        {"symbol": self.cfg.trading.symbol,
+                         "leverage": int(as_int)})
+        self._lev_set_int = int(as_int)
+        self._lev_set = float(as_int)
+        logger.info("[实盘] 杠杆已设置为 %dx（请求 %.2f 倍，向下取整）",
+                    int(as_int), want)
 
     def _maybe_clear_halt(self) -> None:
         """让熔断自己过期（与 spot.py 同款，理由见那里的长注释）。"""

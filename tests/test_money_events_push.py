@@ -95,7 +95,8 @@ def test_pending_fill_and_pending_close_push():
 def test_gate_rejections_push_with_throttle():
     """两条闸的拒单要推，而且必须带节流（否则 -2019 死循环会刷屏）。"""
     for fn in (E.DecisionEngine._gate_pending_unattended,
-               E.DecisionEngine._gate_pending_size,
+               E.DecisionEngine._gate_pending_single_position,
+    E.DecisionEngine._gate_pending_size,
                E.DecisionEngine._gate_pending_margin):
         src = inspect.getsource(fn)
         assert "_push(" in src, "%s 拒单没有推送" % fn.__name__

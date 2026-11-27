@@ -162,12 +162,13 @@ def _place_engine_stub(can_open=True, place_err=""):
     st.db = _Db()
     st.guard = _Guard()
     st.tcfg = types.SimpleNamespace(symbol="BTCUSDT", strategy="pending")
-    st._pending_size = lambda price, stop, otype, risk_scale=1.0, min_qty=0.0: (
+    st._pending_size = lambda price, stop, otype, risk_scale=1.0, min_qty=0.0, out=None: (
         0.01, "")
     st._last_route = None
 
     for name in ("_pending_place", "_pending_router",
-                 "_gate_pending_unattended", "_gate_pending_size",
+                 "_gate_pending_unattended", "_gate_pending_single_position",
+        "_gate_pending_size",
             # MGN-2（2026-11-25）：可用保证金闸排在仓位闸之后（要用它的手数）。
             "_gate_pending_margin", "_pending_need_margin",
             "_reclaim_margin",
@@ -358,13 +359,25 @@ def test_step_pending_does_not_say_blocked_when_the_guard_allows(tmp_path):
 
 
 def test_sizing_gate_rejection_also_reaches_the_decision(tmp_path):
-    """第二道闸（仓位闸）拒绝时，同样必须写进决策。
+    """仓位闸拒绝时，拒单理由必须写进决策行。
 
-    这条用的是生产口径下的真实算路：止损 2% > 上限 1.618%，
-    仓位闸会以「爆仓会先于止损触发」为由拒绝 —— 正是上轮修的那个缺陷。
+    ★ 2026-11-26 重写（原版依赖「杠杆恒为 22」这个前提）。
+
+      原版用「止损 2% > 上限 1.618%」构造拒绝，而 1.618% 是
+      `derive()` 用**固定 22 倍**算出来的。现在杠杆由止损距离反推
+      （`sizing.resolve_leverage`，见 SPEC §2.6.1），2% 止损会自动降到
+      18.2 倍，于是 `d_max` 恰好等于 2% —— 止损**不再被拒**。
+
+      那正是方案甲的预期行为（宽止损用低杠杆，物理上可行就允许开），
+      所以这个测试不该再靠"宽度"制造拒绝。它真正要守的是
+      **「闸门拒绝了 → 理由进决策」这条传话链**，与用什么理由无关。
+      改为直接让 `_pending_size` 返回拒绝，把被测对象收窄到传话本身。
     """
     eng = _e2e_engine(tmp_path, can_open=True)
-    _seed(eng, stop_mult=0.98)      # 2% 止损，超过 1.618% 上限
+    _seed(eng, stop_mult=0.98)
+    # 直接注入一个拒绝（消息形状与 plan_position 真实输出一致）
+    eng._pending_size = lambda *a, **kw: (
+        0.0, "风控拒绝：止损 2.000% 超过上限 1.618%（爆仓会先于止损触发）")
     _run_step(eng)
 
     assert eng.ex.placed == [], "仓位闸说不可行却下了单"

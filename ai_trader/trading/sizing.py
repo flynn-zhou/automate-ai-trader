@@ -187,6 +187,216 @@ def derive(cfg: SizingConfig) -> Derived:
     )
 
 
+# ------------------------------------------------------------------ 杠杆推导
+#
+# ★★ 为什么杠杆必须**由止损距离推出来**，不能是一个固定配置：
+#
+#   用户 2026-11-26 定下「杠杆是结果不是前提」：
+#
+#     「你还是没懂我的意思，先算出止损位…我当做这笔最大损失20U，100U 的本金…
+#       假如你用50U保证金开仓和用100U开仓，都是损失20U，止损距离是不是
+#       也不一样，你要根据实际情况算」
+#
+#   仓位由风险定仓决定（`notional = R / 止损%`）。同一个 R、越窄的止损 →
+#   越大的名义仓位 → 越大的杠杆才装得下。固定 22 倍只对「止损 ≥ 0.36%」
+#   成立；止损收到 0.20% 时 22 倍装不下，仓位会被保证金上限砍掉一半，
+#   而**不会报错**。
+#
+#   两个约束同时成立才算可行：
+#     ① 保证金装得下：notional / L <= 可用保证金  →  L >= notional / 保证金
+#     ② 止损先于爆仓：(1/L − mmr) >= 安全倍数 × 止损%
+#                     →  L <= 1 / (安全倍数 × 止损% + mmr)
+
+
+def max_leverage_for_stop(stop_distance_pct: float,
+                          maintenance_margin_rate: float =
+                          DEFAULT_MAINTENANCE_MARGIN_RATE,
+                          safety_multiple: float = DEFAULT_SAFETY_MULTIPLE
+                          ) -> float:
+    """给定止损距离，**安全**的杠杆上限（爆仓距离仍 >= 安全倍数 × 止损）。
+
+    推导：``liq_dist = 1/L − mmr``，要求 ``liq_dist >= safety_multiple × d``
+
+        ``1/L − mmr >= m × d``  →  ``L <= 1 / (m × d + mmr)``
+
+    Args:
+        stop_distance_pct: 止损距离（%）。例如 0.364 表示 0.364%。
+        maintenance_margin_rate: 维持保证金率，默认 0.005。
+        safety_multiple: 安全倍数，默认 2.5。
+
+    Returns:
+        杠杆上限（> 0）。`stop_distance_pct <= 0` 或分母 <= 0 时返回 0
+        （= 不可能，调用方必须拒绝）。
+
+    ★ 例（mmr=0.005, m=2.5）：
+
+        止损 0.200% → 1/(0.005+0.005) = 100.0x
+        止损 0.364% → 1/(0.0091+0.005) = 71.0x
+        止损 1.547% → 1/(0.038675+0.005) = 22.9x   ← 三引线实测止损
+    """
+    d = float(stop_distance_pct)
+    if d <= 0:
+        return 0.0
+    denom = float(safety_multiple) * (d / 100.0) + float(
+        maintenance_margin_rate)
+    if denom <= 0:
+        return 0.0
+    return 1.0 / denom
+
+
+def required_leverage(risk_usd: float, stop_distance_pct: float,
+                      available_margin: float) -> float:
+    """装下这笔风险所需的**最小**杠杆。
+
+    ``notional = risk_usd / (stop_distance_pct/100)``，再除以可用保证金。
+
+    Args:
+        risk_usd: 这笔愿意亏的钱（U）。
+        stop_distance_pct: 止损距离（%）。
+        available_margin: 这笔能占用的保证金（U），通常是权益。
+
+    Returns:
+        所需杠杆。任一参数非正时返回 0（= 不可能）。
+
+    ★ 例（R=20U、权益 114U）：
+
+        止损 0.364% → 名义 5495U → 48.2x
+        止损 0.200% → 名义 10000U → 87.7x   ← 超过 55x 上限 → 必须拒单
+    """
+    r = float(risk_usd or 0.0)
+    d = float(stop_distance_pct or 0.0)
+    m = float(available_margin or 0.0)
+    if r <= 0 or d <= 0 or m <= 0:
+        return 0.0
+    notional = r / (d / 100.0)
+    return notional / m
+
+
+@dataclass(frozen=True)
+class LeveragePlan:
+    """一个止损距离上，杠杆与「能装下多少风险」的结论。"""
+
+    leverage: float            # 最终采用的杠杆（不可行时为 0）
+    required: float            # 装下**请求的**风险所需的最小杠杆
+    safe_max: float            # 安全上限（爆仓距离约束）
+    cap: float                 # 配置允许的上限
+    ok: bool
+    #: 实际采用的风险（U）。窄止损装不下请求值时会被压小。
+    risk_usd: float = 0.0
+    #: 风险有没有因为杠杆/保证金被压下来。
+    risk_capped: bool = False
+    reason: str = ""
+
+    def as_dict(self) -> dict:
+        return {"leverage": self.leverage, "required": self.required,
+                "safe_max": self.safe_max, "cap": self.cap,
+                "ok": self.ok, "risk_usd": self.risk_usd,
+                "risk_capped": self.risk_capped, "reason": self.reason}
+
+
+def resolve_leverage(risk_usd: float, stop_distance_pct: float,
+                     available_margin: float, cap: float,
+                     maintenance_margin_rate: float =
+                     DEFAULT_MAINTENANCE_MARGIN_RATE,
+                     safety_multiple: float = DEFAULT_SAFETY_MULTIPLE,
+                     allow_shrink: bool = False) -> LeveragePlan:
+    """把「需要多少杠杆」和「最多能用多少杠杆」合起来裁决。
+
+    Args:
+        risk_usd: 这笔**最多**愿意亏的钱（U）。用户口径是「最大损失 20U」。
+        stop_distance_pct: 止损距离（%）。
+        available_margin: 可用于这笔的保证金基数（U）。★ 传**权益**
+            （不是「权益 × 保证金上限%」）—— 保证金上限由
+            `plan_position()` 自己按 `margin_cap_pct` 判，两者是**独立**约束，
+            混成一个参数会把上限算两遍。
+        cap: 配置允许的杠杆上限（`sizing.leverage`）。
+        maintenance_margin_rate / safety_multiple: 见 `max_leverage_for_stop`。
+        allow_shrink: 装不下请求风险时，是**压风险**（True）还是**拒单**（False）。
+
+    Returns:
+        `LeveragePlan`。`ok=False` 表示这一笔不可行。
+
+    ★★ 裁决优先级：
+
+        1. 参数非法（风险/止损/保证金/上限 有非正）→ 拒绝。
+        2. 采用杠杆 = `min(cap, safe_max)` —— 配置上限与爆仓约束的交集。
+           **不是** `required`。
+        3. 装得下的最大风险 ``risk_fit``（见下）。
+        4. `risk_fit >= 请求风险` → 用请求值；
+           否则 `allow_shrink` 时压到 `risk_fit`，否则拒绝。
+
+    ★ 为什么采用 `min(cap, safe_max)` 而不是 `required`（这条很容易写错）：
+
+      `required = notional / 权益`，若直接拿它当杠杆，代回去就是
+      `margin = notional / required = 权益` —— **保证金永远吃掉 100% 权益**，
+      一出现浮亏权益就跌到保证金要求之下 → 直接被强平，根本走不到止损。
+      逐笔实测（反包）：required 中位 48.2 倍，55 倍下保证金只占 83% 权益。
+
+    ★★ `risk_fit` 的推导（正确写法，别简化）：
+
+      令 ``x = L × 止损%``，则
+          名义 = 风险 / 止损%          保证金 = 名义 / L = 风险 / x
+      约束是「保证金 + 最大亏损 ≤ 可用保证金」：
+
+          ``风险/x + 风险 ≤ M``  →  ``风险 ≤ M × x / (1 + x)``
+
+      ★ 常见错法 ``risk_fit = M × x``（漏掉 `/ (1+x)`）：那样保证金恰好
+        占满 100% 权益，一浮亏就被强平。反包实测 0.364% 止损、55 倍下，
+        正确值 19.0U（保证金 95.0U，合计 114U 刚好用尽），错法给 20.0U。
+
+    ★★ `allow_shrink` 为什么要按形态开关（用户 2026-11-26 裁决）：
+
+      只有**反包K**用压风险（方案甲-2）。理由：它的止损随振幅变化很宽
+      （实测 0.214%~1.722%），窄止损那 33% 的信号在 55 倍下装不下 20U，
+      直接拒单会丢掉它们（0.22 笔/天、+1.61 U/天）；压风险保留全部信号
+      （0.33 笔/天、+2.02 U/天），而「最大损失 20U」本来就是**上限**。
+
+      原有三条形态必须保持老契约「风险恰好用满 R，装不下就拒单」——
+      它们的止损稳定在 1.5% 附近，压风险会让 `qty × (止损+成本) = R`
+      这条被测试钉死的不变式失效（实测会把 2U 压成 0.94U）。
+    """
+    r = float(risk_usd or 0.0)
+    d = float(stop_distance_pct or 0.0)
+    m = float(available_margin or 0.0)
+    c = float(cap or 0.0)
+    safe = max_leverage_for_stop(d, maintenance_margin_rate, safety_multiple)
+    need = required_leverage(r, d, m)
+
+    if r <= 0:
+        return LeveragePlan(0.0, need, safe, c, False, reason="风险预算为 0")
+    if d <= 0:
+        return LeveragePlan(0.0, need, safe, c, False, reason="止损距离为 0")
+    if m <= 0:
+        return LeveragePlan(0.0, need, safe, c, False, reason="可用保证金为 0")
+    if c <= 1.0:
+        return LeveragePlan(0.0, need, safe, c, False,
+                            reason="杠杆上限必须 > 1（当前 %g）" % c)
+    if safe <= 0:
+        return LeveragePlan(0.0, need, safe, c, False,
+                            reason="安全杠杆上限为 0（止损或参数非法）")
+
+    usable = min(c, safe)
+    x = usable * (d / 100.0)
+    risk_fit = m * x / (1.0 + x) if x > 0 else 0.0
+    if risk_fit <= 0:
+        return LeveragePlan(0.0, need, safe, c, False,
+                            reason="装得下的风险为 0（保证金或止损过小）")
+    if risk_fit + 1e-9 < r:
+        if not allow_shrink:
+            return LeveragePlan(
+                0.0, need, safe, c, False,
+                reason=("止损 %.3f%% 下，%.1f 倍杠杆装 %.2fU 风险会吃光保证金"
+                        "（最多只能承担 %.2fU）" % (d, usable, r, risk_fit)))
+        reason = ("止损 %.3f%% 太窄：%.1fU 风险需 %.1f 倍杠杆，"
+                  "%.1f 倍下（留出亏损缓冲）只能承担 %.2fU（已降至 %.2fU）"
+                  % (d, r, need, usable, risk_fit, risk_fit))
+        return LeveragePlan(float(usable), need, safe, c, True,
+                            risk_usd=float(risk_fit), risk_capped=True,
+                            reason=reason)
+    return LeveragePlan(float(usable), need, safe, c, True,
+                        risk_usd=float(r), risk_capped=False, reason="")
+
+
 @dataclass(frozen=True)
 class PositionPlan:
     """给定一个结构止损距离，算出来的仓位方案 + 是否允许开仓。
@@ -332,6 +542,20 @@ def plan_position(cfg: SizingConfig, stop_distance_pct: float,
         if qty > 0:
             margin_checked = qty * price / cfg.leverage
             risk_at_floor = qty * price * (stop_distance_pct / 100.0)
+        else:
+            # ★★ 名义仓位还不到**一个步长**时，`ok` 不能是 True。
+            #
+            #   这里曾经静默放过：`qty_risk = floor(名义/价/步长)*步长` 得到 0，
+            #   而 `ok` 只看保证金上限，于是 `plan_position` 说「可行」、
+            #   手数是 0 —— 调用方要么自己再判一次（就成了两个来源），
+            #   要么拿着 0 手去下单（交易所直接拒）。
+            #
+            #   实测触发：本金 50U、风险 2U、止损 5% → 名义 39.4U，
+            #   而 78000 价位下 0.001 手 = 78U 名义 → 取整后 0。
+            #   这不是「限仓」，是**这份本金开不出最小的一手**。
+            reasons.append(
+                "名义 %.2fU 不足一个步长（%.4f 手 ≈ %.2fU），无法下单"
+                % (notional, step, step * price))
 
     if margin_checked > d.margin_cap_amount:
         reasons.append(

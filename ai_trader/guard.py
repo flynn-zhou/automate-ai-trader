@@ -109,6 +109,33 @@ class Guard:
         #
         # 所以根因不是阈值高低，是【停摆之后没有任何恢复通道】。
         # 改阈值只是把问题藏起来；真正要补的是一条自动恢复路径。
+        # ★★ 2026-11-28 用户裁决：**权益类停机一律降级为「只告警、不拦单」**。
+        #
+        #   用户原话：「100U 就是让你亏完的，允许你亏完，但是不能只有 20U、
+        #   20U 就不操作了。我们主要是测试开仓进场出场、预期与现实的
+        #   盈亏过程管理的系统行为。」
+        #
+        #   也就是说：这笔钱的作用是**跑通全流程、积累样本**，不是保值。
+        #   在"要测系统行为"的前提下，回撤熔断/日亏损熔断会直接把
+        #   测试对象停掉 —— 它保护的是一个用户明确表示不需要保护的东西，
+        #   代价却是系统再也不产生任何行为可供观察。
+        #
+        #   ★ 但**不删闸**，只降级：
+        #     · 仍然每拍计算、仍然写 risk_events、仍然发通知（看板能看到）
+        #     · 只是不再写 halted_hard / temp_block —— 即不阻止开仓
+        #   保留记录是有价值的：事后复盘能看出"这一笔是在回撤 70% 时开的"。
+        #
+        #   ★ 刻意**不**降级的四类（它们不是"亏钱"，是"系统坏了"）：
+        #     数据源 DOWN、引擎卡死、权益读不到（stale）、仓位与交易所不符。
+        #     这几条一旦出问题，开出去的仓无人看管 —— 那才是真危险。
+        #   ★ 默认值刻意是 **True**（= 旧的停机契约）：
+        #     这个开关改变的是"要不要因为亏钱而停掉系统"，属于**部署策略**，
+        #     不是库的默认行为。默认 True 让所有既有安全测试与库调用方
+        #     保持原语义；生产在 `main.py` 构造后显式关掉（用户 2026-11-28 裁决）。
+        #     反过来（默认 False）会让 19 条安全测试全部失效 ——
+        #     那等于用"改测试"来掩盖"改了契约"。
+        self.equity_halts_block = True
+        #: 回撤硬停线（%）。`equity_halts_block=False` 时只用于告警文案。
         self.max_drawdown_pct = 60.0
 
         #: 回撤硬停的冷却期（天）。到期【自动解除】，不需要人。
@@ -358,13 +385,35 @@ class Guard:
         #   看起来有恢复通道，实际一次都没走通。
         self._maybe_release_hard_halt(now_ms)
 
-        # 1) 峰值回撤硬停
+        # 0.5) 降级模式下，把**已经存在的**权益类硬停就地解除（2026-11-28）。
+        #
+        # ★ 为什么必须有这一步：`equity_halts_block=False` 只拦住了
+        #   「新触发」，管不住「库里已经停着的」——而 `_restore_halt()`
+        #   每次启动都会把 halted_hard 从库里读回来，自动解除又要等
+        #   30 天冷却（`hard_halt_cooldown_days`）。
+        #   实测过：手工复位后一重启，日志里立刻又是
+        #   「已从库恢复硬停（kind=drawdown）」，等于**每次重启都重新停一遍**。
+        #   不补这一步，新策略就是一次性的、重启即失效。
+        #
+        # ★ 只解除 kind="drawdown"（亏钱类），不碰其它 kind。
+        #   仓位不符 / 数据源那类硬停属于"系统坏了"，必须留给人看。
+        if (not self.equity_halts_block and self.st.halted_hard
+                and getattr(self.st, "halt_kind", "") == "drawdown"):
+            self._alert_only("drawdown_alert",
+                             "权益类硬停已按降级策略自动解除：%s"
+                             % (self.st.halt_reason or "")[:160], now_ms)
+            self.reset("降级策略：权益类停机只告警，解除既有回撤硬停")
+
+        # 1) 峰值回撤（降级：只告警不拦单，见 `equity_halts_block`）
         if self.st.peak_equity > 0:
             dd = (self.st.peak_equity - equity) / self.st.peak_equity * 100.0
             if dd >= self.max_drawdown_pct and not self.st.halted_hard:
-                self._halt_hard("从峰值 %.2fU 回撤 %.1f%%（>%.0f%%），停止开新仓，等待人工复盘"
-                                % (self.st.peak_equity, dd, self.max_drawdown_pct),
-                                kind="drawdown", now_ms=now_ms)
+                _msg = ("从峰值 %.2fU 回撤 %.1f%%（>%.0f%%），停止开新仓，等待人工复盘"
+                        % (self.st.peak_equity, dd, self.max_drawdown_pct))
+                if self.equity_halts_block:
+                    self._halt_hard(_msg, kind="drawdown", now_ms=now_ms)
+                else:
+                    self._alert_only("drawdown_alert", _msg, now_ms)
 
         # 2) 数据源 DOWN
         if src == "DOWN":
@@ -414,9 +463,24 @@ class Guard:
         if self.st.day_start_equity > 0:
             day_pct = (equity - self.st.day_start_equity) / self.st.day_start_equity * 100.0
             if day_pct <= -self.daily_loss_halt_pct:
-                self.st.daily_halt_day = self.st.day
-                self._set_temp("daily_loss",
-                               "当日亏损 %.1f%% 已达上限，今日停止开新仓" % day_pct)
+                _dmsg = ("当日亏损 %.1f%% 已达上限，今日停止开新仓" % day_pct)
+                if self.equity_halts_block:
+                    self.st.daily_halt_day = self.st.day
+                    self._set_temp("daily_loss", _dmsg)
+                else:
+                    # 降级：只记告警，不挂 temp_block（不拦单）
+                    self._alert_only("daily_loss_alert", _dmsg, now_ms)
+                    # 顺手清掉历史遗留的 temp_block，否则降级对已经停住的进程无效
+                    if self.st.daily_halt_day or "当日" in (
+                            self.st.temp_reasons.get("daily_loss") or ""):
+                        self.st.daily_halt_day = ""
+                        self._set_temp("daily_loss", "")
+            elif not self.equity_halts_block:
+                # 降级模式下，历史遗留的当日亏损 latch 也要一并清掉
+                if self.st.daily_halt_day:
+                    self.st.daily_halt_day = ""
+                if self.st.temp_reasons.get("daily_loss"):
+                    self._set_temp("daily_loss", "")
             elif self.st.daily_halt_day and self.st.daily_halt_day != self.st.day:
                 # 跨日：解除。
                 self.st.daily_halt_day = ""
@@ -447,6 +511,33 @@ class Guard:
 
         # 四条闸各自求值完之后，再合成展示用的那一句。
         self._refresh_temp_block()
+
+    def _alert_only(self, kind: str, msg: str, now_ms: int = 0) -> None:
+        """「只告警、不拦单」：记录 + 通知，不改任何停机状态。
+
+        ★ 为什么单独抽出来（2026-11-28）：
+          降级后仍然需要**可观测**——事后复盘要能看出"这一笔是在回撤 70%
+          时开的仓"。如果直接删掉判定，这个信息就彻底消失了，
+          那等于用"关掉报警"来解决"报警太吵"。
+
+        ★ 节流：同一条告警每 5 分钟最多写一次。
+          回撤是持续状态，每拍都写会把 risk_events 刷爆（实测对账每 5 分钟
+          一拍，一天 288 条），反而淹掉真正的故障记录。
+        """
+        try:
+            key = "_alert_ts_" + kind
+            last = int(getattr(self, key, 0) or 0)
+            if now_ms and last and now_ms - last < 300_000:
+                return
+            setattr(self, key, now_ms or int(time.time() * 1000))
+        except Exception:
+            pass
+        logger.warning("[GUARD] %s（仅告警，不拦单）：%s", kind, msg)
+        try:
+            if getattr(self, "tdb", None) is not None:
+                self.tdb.log_risk(kind, msg[:300])
+        except Exception:
+            logger.error("告警落库失败（继续，不拦单）", exc_info=True)
 
     def reset(self, reason: str = "人工复位") -> None:
         self.st.halted_hard = False

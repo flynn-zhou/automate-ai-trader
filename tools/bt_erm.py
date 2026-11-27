@@ -119,77 +119,50 @@ def simulate(bars: List[tuple], side: str, entry: float, r_dist: float,
     """在给定参数下回放一笔仓，返回规则出场结果。
 
     返回 None 表示规则**从未触发**（这笔仓按原样走完，等同于实际）。
+
+    ★ 2026-11-27：改成**直接调用产品代码** `ai_trader.trading.expectation`。
+      以前这里有一份独立实现，等于「同一个判定两个来源」——
+      回测说 A、线上跑 B，而 B 漂移了回测根本发现不了。
+      现在回测参数（mfe_thr / n_win）通过临时改写模块常量注入，
+      规则本体只此一份。
     """
-    d = -1.0 if side == "short" else 1.0
-    ext = None                 # 运行极值：空单看最低、多单看最高
-    fired = [False, False, False]
-    streak = [0, 0, 0]
-    n_fired = 0
-    best_r = 0.0               # 过程中达到的最大浮盈（R）
-    active = False
+    from ai_trader.trading import expectation as _ex
 
-    for ts, _o, hi, lo, cl in bars:
-        if ts > exit_ts:
-            break
-        # 浮盈一律用收盘价算（插针不算）—— 用户定案
-        fav = (entry - cl) if side == "short" else (cl - entry)
-        r_now = fav / r_dist if r_dist else 0.0
-        if r_now > best_r:
-            best_r = r_now
-        if not active:
-            if best_r >= mfe_thr:
-                active = True
-            else:
-                continue
+    _save = (_ex.MFE_ACTIVATE_R, _ex.STAND_BACK_N)
+    _ex.MFE_ACTIVATE_R = float(mfe_thr)
+    _ex.STAND_BACK_N = int(n_win)
+    try:
+        d = -1.0 if side == "short" else 1.0
+        # R 距离由调用方给（|入场 - 止损|），转成等效止损价喂给 evaluate
+        stop = entry + r_dist if side == "short" else entry - r_dist
+        ext = entry
+        closes: List[float] = []
+        best_r = 0.0
+        state: dict = {}
 
-        # 运行极值（按 K 线极值，用于「自极值反抽」的锚）
-        cur_ext = lo if side == "short" else hi
-        if ext is None:
-            ext = cur_ext
-        elif side == "short":
-            ext = min(ext, cur_ext)
-        else:
-            ext = max(ext, cur_ext)
-
-        # ① 自极值反抽 >= RETRACE_R
-        c1 = False
-        if ext is not None and r_dist > 0:
-            give = (cl - ext) if side == "short" else (ext - cl)
-            c1 = (give / r_dist) >= RETRACE_R
-        # ② 回到入场价
-        c2 = (cl >= entry) if side == "short" else (cl <= entry)
-        # ③ 突破结构边界
-        c3 = False
-        if boundary is not None:
-            c3 = (cl > boundary) if side == "short" else (cl < boundary)
-
-        conds = (c1, c2, c3)
-        # 同一根 K 只计一次：按 ①②③ 优先级取第一个尚未触发的
-        picked = -1
-        for i in range(3):
-            if not fired[i] and conds[i]:
-                picked = i
+        for ts, _o, hi, lo, cl in bars:
+            if ts > exit_ts:
                 break
-        if picked < 0:
-            # 没有任何未触发的条件成立 → 所有未触发项的连击清零
-            for i in range(3):
-                if not fired[i]:
-                    streak[i] = 0
-            continue
+            closes.append(float(cl))
+            # 运行极值：空单看最低、多单看最高
+            ext = min(ext, float(lo)) if side == "short" else max(ext, float(hi))
+            # 浮盈一律用收盘价算（插针不算）—— 用户定案
+            fav = (entry - cl) if side == "short" else (cl - entry)
+            r_now = fav / r_dist if r_dist else 0.0
+            if r_now > best_r:
+                best_r = r_now
 
-        streak[picked] += 1
-        for i in range(3):
-            if i != picked and not fired[i]:
-                streak[i] = 0
-        if streak[picked] >= n_win:
-            fired[picked] = True
-            streak[picked] = 0
-            n_fired += 1
-            if n_fired >= 3:
-                return {"exit": cl, "ts": ts,
+            res = _ex.evaluate(closes, side=side, entry=entry, stop=stop,
+                               boundary=float(boundary or 0.0), extreme=ext,
+                               mfe_r=best_r, state=state)
+            state = {"warned": res["warned"]}
+            if res["fire"]:
+                return {"exit": float(cl), "ts": ts,
                         "r": ((cl - entry) * d) / r_dist if r_dist else 0.0,
                         "best_r": best_r}
-    return None
+        return None
+    finally:
+        _ex.MFE_ACTIVATE_R, _ex.STAND_BACK_N = _save
 
 
 # --------------------------------------------------------------------------

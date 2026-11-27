@@ -394,3 +394,96 @@ def test_b2_open_trade_查得出_origin():
     assert "origin" in src
     src2 = _i.getsource(tdb.TradeDB.open_trades)
     assert "origin" in src2
+
+
+# ==========================================================================
+# B8 · 差额方向决定成交语义（#42 生产事故）
+# ==========================================================================
+def test_b8_仓变小只认平仓成交():
+    """#42：本地 +0.08、交易所 0 → delta=-0.08。
+
+    解释它的必须是那笔平仓 SELL（realizedPnl=-37.84），
+    不能被同期的开仓 BUY 顶替。
+    """
+    fills = [                                   # 时间倒序
+        {"ts": 5000, "side": "SELL", "qty": 0.08, "realized_pnl": -37.84,
+         "client_id": "aos_manual"},
+    ]
+    used, ok = eng.fills_explaining_delta(fills, -0.08)
+    assert ok is True
+    assert used[0]["side"] == "SELL"
+
+
+def test_b8_仓变大不认平仓成交():
+    """反向同理：仓变大只能由开仓成交解释。"""
+    fills = [
+        {"ts": 5000, "side": "BUY", "qty": 0.08, "realized_pnl": -37.84},
+        {"ts": 4000, "side": "BUY", "qty": 0.08, "realized_pnl": 0.0},
+    ]
+    used, ok = eng.fills_explaining_delta(fills, 0.08)
+    assert ok is True
+    assert used[0]["realized_pnl"] == 0.0       # 必须取开仓那笔
+
+
+def test_b8_仓变小遇到开仓成交时不匹配():
+    """只有开仓成交、却要求解释「仓变小」→ 凑不出，按未知处理。
+
+    宁可 unknown 硬停，也不能拿开仓成交去冒充平仓。
+    """
+    fills = [{"ts": 5000, "side": "BUY", "qty": 0.08, "realized_pnl": 0.0}]
+    used, ok = eng.fills_explaining_delta(fills, -0.08)
+    assert ok is False
+
+
+def test_b8_无realizedPnl时退回旧行为():
+    """纸面/现货流水不带 realizedPnl（全 0）→ 不做语义过滤。
+
+    否则一笔都匹配不上，正常对账全变 unknown 硬停。
+    """
+    fills = [{"ts": 5000, "side": "SELL", "qty": 0.08, "realized_pnl": 0.0}]
+    used, ok = eng.fills_explaining_delta(fills, -0.08)
+    assert ok is True
+
+
+def _code_lines(fn) -> list:
+    """只取真正的代码行（去掉注释与空行）。"""
+    import inspect as _i
+
+    out = []
+    for ln in _i.getsource(fn).splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        out.append(s)
+    return out
+
+
+def test_b8_空仓分支必须收口不再落到接管():
+    """回归：#42 的根因是空仓分支关完账没 return，
+    继续走进「交易所有仓」分支，把已平掉的仓又"接管"一次。
+    那一步让真实平仓价从未被查询，-37.84U 记成 0。
+
+    ★ 但也不能一走了之：「仓库凭空消失」必须硬停
+      （tests/test_guard_position_mismatch.py 钉着这条）。
+      所以正确形态是：空仓分支在**分支内**做完硬停/接管判定后 return，
+      而不是把控制流漏给下面的 else。
+    """
+    lines = _code_lines(eng.DecisionEngine._reconcile_positions)
+    # `_system_stop = {}` 有两处：`if _real:` 里面那处后面跟 continue（正常），
+    # 这里要查的是**兜底（占位）那处**，即最后一处。
+    idx = max(i for i, s in enumerate(lines)
+              if s.startswith("self._system_stop = {}"))
+    tail = lines[idx + 1:idx + 60]
+    assert "return" in tail, "空仓分支没有收口，会漏进接管分支"
+    # 收口之前必须已经把「仓库消失」的硬停判定做掉
+    assert any("position_mismatch" in s for s in tail), \
+        "空仓分支必须在 return 之前完成硬停判定，否则仓位凭空消失不会停"
+
+
+def test_b8_接管判据必须覆盖交易所空仓():
+    """`delta * ex_qty < 0` 在 ex_qty==0 时恒为假，必须显式覆盖。"""
+    lines = _code_lines(eng.DecisionEngine._reconcile_positions)
+    hit = [s for s in lines if s.startswith("if db_qty != 0 and (")]
+    assert hit, "找不到那条判据"
+    assert "abs(ex_qty) < 1e-9" in hit[0], \
+        "缺『交易所空仓』这一条，本地有仓/交易所空仓会走进接管：%r" % (hit[0],)

@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 from ..trade_db import TradeDB, ADOPT_REASON, reconcile_orders
 from . import features as feat_mod
+from . import expectation
 from . import signals as sig_mod
 from .events import (GATE_MARGIN, GATE_SINGLE_POSITION, GATE_SIZING,
                      GATE_UNATTENDED, EntryIntent,
@@ -329,6 +330,29 @@ def fills_explaining_delta(fills, delta: float):
     need = float(delta)
     if abs(need) < _DELTA_EPS:
         return [], False
+    # ★ B8（2026-11-27 生产事故）：**差额的方向决定成交的语义**。
+    #
+    #   仓变大（need > 0）只能由**开仓成交**解释；
+    #   仓变小（need < 0）只能由**平仓成交**解释。
+    #
+    #   原来不分方向，一律按 |qty| 累加。后果实测（#42）：
+    #     本地记着 +0.08 多仓，交易所已空仓 → delta = -0.08。
+    #     解释这个差额的成交是 22:38:59 的 SELL 0.08 —— 它**是平仓成交**。
+    #     但旧代码照样拿它去问「里面有没有 AI- 前缀」，答"没有"（那是用户
+    #     手挂的 aos_ 单）→ 结论 manual → 调用方当成「接管一个人工仓」。
+    #     交易所当时已经空仓，根本没有仓可接管；真正该做的是"把这次平仓
+    #     按真实成交价落账"，而走接管分支就**永远不会去问真实平仓价**，
+    #     于是这笔 -37.84U 被记成 0。
+    #
+    #   区分开仓/平仓的唯一可靠判据是 `realizedPnl`：
+    #     开仓成交恒为 0，平仓成交非 0（实测 11-25/11-26/11-27 全部成立）。
+    #
+    #   ★ 兜底：若整段流水里**没有任何一笔**带非零 realizedPnl，说明这个
+    #     数据源不提供该字段（纸面/现货/旧数据），此时不能按语义过滤，
+    #     否则会一笔都匹配不上、把正常对账变成 unknown 硬停。保持旧行为。
+    _has_pnl = any(abs(float(f.get("realized_pnl") or 0.0)) > 1e-12
+                   for f in fills)
+    _decreasing = need < 0
     used = []
     acc = 0.0
     for f in fills:                      # 已经按时间倒序
@@ -336,6 +360,10 @@ def fills_explaining_delta(fills, delta: float):
         qty = float(f.get("qty") or 0.0)
         if qty <= 0:
             continue
+        if _has_pnl:
+            _is_close = abs(float(f.get("realized_pnl") or 0.0)) > 1e-12
+            if _decreasing != _is_close:
+                continue                 # 语义不符：跳过这笔成交
         acc += qty if side == "BUY" else -qty
         used.append(f)
         if abs(acc - need) < _DELTA_EPS:
@@ -1573,6 +1601,61 @@ class DecisionEngine:
                 else:
                     self.pos = None
                     self._system_stop = {}
+            # ★ B8（2026-11-27 生产事故）：**这一支必须到此为止**。
+            #
+            #   原来这里没有 return，两个槽都关掉之后流程继续往下走到
+            #   「交易所有仓」的 else 分支：`ex_qty` 还是 0、局部 `db_qty`
+            #   还是旧的 0.08（上面只把 self.pos 置 None，没重算它），
+            #   于是 delta = -0.08，再被当成「接管一个人工仓」——
+            #   交易所当时空仓，根本没有仓可接管。
+            #
+            #   实测代价（#42）：平仓成交价 60386 明明在流水里，却因为走了
+            #   接管分支而从未被查询，-37.84U 的真实亏损记成了 0.0000，
+            #   随后 guard 按虚高的权益继续开仓，一路走到回撤 60% 硬停。
+            #
+            #   ★ 但不能一走了之：「仓库凭空消失」必须**硬停**（风控要求，
+            #     tests/test_guard_position_mismatch.py 钉着这条）。
+            #     原来那条硬停是靠"漏进 else 分支 → prov=unknown →
+            #     position_mismatch"顺带实现的；把漏口堵上，就得显式补回。
+            #
+            #     判据**刻意区分来源**：差额由系统外成交解释（手单平掉）→
+            #     已完成对账，不硬停；解释不了或依据不足 → 硬停。
+            #     这与 §13.2 的既有约定一致，也正好是 #42 该走的结论
+            #     （它那笔是用户手挂的止损单成交，属于已知原因）。
+            if self.guard is not None:
+                _why = ("实盘对账：仓库在交易所侧消失（本地曾有仓，"
+                        "交易所已空），已按交易所为准关账并尽力还原平仓价")
+                try:
+                    _delta8 = float(ex_qty) - float(db_qty)
+                    _prov8, _used8 = await self._classify_position_delta(_delta8)
+                except Exception:
+                    _prov8, _used8 = PROV_UNKNOWN, []
+                if _prov8 == PROV_MANUAL:
+                    _detail8 = ("仓库消失由 %d 笔系统外成交解释（%s），"
+                                "已按 §13.2 记接管类事件、不硬停"
+                                % (len(_used8),
+                                   _fmt_ms(_used8[-1]["ts"]) if _used8 else "?"))
+                    logger.warning("[对账] %s", _detail8)
+                    try:
+                        self.db.log_risk("manual_position_adopted", _detail8)
+                        self.guard.manual_position_adopted(_detail8)
+                    except Exception:
+                        logger.error("仓位消失事件的记录通道失败（账已修正，继续）",
+                                     exc_info=True)
+                else:
+                    logger.error("[对账] 仓库消失但来源无法归因（prov=%s），硬停",
+                                 _prov8)
+                    try:
+                        self.db.log_risk("position_disappeared_unexplained",
+                                         _why[:300])
+                    except Exception:
+                        pass
+                    try:
+                        self.guard.position_mismatch(_why)
+                    except Exception:
+                        logger.error("仓位消失的告警通道失败（继续）",
+                                     exc_info=True)
+            return
         else:
             # 交易所有仓、而我们记的不一致。**先判这笔差额是谁造成的，
             # 再决定怎么记账** —— 顺序反了就会把系统自己的漏账成交
@@ -1674,7 +1757,14 @@ class DecisionEngine:
             #   直接 return 掉 —— 引擎于是以为自己空仓，而交易所真有空头。
             #   正确判据：本地账非空、且差额方向与交易所净持仓方向相反，
             #   才说明「账上记的比交易所多」（被部分平/被强平）。
-            if db_qty != 0 and delta * ex_qty < 0:
+            #
+            # ★ B8（2026-11-27）：`delta * ex_qty < 0` 这个式子有个洞 ——
+            #   ex_qty == 0 时乘积恒为 0，**永远不满足** < 0。
+            #   而「交易所空仓、本地有仓」恰恰是最该拦住的一态。
+            #   上面那支现在会 return，但这条判据本身也要能独立成立：
+            #   本地有仓 + 交易所空仓 = 仓变小，绝不允许走到接管分支。
+            #   （本地账减到 0 是"被平掉"，不是"要接管"，语义没有中间地带。）
+            if db_qty != 0 and (delta * ex_qty < 0 or abs(ex_qty) < 1e-9):
                 # 交易所比本地账**少**：有人（或强平）平掉了一部分，而我们的账
                 # 还记着全额。不知道平了多少、什么价平的 → 不许猜。
                 _msg = ("实盘对账：交易所比本地账少 %.6f（本地 %+.6f / 交易所 %+.6f），"
@@ -3670,6 +3760,33 @@ class DecisionEngine:
         plan = _plan_exit(decision, qty, self._qty_step(), price)
 
         if plan.is_noop:
+            # ★ ERM-B（2026-11-27 上线）：预期现实管理 · 三次警惕。
+            #   用户定案「别管人工仓还是系统仓，对预期的管理都要一样」，
+            #   所以这里和 `_manage`（系统仓）调的是**同一个**判定函数，
+            #   不另外写一份 —— 两份必然漂移。
+            #
+            #   位置：守卫说"继续持有"之后。守卫看的是爆仓距离/结构，
+            #   它不管"止盈预期还现不现实"；三次警惕管的正是后者。
+            #   两者不冲突：守卫要出场就直接出场，守卫不动时才轮到我们。
+            try:
+                _erm_best = float(pos.get("best") or entry)
+                _erm_r = abs(entry - stop) if stop > 0 else 0.0
+                if _erm_r > 0:
+                    pos["_erm_mfe_r"] = ((_erm_best - entry) * (1 if up else -1)
+                                         / _erm_r)
+                if await self._erm_3warn_should_exit(pos, bars_by_iv, price):
+                    logger.warning(
+                        "[ERM] 接管仓三次警惕齐备 → 全平 %s %.6f 入场 %.2f",
+                        side, qty, entry)
+                    await self._adopted_close(
+                        qty, side, entry,
+                        "%s（①突破失败 ②回入场 ③越边界，MFE 曾达 %.2fR）"
+                        % (expectation.REASON, float(pos.get("_erm_mfe_r") or 0.0)))
+                    return
+            except Exception:
+                # 预期现实管理是额外保护，它出错绝不能阻断守卫与止损
+                logger.error("[ERM] 接管仓三次警惕判定异常（继续持有）",
+                             exc_info=True)
             # ★ A1：持有期间维持交易所侧那张保护性止损单。
             #   放在这一支而不是函数入口：本 tick 若已经要平仓，
             #   再挂一张单等于白挂一次又要撤一次。
@@ -7770,7 +7887,80 @@ class DecisionEngine:
         if p["bars"] >= hold_limit:
             return await self._close("超时 %d 根 3s 未达目标（上限 %d，按波动反推）"
                                      % (p["bars"], hold_limit), price, price, bars_by_iv)
+        # ★ ERM-B（2026-11-27 上线）：预期现实管理 · 三次警惕。
+        #   参数来自回测：MFE 激活 1.0R、站回窗口 N=1（0.8R 已证伪）。
+        #   放在止损/止盈/超时之后：那三个是硬规则，优先级更高。
+        if await self._erm_3warn_should_exit(p, bars_by_iv, price):
+            return await self._close(
+                "%s（①突破失败 ②回入场 ③越边界，MFE 曾达 %.2fR）"
+                % (expectation.REASON, float(p.get("_erm_mfe_r") or 0.0)),
+                price, price, bars_by_iv)
         return False
+
+    async def _erm_3warn_should_exit(self, p: dict, bars_by_iv,
+                                     price: float) -> bool:
+        """预期现实管理 · 三次警惕是否需要全平。系统仓与接管仓共用。
+
+        ★ 为什么单独抽一个方法而不是写在 `_manage` 里：
+          用户定案「别管人工仓还是系统仓，对预期的管理都要一样」。
+          两处各写一遍必然漂移——这正是本项目反复踩的坑
+          （同一个判定两个来源，然后其中一个忘了改）。
+          所以判定只此一处，系统仓在 `_manage` 调、接管仓在
+          `_step_adopted_exit` 调。
+
+        ★ 状态存在 `p["_erm"]`，跟着持仓对象走：
+          重启后由 `_pos_from_row` 重建（`_erm` 丢失等于重新数一次警惕，
+          这是可接受的：重新数只会**推迟**出场，不会提前误杀）。
+
+        返回 True = 三项齐备，调用方应立即全平。
+        """
+        try:
+            d = 1 if p.get("side") == "long" else -1
+            entry = float(p.get("entry") or 0.0)
+            stop = float(p.get("stop") or 0.0)
+            if entry <= 0 or stop <= 0 or abs(entry - stop) <= 0:
+                return False
+            r_dist = abs(entry - stop)
+            best = float(p.get("best") or entry)
+            mfe_r = (best - entry) * d / r_dist
+            p["_erm_mfe_r"] = mfe_r
+            if mfe_r < expectation.MFE_ACTIVATE_R:
+                return False              # 没到激活线，不谈保护利润
+
+            # 结构边界只用**入场之前**已收完的 15m（不许未来函数）
+            b15 = bars_by_iv.get(900_000) if bars_by_iv else None
+            boundary = 0.0
+            if b15:
+                # OHLC 五元组，与 expectation.boundary_from_bars 的约定一致
+                _bars = [(self._bar_ts(b),) + self._bar_ohlcv(b) for b in b15]
+                boundary = expectation.boundary_from_bars(
+                    _bars, side=p.get("side") or "",
+                    before_ts=int(p.get("entry_ts") or 0))
+            if "erm_boundary" not in p:
+                p["erm_boundary"] = boundary
+
+            # 收盘价序列：用已收完的 15m 收盘（警惕一律用收盘价，插针不算）
+            closes = [float(b.close) for b in (b15 or [])][-8:]
+            if not closes:
+                closes = [float(price)]
+            closes = closes + [float(price)]   # 当前价当作"尚未收完"的那根也不参与确认
+
+            res = expectation.evaluate(
+                closes, side=p.get("side") or "", entry=entry, stop=stop,
+                boundary=float(p.get("erm_boundary") or 0.0),
+                extreme=best, mfe_r=mfe_r, state=p.get("_erm"))
+            p["_erm"] = {"warned": res["warned"], "fired": res["fire"]}
+            if res["fire"]:
+                logger.warning(
+                    "[ERM] 三次警惕齐备 → 全平：%s %s %.6f 入场 %.2f "
+                    "（MFE %.2fR，警惕 %s）",
+                    p.get("side"), self.tcfg.symbol, float(p.get("qty") or 0.0),
+                    entry, mfe_r, ",".join(res["warned"]))
+            return bool(res["fire"])
+        except Exception:
+            # 预期现实管理是"额外的保护"，它自己出错绝不能阻断止损/止盈。
+            logger.error("[ERM] 三次警惕判定异常（本轮不出场）", exc_info=True)
+            return False
 
     def _sync_close_fail_streak(self) -> None:
         """把平仓失败次数同步给 Guard（第 116 轮）。

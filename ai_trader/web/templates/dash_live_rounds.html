@@ -84,9 +84,15 @@
         <td>
           {% if r.side == 'long' %}<span class="pos">多</span>
           {% else %}<span class="neg">空</span>{% endif %}
-          {% if r.source == 'adopted' %}<span class="src adopted">接管</span>
+          {# ERM-A4：来源是 origin 三态。系统仓被接管过仍显示「策略」，
+             只有真正的系统外成交才显示「手工」；查不清显示「未知」。
+             以前系统仓被接管后一律显示「接管」，与人工仓无法区分。 #}
+          {% if r.source == 'system' %}<span class="src strategy">策略</span>
+          {% elif r.source == 'manual' %}<span class="src adopted">手工</span>
+          {% elif r.source == 'adopted' %}<span class="src adopted">接管</span>
           {% elif r.source == 'strategy' %}<span class="src strategy">策略</span>
-          {% else %}<span class="src">手工</span>{% endif %}
+          {% elif r.source == 'unknown' %}<span class="src">未知</span>
+          {% else %}<span class="src">未知</span>{% endif %}
         </td>
         <td class="seq">{{ '%.6f'|format(r.qty or 0) }}</td>
         <td class="seq">

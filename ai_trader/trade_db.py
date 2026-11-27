@@ -185,7 +185,12 @@ CREATE TABLE IF NOT EXISTS trades (
     -- 哪套策略开的仓。没有这一列，scalp 时代的 4 笔旧仓和 trend 时代的新仓
     -- 在 paper=1 上无法区分，统计"趋势策略的真实边际"时会把它们算进来。
     -- 空串 = 未知（迁移前就存在的老数据），不猜，宁可留白。
-    strategy     TEXT DEFAULT ''
+    strategy     TEXT DEFAULT '',
+    -- ★ ERM-A4：这笔仓**谁开的**（system / manual / unknown）。
+    -- 与 open_reason 正交：open_reason 记「怎么进的本地账」，
+    -- origin 记「谁下的单」。系统仓被接管后 open_reason 会变成接管，
+    -- 但 origin 不变 —— 看板据此区分「系统·接管」与「人工·接管」。
+    origin       TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_trade_entry ON trades(entry_ts);
 
@@ -518,6 +523,17 @@ class TradeDB:
         ("trades", "mfe", "ALTER TABLE trades ADD COLUMN mfe REAL"),
         ("trades", "mae", "ALTER TABLE trades ADD COLUMN mae REAL"),
         ("trades", "paper", "ALTER TABLE trades ADD COLUMN paper INTEGER DEFAULT 1"),
+        # ★ ERM-A4（2026-11-27）：这笔仓**是谁开的**。
+        #
+        #   以前靠 `open_reason == '实盘对账接管'` 推断"人工仓"，但那条
+        #   记录的是「我们怎么把它弄进本地账本的」，**不是**「谁下的单」。
+        #   系统策略开的仓一旦被接管（重启、漏账重放），`open_reason`
+        #   也会变成接管，于是系统仓在看板上被显示成「人工·接管」——
+        #   实测 18 笔 donchian 策略仓全是这么被误标的。
+        #
+        #   取值：`system`（我方 AI- 前缀单成交）/ `manual`（系统外成交）
+        #        / `unknown`（查不清，不猜）。空串 = 迁移前的老数据。
+        ("trades", "origin", "ALTER TABLE trades ADD COLUMN origin TEXT DEFAULT ''"),
         ("equity", "paper", "ALTER TABLE equity ADD COLUMN paper INTEGER DEFAULT 1"),
         # 第 127 轮。guard_state 是第 123 轮才建的表，线上那个库现在是【老表】，
         # CREATE TABLE IF NOT EXISTS 对它完全无效——加的四列一列都不会出现。
@@ -758,15 +774,16 @@ class TradeDB:
                     c.execute(
                         "INSERT INTO trades(symbol,side,qty,entry_ts,entry_price,exit_ts,exit_price,"
                         "stop_price,target_price,pnl_gross,fee,pnl_net,mfe,mae,open_reason,"
-                        "close_reason,decision_id,max_hold_bars,paper,strategy)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "close_reason,decision_id,max_hold_bars,paper,strategy,origin)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (d["symbol"], d["side"], d["qty"], d["entry_ts"], d["entry_price"],
                          d.get("exit_ts"), d.get("exit_price"), d.get("stop_price"),
                          d.get("target_price"), d.get("pnl_gross"), d.get("fee", 0),
                          d.get("pnl_net"), d.get("mfe"), d.get("mae"),
                          d.get("open_reason"), d.get("close_reason"),
                          d.get("decision_id"), d.get("max_hold_bars"),
-                         int(d.get("paper", 1)), d.get("strategy", "")))
+                         int(d.get("paper", 1)), d.get("strategy", ""),
+                         d.get("origin", "")))
                 elif kind == "trade_close":
                     # 按 entry_ts + side 精确定位那一笔未平仓，更新而不是插入。
                     #
@@ -1370,13 +1387,18 @@ class TradeDB:
         c = self._ro()
         try:
             out = {}
-            for tid, ets, side, why, stg in c.execute(
+            # ★ ERM-A4：多取 origin —— 「谁开的仓」只认这一列。
+            #   open_reason 记的是「怎么进的本地账」，系统仓被接管后
+            #   也会变成 ADOPT_REASON，据此判来源必然把系统仓误标成人工。
+            for tid, ets, side, why, stg, org in c.execute(
                     "SELECT id, entry_ts, COALESCE(side,''),"
-                    " COALESCE(open_reason,''), COALESCE(strategy,'')"
+                    " COALESCE(open_reason,''), COALESCE(strategy,''),"
+                    " COALESCE(origin,'')"
                     " FROM trades WHERE entry_ts IS NOT NULL").fetchall():
                 out.setdefault(int(ets), {"id": tid, "side": side,
                                           "open_reason": why,
-                                          "strategy": stg})
+                                          "strategy": stg,
+                                          "origin": org})
             return out
         finally:
             c.close()

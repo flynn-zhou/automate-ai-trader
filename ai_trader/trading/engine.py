@@ -961,7 +961,9 @@ class DecisionEngine:
                       fill_fee: float, close_reason: str,
                       exit_ts: int = 0, mfe_mae: bool = True,
                       symbol: str = "", paper: int = 0,
-                      strategy: str = "") -> tuple:
+                      strategy: str = "",
+                      mfe_override: Optional[float] = None,
+                      mae_override: Optional[float] = None) -> tuple:
         """按 lot 结算本次平仓，返回 (毛, 费, 净) 汇总。
 
         每一腿写成**独立的一行** `trades`：entry_price 是它自己的成交价、
@@ -1021,7 +1023,12 @@ class DecisionEngine:
                 f_tot += f
                 n_tot += n
                 _mfe = (_mae) = 0.0
-                if mfe_mae:
+                if mfe_override is not None and mae_override is not None:
+                    # ★ ERM-A3：调用方已经按 1m 行情算好了（重启也不丢），
+                    #   直接用它，不再依赖内存里的 best/worst。
+                    _mfe = round(float(mfe_override), 6)
+                    _mae = round(float(mae_override), 6)
+                elif mfe_mae:
                     _mfe = round((best - float(l["entry"])) * d, 6)
                     _mae = round((worst - float(l["entry"])) * d, 6)
                 try:
@@ -1110,6 +1117,95 @@ class DecisionEngine:
             # 属于哪一笔仓"要先知道仓是多少），而且它自己会再查一次
             # 交易所状态。
             await self._sync_working_orders()
+            # ★ ERM-A2：挂单刚同步完，此刻 `working_orders.stop_price`
+            #   才是交易所的真实触发价。必须立刻把它桥回持仓，
+            #   否则后面所有以 R 计的判断都在用旧止损。
+            self._bridge_real_stop()
+
+    def _bridge_real_stop(self) -> None:
+        """把交易所侧**真实止损触发价**写回持仓（ERM-A2，2026-11-27）。
+
+        为什么必须有这条线：
+          用户会在手机 App 上手动改止损（11-27 实测 62300 → 62200），
+          交易所随即生成一张新条件单。而 `pos["stop"]` 还是接管时算出来的
+          **62848.81**，于是：
+
+            · 引擎以为止损在 62848.81，真实触发在 62200 —— 差 648 点；
+            · 1R 从 352 点被算成 1000.8 点，**差 2.8 倍**；
+            · MFE 从 1.08R 被算成 0.38R，一切「该不该出、回吐了多少」
+              的判断全部失真。
+
+        而真实值其实**一直在库里**：`working_orders.stop_price` 每 5 分钟
+        从交易所同步（`_sync_working_orders`）。缺的只是这条回写的线 ——
+        数据早就有了，没人接线。
+
+        纪律：
+          · 只认 `purpose='stop'` 且 `reduce_only=1` 的单，别把开仓单当止损；
+          · 数量必须与持仓对得上（差一个粉尘以内），否则可能是别的仓的；
+          · 只在**真有变化**时记录，避免每 5 分钟刷一条噪声；
+          · 绝不抛异常 —— 拿不到真实止损时沿用现有值，比中断对账安全。
+        """
+        tdb = getattr(self, "db", None)
+        if tdb is None:
+            return
+        try:
+            orders = tdb.working_orders(active_only=True, limit=50)
+        except Exception as e:                               # noqa: BLE001
+            logger.warning("[止损桥接] 读挂单失败：%s", e)
+            return
+        if not orders:
+            return
+        for which in ("pos", "adopted"):
+            slot = getattr(self, "adopted_pos" if which == "adopted" else "pos",
+                           None)
+            if not slot:
+                continue
+            try:
+                qty = abs(float(slot.get("qty") or 0.0))
+                if qty <= 0:
+                    continue
+                side = self._norm_side(slot.get("side"))
+                # 平空 = BUY，平多 = SELL
+                close_side = "BUY" if side == "short" else "SELL"
+                real = 0.0
+                for o in orders:                      # 已按 updated_ts 倒序
+                    if str(o.get("purpose") or "") != "stop":
+                        continue
+                    if not int(o.get("reduce_only") or 0):
+                        continue
+                    if str(o.get("side") or "").upper() != close_side:
+                        continue
+                    if abs(abs(float(o.get("qty") or 0.0)) - qty) > 1e-6:
+                        continue
+                    sp = float(o.get("stop_price") or 0.0)
+                    if sp > 0:
+                        real = sp
+                        break
+                if real <= 0:
+                    continue
+                old = float(slot.get("stop") or 0.0)
+                if old > 0 and abs(real - old) < 1e-6:
+                    continue                          # 没变，不刷噪声
+                slot["stop"] = real
+                # R 口径同步落库，供看板与统计直接读
+                entry = float(slot.get("entry") or 0.0)
+                r_dist = abs(entry - real) if entry > 0 else 0.0
+                slot["r_dist"] = r_dist
+                logger.warning("[止损桥接] %s 真实止损 %.2f（原 %.2f，差 %+.2f）"
+                               "→ 1R 从 %.2f 改为 %.2f 点",
+                               which, real, old, real - old,
+                               abs(entry - old) if entry > 0 and old > 0 else 0.0,
+                               r_dist)
+                try:
+                    tdb.log_risk(
+                        "stop_price_drift",
+                        "%s: 交易所真实止损 %.2f，本地原为 %.2f（差 %+.2f）"
+                        "→ 已同步，1R=%.2f 点"
+                        % (which, real, old, real - old, r_dist))
+                except Exception:                     # noqa: BLE001
+                    pass
+            except Exception as e:                   # noqa: BLE001
+                logger.warning("[止损桥接] %s 处理失败：%s", which, e)
 
     async def _sync_working_orders(self) -> None:
         """把本地挂单账和交易所对齐（第 131 轮）。
@@ -1369,6 +1465,8 @@ class DecisionEngine:
                     continue
                 # 先试着还原真实平仓价（地板单/接管止损单成交）
                 _real = await self._resolve_closed_slot_price(_slot)
+                _xts = int(time.time() * 1000)
+                _mfe, _mae = await self._mfe_mae_from_bars(_slot, _xts)
                 if _real:
                     _xp, _xfee, _src = _real
                     _pnl = (float(_xp) - float(_slot["entry"])) * float(_slot["qty"])
@@ -1385,10 +1483,11 @@ class DecisionEngine:
                         _slot, float(_slot["qty"]), float(_xp),
                         float(_xfee or 0.0),
                         "实盘对账：交易所已无此仓（%s）" % _src,
-                        exit_ts=int(time.time() * 1000),
+                        exit_ts=_xts,
                         mfe_mae=False, symbol=self.tcfg.symbol,
                         paper=int(_slot.get("paper") or 0),
-                        strategy=getattr(self.tcfg, "strategy", ""))
+                        strategy=getattr(self.tcfg, "strategy", ""),
+                        mfe_override=_mfe, mae_override=_mae)
                     if _which == "adopted":
                         self.adopted_pos = None
                     else:
@@ -1411,12 +1510,15 @@ class DecisionEngine:
                 self._settle_close(
                     _slot, float(_slot["qty"] or 0.0), 0.0, 0.0,
                     "实盘对账：交易所已无此仓（价未知，按入场价占位）",
-                    exit_ts=int(time.time() * 1000), mfe_mae=False,
+                    exit_ts=_xts, mfe_mae=False,
                     symbol=self.tcfg.symbol,
                     # 按这笔仓【原本】的来历记账，不能一律记成真实交易：
                     # 从纸面切到实盘后，库里遗留的纸面仓会走到这条路径。
                     paper=int(_slot.get("paper") or 0),
-                    strategy=getattr(self.tcfg, "strategy", ""))
+                    strategy=getattr(self.tcfg, "strategy", ""),
+                    # ★ 价未知也要把 MFE/MAE 记准：这一列恰恰是用来判断
+                    #   「出场是否过早」的，丢了它这条记录就彻底没有价值。
+                    mfe_override=_mfe, mae_override=_mae)
                 if _which == "adopted":
                     self.adopted_pos = None
                 else:
@@ -1460,13 +1562,16 @@ class DecisionEngine:
                     float(_slot.get("qty") or 0.0), _ex_side)
                 try:
                     # ★ BOOK-1：逐腿关账（价未知 → 按各腿入场价占位，盈亏 0）
+                    _dts = int(time.time() * 1000)
+                    _dm, _da = await self._mfe_mae_from_bars(_slot, _dts)
                     self._settle_close(
                         _slot, float(_slot.get("qty") or 0.0), 0.0, 0.0,
                         "实盘对账：方向与交易所相反，按交易所为准",
-                        exit_ts=int(time.time() * 1000), mfe_mae=False,
+                        exit_ts=_dts, mfe_mae=False,
                         symbol=self.tcfg.symbol,
                         paper=int(_slot.get("paper") or 0),
-                        strategy=getattr(self.tcfg, "strategy", ""))
+                        strategy=getattr(self.tcfg, "strategy", ""),
+                        mfe_override=_dm, mae_override=_da)
                 except Exception:
                     logger.error("[对账] 关账失败（方向冲突，继续）", exc_info=True)
                 if _which == "adopted":
@@ -1663,12 +1768,25 @@ class DecisionEngine:
                 #   `int(time.time()*1000)` 分别取就会差 1ms，于是平仓时
                 #   找不到行、UPDATE 影响 0 行、那行永远开着 → 对账硬停。
                 _now = int(time.time() * 1000)
+                # ★ ERM-A4：在这一刻把「谁开的」钉死。
+                #   接管之后 open_reason 一律是 ADOPT_REASON，光看它分不出
+                #   「人工手动开的」和「系统开的、只是被重新接管了一次」——
+                #   实测 18 笔 donchian 系统仓就是这么被误标成人工的。
+                #   来源只能问交易所：差额是否由我方 AI- 前缀单解释。
+                #   查不清就写 unknown，绝不猜（标错了，"策略到底赚不赚钱"
+                #   这个结论就整个不可信）。
+                try:
+                    _prov, _ = await self._classify_position_delta(delta)
+                except Exception as e:                       # noqa: BLE001
+                    logger.warning("[对账] 判定持仓来源失败，记 unknown：%s", e)
+                    _prov = PROV_UNKNOWN
                 self.db.log_trade({
                     "symbol": self.tcfg.symbol, "side": side, "qty": qty_delta,
                     "entry_ts": _now, "entry_price": entry,
                     "stop_price": stop, "target_price": 0.0,
                     "open_reason": ADOPT_REASON, "paper": 0,
                     "strategy": self.tcfg.strategy,
+                    "origin": _prov,
                     "max_hold_bars": 10 ** 9 if self._is_chan()
                     else self.tcfg.max_hold_bars})
                 # ★ 注意：`_now` 在上面（log_trade 之前）就取好了，
@@ -3864,7 +3982,9 @@ class DecisionEngine:
                     "fee": pos["fee"],
                     "open_reason": pos.get("open_reason", ""),
                     "paper": int(pos.get("paper") or 0),
-                    "strategy": getattr(self.tcfg, "strategy", "")})
+                    "strategy": getattr(self.tcfg, "strategy", ""),
+                    # 减仓后剩下的这部分，来源跟原仓一样（别重新判）
+                    "origin": pos.get("origin") or ""})
             except Exception as e:
                 logger.error("[接管] 减仓后补记剩余仓失败（内存仍是正确数量）：%s", e)
                 self.db.log_risk("adopted_remain_unbooked", str(e)[:200])
@@ -5010,7 +5130,7 @@ class DecisionEngine:
                 "entry_ts": now_ms, "entry_price": entry,
                 "stop_price": stop, "target_price": target,
                 "fee": open_fee, "open_reason": PENDING_FILL_REASON, "paper": 0,
-                "strategy": self.tcfg.strategy,
+                "strategy": self.tcfg.strategy, "origin": "system",
                 "max_hold_bars": self.tcfg.max_hold_bars})
         except Exception as e:
             logger.error("[挂单] %s 成交落账失败：%s", th.thesis_id, e, exc_info=True)
@@ -6457,7 +6577,7 @@ class DecisionEngine:
                            "max_hold_bars": plan.max_hold_bars or self.tcfg.max_hold_bars,
                            "open_reason": sig["reason"][:300], "fee": fill.fee,
                            "paper": 1 if self.ex.name == "paper" else 0,
-                           "strategy": self.tcfg.strategy})
+                           "strategy": self.tcfg.strategy, "origin": "system"})
         # 启动对账到这里才算兑现。不在这里清掉的话，标志会一直挂着：
         # 这笔仓一旦靠熔断止损平掉而价格仍在均线上方，就会立刻无条件补回，
         # 绕过"必须等下一根 4h 才能重入"的规则。
@@ -7068,6 +7188,56 @@ class DecisionEngine:
         except Exception:                                # noqa: BLE001
             pass
 
+    async def _mfe_mae_from_bars(self, slot: dict, exit_ts: int):
+        """按**官方 1m**回算这笔仓的 MFE/MAE（ERM-A3）。
+
+        为什么不用内存里的 `best/worst`：
+          它们确实在 `_step_adopted_exit` / `_manage` 里维护着，但
+          **从不落库**。11-27 那单中途重启过两次（15:16、15:23），
+          重启后 `best/worst` 从入场价重新开始，于是：
+
+            · `best` 变成 15:23 之后的最低点（615xx），不是真正的 61468.4；
+            · MFE 被少算一大半，"这笔出场是不是太早"从此无从判断。
+
+          按行情重算则与重启无关，而且与 `live_ledger` 展示的 MFE/MAE
+          同一口径（那边也是拉 1m 算的）。
+
+        Returns:
+            ``(mfe, mae)``；取不到行情返回 ``(None, None)``，调用方退回原逻辑。
+            口径：mfe 为正、mae 为负，都是**相对入场价的价格偏移**。
+        """
+        try:
+            entry_ts = int(slot.get("entry_ts") or 0)
+            entry = float(slot.get("entry") or 0.0)
+            if entry_ts <= 0 or entry <= 0:
+                return None, None
+            end = int(exit_ts or time.time() * 1000)
+            if end <= entry_ts:
+                return None, None
+            from ..market import official as _off
+            now = int(time.time() * 1000)
+            raw = _off.fetch_range(_off.DEFAULT_FAPI, self.tcfg.symbol, "1m",
+                                   entry_ts, end_ms=end)
+            bars = [g for g in (_off.parse_ohlcv(x, 60_000, now_ms=now)
+                                for x in (raw or [])) if g is not None]
+            if not bars:
+                return None, None
+            hi = max(float(b[2]) for b in bars)
+            lo = min(float(b[3]) for b in bars)
+            d = -1.0 if self._norm_side(slot.get("side")) == "short" else 1.0
+            # 多头：mfe 看最高、mae 看最低；空头方向取反，两者都各自对着有利/不利。
+            # ★ 夹紧到定案口径（mfe ≥ 0、mae ≤ 0）：价格从没朝有利方向走过时
+            #   直算会得到负的 mfe，那是「没有这一段」，不是负的偏移。
+            #   与 tools/backfill_mfe_mae.py 同一套算法，两边必须一致。
+            _mfe = round((hi - entry) * d, 6) if d > 0 \
+                else round((lo - entry) * d, 6)
+            _mae = round((lo - entry) * d, 6) if d > 0 \
+                else round((hi - entry) * d, 6)
+            return max(0.0, _mfe), min(0.0, _mae)
+        except Exception as e:                               # noqa: BLE001
+            logger.warning("[MFE] 按行情回算失败（退回 best/worst）：%s", e)
+            return None, None
+
     async def _resolve_closed_slot_price(self, slot):
         """交易所已无此仓时，反查**是谁把它平掉的、平在什么价**。
 
@@ -7120,9 +7290,92 @@ class DecisionEngine:
                     continue
                 fee = abs(float(px * got) * 0.0005)      # taker 0.05% 估
                 return px, fee, "%s %s" % (_src, _cid)
+
+            # ★ ERM-A1（2026-11-27）：上面的 client_id 全部落空时，再退一步
+            #   **问交易所的成交流水**。为什么必须补这一层：
+            #
+            #   用户会在手机 App 上手动改止损/改止盈，交易所随即生成一张
+            #   **不属于我们命名空间**的条件单。11-27 那单实测：
+            #     我方  AI-SL-<ts>   @ 62848.80（系统挂的，没人碰）
+            #     真实  aos_gmJNVli… @ 62200.00（用户手动改的，真正触发的那张）
+            #   它既不是 AI-SL- 也不是 AI-SLP-，上面两次查询必然落空，
+            #   于是整笔真实亏损被记成 0 —— 那单实际亏 12.558 USDT，
+            #   账本记 0.0000，就是这条路径造成的。
+            #
+            #   流水里带 qty / price / commission，能直接算出这笔仓的
+            #   真实平仓均价和手续费，不需要任何推测。
+            _ut = await self._close_from_user_trades(slot)
+            if _ut is not None:
+                return _ut
         except Exception as e:                               # noqa: BLE001
             logger.warning("[对账] 还原平仓价失败（退回占位记账）：%s", e)
         return None
+
+    async def _close_from_user_trades(self, slot):
+        """按交易所成交流水反推这笔仓的**真实平仓均价**（ERM-A1 兜底）。
+
+        判据（缺一不可，宁可返回 None 也不猜价）：
+          · 方向与持仓**相反**（平空 = BUY）
+          · 成交时间 >= 入场时间
+          · 累计数量**覆盖**这笔仓（差一个粉尘以内）
+
+        价格 = 覆盖部分的成交量加权均价；手续费 = 对应笔的 commission 之和。
+
+        ★ 为什么是「累计到覆盖为止」而不是「取全部同向成交」：
+          同一方向下可能还有别的仓留下的成交，全取会把别人的价摊进均价，
+          而且摊得毫无痕迹。按时间顺序吃到刚好覆盖就停，语义是确定的。
+
+        ★ 为什么按比例摊手续费：部分取用一笔成交时（它同时平了别的仓），
+          整笔费记进来会高估这笔的成本。按 qty 比例摊是唯一自洽的做法。
+        """
+        fn = getattr(self.ex, "user_trades", None)
+        if fn is None:
+            return None
+        entry_ts = int(slot.get("entry_ts") or 0)
+        qty = abs(float(slot.get("qty") or 0.0))
+        if entry_ts <= 0 or qty <= 0:
+            return None
+        side = self._norm_side(slot.get("side"))
+        want = "BUY" if side == "short" else "SELL"
+        # 往回翻够用就行：仓位不会比入场早，多留 2 天容差。
+        days = int(max(1.0, (time.time() * 1000 - entry_ts) / 86400000.0) + 2)
+        if days > 30:
+            days = 30
+        try:
+            fills = await fn(days_back=days)
+        except Exception as e:                               # noqa: BLE001
+            logger.warning("[对账] 拉成交流水失败：%s", e)
+            return None
+        covered = 0.0
+        notional = 0.0
+        fee = 0.0
+        used = 0
+        for f in fills or []:
+            if int(f.get("ts") or 0) < entry_ts:
+                continue
+            if str(f.get("side") or "").upper() != want:
+                continue
+            q = abs(float(f.get("qty") or 0.0))
+            px = float(f.get("price") or 0.0)
+            if q <= 0 or px <= 0:
+                continue
+            take = min(q, qty - covered)
+            if take <= 0:
+                break
+            covered += take
+            notional += px * take
+            fee += abs(float(f.get("commission") or 0.0)) * (take / q)
+            used += 1
+            if covered >= qty - 1e-9:
+                break
+        if covered <= 0 or notional <= 0:
+            return None
+        if covered + 1e-9 < qty:
+            # 流水只覆盖了一部分：剩下的不是这些成交平的，别拿它当整笔的价。
+            logger.warning("[对账] 成交流水只覆盖 %.6f/%.6f，不据此还原整笔",
+                           covered, qty)
+            return None
+        return notional / covered, fee, "交易所成交流水 %d 笔" % used
 
     async def _algo_fill_price(self, o):
         """从一张"可能是条件单"的订单对象里取出**真实成交价与成交量**。

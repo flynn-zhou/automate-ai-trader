@@ -271,7 +271,21 @@ def mark_source(rounds: Sequence[dict], trade_index: dict) -> None:
         why = (info.get("open_reason") or "").strip()
         r["trade_id"] = info.get("id")
         r["open_reason"] = why
-        if why and why == "实盘对账接管":
+        # ★ ERM-A4（2026-11-27）：来源只认 `origin` 这一列。
+        #
+        #   以前用 `open_reason == '实盘对账接管'` 判「人工仓」，但那条记录
+        #   的是「我们怎么把它弄进本地账本的」，**不是**「谁下的单」。
+        #   系统策略开的仓，只要被接管过一次（重启、漏账重放），
+        #   open_reason 也会变成接管 —— 于是看板上系统仓被显示成
+        #   「人工 · 接管」。实测 18 笔 donchian 策略仓全是这么被误标的。
+        #
+        #   `origin` 在接管那一刻由「差额是否由我方 AI- 前缀单解释」钉死，
+        #   之后不再改写。空串 = 迁移前的老数据，退回旧启发式。
+        org = (info.get("origin") or "").strip().lower()
+        if org in ("system", "manual", "unknown"):
+            r["source"] = org
+        elif why and why == "实盘对账接管":
+            # 老数据兜底：没有 origin 时，接管记录仍按人工处理（宁可保守）。
             r["source"] = "adopted"
         elif info.get("strategy"):
             r["source"] = "strategy"

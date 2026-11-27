@@ -179,7 +179,10 @@ def test_evo_arrays_are_aligned_and_match_db(c, iv, ms, limit):
     assert all(ts[i + 1] - ts[i] == ms for i in range(len(ts) - 1)), \
         "相邻两根间隔不等于该周期"
 
-    real = _direct("SELECT ts,o,c,l,h FROM kbar_evolution "
+    # ★ 2026-11-27：bars 从 5 元组扩到 6 元组（末尾追加成交量）。
+    #   前端量能副图要用它；`[ts,o,c,l,h]` 这 5 位的**顺序不变**，
+    #   所以老消费方（`pack_api`、`dash_range.html`）一行都不用改。
+    real = _direct("SELECT ts,o,c,l,h,vol FROM kbar_evolution "
                    "WHERE symbol=? AND interval_ms=? AND o IS NOT NULL "
                    "ORDER BY ts DESC LIMIT ?", (SYM, ms, limit))[::-1]
     assert len(real) == n

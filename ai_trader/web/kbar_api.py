@@ -265,7 +265,8 @@ def evo():
     for r in evo:
         ts = int(r["ts"])
         s = shape.get(ts)
-        out_bars.append([ts, r["o"], r["c"], r["l"], r["h"]])
+        out_bars.append([ts, r["o"], r["c"], r["l"], r["h"],
+                         r["vol"] if "vol" in r.keys() else None])
         out_label.append(s["label"] if s else None)
         out_states.append(s["states"] if s else None)
         out_ntouch.append(r["n_touch"])
@@ -277,7 +278,8 @@ def evo():
         "empty": False,
         "last_ts": last,
         "window": {"n": len(evo), "first_ts": ts_list[0], "last_ts": last},
-        # 与 _chart_js 同序：ts,o,c,l,h —— 前端两套图共用一份解析代码
+        # 与 _chart_js 同序：ts,o,c,l,h,vol —— 前端两套图共用一份解析代码。
+        # vol 放第 6 位（老契约只读前 5 位，所以是纯追加）。
         "bars": out_bars,
         "label": out_label,
         "states": out_states,

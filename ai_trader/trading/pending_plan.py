@@ -91,6 +91,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..config import DEFAULT_SURPRISE_PTS
+from ..market.official import SRC_OFFICIAL as _OFFICIAL
 from . import thesis as T
 
 # ---------------------------------------------------------------- 开关
@@ -921,11 +922,22 @@ class PlanContext:
 
     def __init__(self, bars15: Sequence[Any], book: T.LineBook,
                  bars_1h: Sequence[Any] = (), bars_5m: Sequence[Any] = (),
-                 windows: Optional[Sequence["OpenWindow"]] = None):
+                 windows: Optional[Sequence["OpenWindow"]] = None,
+                 h1_src: Optional[Dict[int, str]] = None):
         self.bars15 = [_norm(b) for b in (bars15 or ())]
         self.book = book
         self.set_bars_5m(bars_5m)
         self.set_bars_1h(bars_1h)
+        # 1h 数据的来源标记 {ts: 'official'|'local'|None}。
+        #
+        # None（不传）= **不启用**这道闸。理由：单元测试、离线回放、回测
+        # 都构造不出这个信息，硬要求会让它们全部改一遍，而它们测的不是这件事。
+        # 生产只有 `PlanSource.context()` 一处组装上下文，它必传，
+        # 并且有测试锁住"plan_source 必须把 h1_src 带下去"这一条 ——
+        # 闸门失效的唯一方式就是这里漏传，所以把漏传本身变成测试用例。
+        self.h1_src = None if h1_src is None else dict(h1_src)
+        # 上一次 1h 被拒的原因：让上层能区分"没有 1h 数据"和"1h 没对过账"。
+        self.h1_reject: Optional[str] = None
         self._b15_ts = [b.ts for b in self.bars15]
         # ★ None 与 [] 在这里**语义不同**，不能合并：
         #   None = 调用方没提供窗口（只验形状的单元测试用，不做窗口过滤）；
@@ -987,7 +999,19 @@ class PlanContext:
         return self._h1[i] if i >= 0 else None
 
     def h1_prev2_amp(self, close_ms: int) -> Optional[float]:
-        """前两根已收盘 1h 里 h−l **较大**的那根。这是止损的参照振幅。"""
+        """前两根已收盘 1h 里 h−l **较大**的那根。这是止损的参照振幅。
+
+        ★ 数据来源闸（2026-11-27 加）：这两根里只要有一根的 `src` 不是交易所
+          官方（`official`），就**不返回振幅**（返回 None → 该形态本根不出计划）。
+
+        为什么必须拒、而不是"凑合用"：本地 1h 是逐笔聚合出来的，断线/重启会
+        丢成交。2026-11-27 实测 999 根里 19.4% 的振幅不足真值 80%，最坏一根
+        0.1 点（官方 1334.7 点）。而这个数会一路乘进定价：
+        `target = 1h_amp × target_mult`、`stop = max(1h_amp × stop_frac, ...)`。
+        振幅偏小 → 止盈贴脸、止损静默退化到 5m 下限，而账上仍记 1R。
+        宁可不做这笔，也不拿没对过账的振幅定价。
+        """
+        self.h1_reject = None
         i = self._h1_index(close_ms, self.MAX_STALE_1H_MS)
         if i < 0:
             return None
@@ -996,6 +1020,10 @@ class PlanContext:
             if k < 0:
                 continue
             b = self._h1[k]
+            if self.h1_src is not None:
+                if self.h1_src.get(int(b.ts)) != _OFFICIAL:
+                    self.h1_reject = "h1_unverified"
+                    return None
             amps.append(float(b.h) - float(b.l))
         return max(amps) if amps else None
 
@@ -1998,7 +2026,12 @@ def _build(kind: str, direction: str, order_type: str, i: int,
     close_ms = int(decision_ts) if decision_ts else bar.ts + _space_ms(space)
     h1 = ctx.h1_prev2_amp(close_ms)
     amp5 = ctx.amp5_at(close_ms)
-    if h1 is None or amp5 is None:
+    if h1 is None:
+        # 区分「根本没有 1h 数据」和「1h 没跟交易所对过账」。
+        # 混成 no_amp 的话，线上看到 no_amp 根本不知道是缺数据还是数据脏 ——
+        # 而这两种情况的处置完全不同（等数据 vs 修数据源）。
+        return None, (ctx.h1_reject or "no_amp")
+    if amp5 is None:
         return None, "no_amp"
     # ---- 趋势背景（ema20/ema50 的位置 + 斜率 + 开口）----
     #

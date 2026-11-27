@@ -38,10 +38,14 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
+import logging
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import pending_plan as P
 from . import thesis as T
+
+logger = logging.getLogger(__name__)
 
 #: 生产库默认路径（相对仓库根）。
 DEFAULT_KBAR_DB = os.path.join("data", "kbar.db")
@@ -154,6 +158,31 @@ class PlanSource:
         return [P._Bar(int(r[0]), float(r[1]), float(r[2]), float(r[3]),
                        float(r[4])) for r in rows]
 
+    def _h1_src_map(self) -> Dict[int, Optional[str]]:
+        """`{ts: 'official'|'local'|None}` —— 每根 1h 的数据来源。
+
+        决策闸要用它：`PlanContext.h1_prev2_amp()` 只接受 official 的振幅，
+        因为本地 1h 是逐笔聚合出来的，长周期会因断线丢成交而偏窄
+        （实测 19.4% 的小时振幅不足真值 80%）。
+
+        取不到 src 列（老库还没迁移）时返回 **{}**，也就是"全部未验证"。
+        这是刻意的 fail-closed：宁可暂时不出三引线计划，也不要拿没对过账的
+        振幅定价。空 dict 与 None 的区别就在这 —— None 表示"不启用闸门"，
+        只有测试/回测才会那样构造上下文。
+        """
+        con = _ro(self.range_db)
+        try:
+            rows = con.execute(
+                "select ts, src from bars_1h where symbol=?",
+                (self.symbol,)).fetchall()
+        except Exception as e:
+            logger.warning("读 bars_1h.src 失败（将按「全部未验证」处理，"
+                           "三引线暂不出计划）：%s", str(e)[:120])
+            return {}
+        finally:
+            con.close()
+        return {int(r[0]): (r[1] if len(r) > 1 else None) for r in rows}
+
     def _tags(self) -> Dict[int, Tuple[str, str]]:
         """`range_evolution` 的 `(tag, direction)`，按 1h 整点索引。"""
         con = _ro(self.range_db)
@@ -190,7 +219,7 @@ class PlanSource:
             book = T.LineBook()
         windows = self._windows(b1h, book)
         return P.PlanContext(bars15=b15, book=book, bars_1h=b1h, bars_5m=b5,
-                             windows=windows)
+                             windows=windows, h1_src=self._h1_src_map())
 
     def _windows(self, b1h: Sequence[Any], book: Any) -> List[Any]:
         """开仓窗口：只在「顺向带量突破 → 下一个区间形成过程」里出计划。"""
@@ -257,6 +286,26 @@ class PlanSource:
         plans.extend(eplans)
         for k, v in estats.items():
             stats[k] = stats.get(k, 0) + v
+
+        # ---- 数据质量闸的**可见性** ----
+        # 闸门本身在 `PlanContext.h1_prev2_amp()` 里（拒收未对账的 1h 振幅），
+        # 那里只能让形态返回 None，形态自己不会喊。这里补一次告警：
+        # 否则"1h 没验证过 → 三引线不出计划"在线上和"这几天没形态"
+        # 长得一模一样 —— 沉默的失效比报错危险得多。
+        # 按 1h 节流：一个坏小时只喊一次，不刷屏。
+        # ★ stats 的键是 `形态名:原因`（detect_all 里 `"%s:%s" % (label, why)`），
+        #   所以必须按后缀数，不能 `stats.get("h1_unverified")` —— 那样恒为 0，
+        #   告警永远不会响，闸门就变成静默失效（本仓库栽过好几次的那个坑）。
+        _bad = sum(int(v) for k, v in stats.items()
+                   if str(k).endswith(":h1_unverified"))
+        if _bad:
+            _now = int(time.time())
+            if _now - int(getattr(self, "_h1_warn_ts", 0) or 0) >= 3600:
+                self._h1_warn_ts = _now
+                logger.warning(
+                    "1h 数据未对账：本根 %d 个形态因 h1_prev2_amp 被拒"
+                    "（stops/targets 依赖它的振幅）。跑 tools/rebuild_range_1h.py "
+                    "把 bars_1h 刷成交易所官方值；在此之前三引线不出计划。", _bad)
         return plans, stats
 
     @staticmethod

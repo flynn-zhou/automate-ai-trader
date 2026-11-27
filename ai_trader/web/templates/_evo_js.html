@@ -289,9 +289,22 @@
     }
   }
 
+  /// 成交量刻度用 k/M 简写：这个轴的刻度只有 10px，写全 "21779.999"
+  /// 会把右侧留白撑破，而量级对"放量/缩量"的判断毫无信息量。
+  function fmtVol(v) {
+    if (v == null || isNaN(v)) return "";
+    if (v >= 1e6) return (v / 1e6).toFixed(1) + "M";
+    if (v >= 1e3) return (v / 1e3).toFixed(1) + "k";
+    return Number(v).toFixed(0);
+  }
+
   function render(d) {
     var bars = d.bars;
     var cats = bars.map(function (b) { return lab(b[0]); });
+    // 成交量：第 6 位（老数据没有就留空，绝不当 0 —— 0 会被画成"确实没成交"）
+    var vols = bars.map(function (b) {
+      return (b.length > 5 && b[5] != null) ? Number(b[5]) : "-";
+    });
 
     // ---------------- 结论筛选：先算出每个下标"该不该亮" ----------------
     // 只在 render 里算，不在 render 里改 picked —— 渲染保持无副作用。
@@ -368,7 +381,10 @@
                   "开 <span style='color:" + c2 + "'>" + fmt(b[1]) + "</span><br/>" +
                   "高 <span style='color:" + c2 + "'>" + fmt(b[4]) + "</span><br/>" +
                   "低 <span style='color:" + c2 + "'>" + fmt(b[3]) + "</span><br/>" +
-                  "收 <span style='color:" + c2 + "'>" + fmt(b[2]) + "</span>";
+                  "收 <span style='color:" + c2 + "'>" + fmt(b[2]) + "</span>" +
+                  (b.length > 5 && b[5] != null
+                     ? "<br/>量 <span style='color:#8b95a7'>" +
+                       fmtVol(b[5]) + "</span>" : "");
           var l = d.label[i];
           if (l) {
             s += "<br/>结论 <b style='color:" + (LCOLOR[l] || "#e6e8eb") + "'>" +
@@ -384,9 +400,12 @@
                 textStyle: { color: "#9aa1ac" }, top: 2,
                 itemWidth: 12, itemHeight: 8 },
       axisPointer: { link: [{ xAxisIndex: "all" }] },
+      // 三块 grid：K 线 / 成交量 / 结论带。
+      // 结论带必须留在最底 —— 它是"每根的颜色"，贴在时间轴上方才好对位。
       grid: [
-        { left: 18, right: 76, top: 30, height: 408 },
-        { left: 18, right: 76, top: 452, height: 26 }
+        { left: 18, right: 76, top: 30, height: 420 },
+        { left: 18, right: 76, top: 458, height: 58 },
+        { left: 18, right: 76, top: 528, height: 26 }
       ],
       xAxis: [
         { type: "category", data: cats, gridIndex: 0, boundaryGap: true,
@@ -396,6 +415,11 @@
           splitLine: { show: false },
           axisPointer: { label: { backgroundColor: "#3b82f6" } } },
         { type: "category", data: cats, gridIndex: 1, boundaryGap: true,
+          axisLine: { lineStyle: { color: "#2a2e37" } },
+          axisLabel: { show: false },
+          axisTick: { show: false },
+          splitLine: { show: false } },
+        { type: "category", data: cats, gridIndex: 2, boundaryGap: true,
           axisLine: { lineStyle: { color: "#2a2e37" } },
           axisLabel: { color: "#8b95a7", fontSize: 10, interval: "auto" },
           axisTick: { show: false },
@@ -407,13 +431,19 @@
           axisLabel: { color: "#9aa1ac", fontSize: 11, margin: 10,
                        formatter: function (v) { return Number(v).toFixed(1); } },
           splitLine: { lineStyle: { color: "rgba(42,46,55,.6)" } } },
-        { gridIndex: 1, min: 0, max: 1, show: false }
+        // 量能轴：不画横向网格线（会横穿 K 线），min 固定 0 —— 从 0 起才是真话
+        { gridIndex: 1, min: 0, scale: false, position: "right",
+          axisLine: { lineStyle: { color: "#2a2e37" } },
+          axisLabel: { color: "#8b95a7", fontSize: 10, margin: 8,
+                       formatter: fmtVol },
+          splitLine: { show: false } },
+        { gridIndex: 2, min: 0, max: 1, show: false }
       ],
       dataZoom: [
-        { type: "inside", xAxisIndex: [0, 1],
+        { type: "inside", xAxisIndex: [0, 1, 2],
           start: zwin ? zwin.start : Math.max(0, 100 - 12000 / bars.length),
           end: zwin ? zwin.end : 100 },
-        { type: "slider", xAxisIndex: [0, 1], height: 20, bottom: 12,
+        { type: "slider", xAxisIndex: [0, 1, 2], height: 20, bottom: 12,
           backgroundColor: "#141821", borderColor: "#2a2e37",
           fillerColor: "rgba(59,130,246,.15)",
           handleStyle: { color: "#3b82f6" }, textStyle: { color: "#9aa1ac" } }
@@ -423,7 +453,14 @@
           data: ohlc,
           itemStyle: { color: "#22c55e", color0: "#ef4444",
                        borderColor: "#22c55e", borderColor0: "#ef4444" } },
-        { name: "结论", type: "bar", xAxisIndex: 1, yAxisIndex: 1,
+        { name: "成交量", type: "bar", xAxisIndex: 1, yAxisIndex: 1,
+          data: vols, barMaxWidth: 10, silent: true, animation: false,
+          itemStyle: { color: function (p) {
+            var b = bars[p.dataIndex];
+            if (!b || b.length < 6 || b[5] == null) return "rgba(59,67,81,.55)";
+            return b[2] >= b[1] ? "rgba(34,197,94,.55)" : "rgba(239,68,68,.55)";
+          } } },
+        { name: "结论", type: "bar", xAxisIndex: 2, yAxisIndex: 2,
           data: band, barWidth: "86%", silent: false, animation: false }
       ].concat(showRx ? [rxSeries(1, "收回原侧", "#22c55e"),
                          rxSeries(0, "被压到另一侧", "#ef4444")] : [])

@@ -144,28 +144,41 @@ const sleep = (ms) => new Promise(function (r) { setTimeout(r, ms); });
   }
   if (lastOption) {
     const o = lastOption;
-    check(o.grid && o.grid.length === 2, 'grid 不是 2 个（主图 + 结论带）');
-    check(o.xAxis && o.xAxis.length === 2, 'xAxis 不是 2 个');
-    if (o.xAxis && o.xAxis.length === 2) {
+    // 2026-11-27：主图下面加了「成交量」副图，所以主图/成交量/结论带 = 3 个
+    // grid、3 条 x 轴、dataZoom 驱动 [0,1,2]。
+    //
+    // ★ 这不是放宽标准：加一条轴就多一处"类别不同源"的错位风险，
+    //   所以下面把"三条轴的数据必须逐字相等"当成红线（原来只查两条）。
+    check(o.grid && o.grid.length === 3, 'grid 不是 3 个（主图 + 成交量 + 结论带）');
+    check(o.xAxis && o.xAxis.length === 3, 'xAxis 不是 3 个');
+    if (o.xAxis && o.xAxis.length === 3) {
       check(JSON.stringify(o.xAxis[0].data) === JSON.stringify(o.xAxis[1].data),
+            '主图与成交量的类别不一致 —— 副图会整体错位');
+      check(JSON.stringify(o.xAxis[0].data) === JSON.stringify(o.xAxis[2].data),
             '主图与结论带的类别不一致 —— 副图会整体错位');
     }
     check(o.dataZoom && o.dataZoom.length === 2, 'dataZoom 不是 2 个');
     if (o.dataZoom && o.dataZoom[0]) {
-      check(JSON.stringify(o.dataZoom[0].xAxisIndex) === '[0,1]',
-            'dataZoom 没同时驱动主图和结论带');
+      check(JSON.stringify(o.dataZoom[0].xAxisIndex) === '[0,1,2]',
+            'dataZoom 没同时驱动主图/成交量/结论带');
     }
     const names = (o.series || []).map(function (s) { return s.name; });
     check(names[0] === 'K线', '第一个 series 不是 K 线：' + names);
-    check(names[1] === '结论', '第二个 series 不是结论带：' + names);
+    // ★ 用**名字**定位结论带，不用下标：下标会随"又加了一个副图"而失效，
+    //   而失效方式是紫带被当成 K 线查（查不出问题），不是报错。
+    const concl = (o.series || []).filter(function (s) {
+      return s.name === '结论';
+    })[0];
+    check(!!concl, '没有结论带 series：' + names);
+    check(names.indexOf('成交量') >= 0, '没有成交量 series：' + names);
     check((o.series[0].data || []).length === PAYLOAD.evo.bars.length,
           'K 线根数与接口不一致');
 
     // 红线：色带只许用 7 词调色板
     const palette = ['#3a4250', '#5b6678', '#e8b44a', '#22c55e',
                      '#38bdf8', '#a78bfa', '#ef4444'];
-    const bad = (o.series[1].data || []).filter(function (d) {
-      return palette.indexOf(d.itemStyle.color) < 0;
+    const bad = ((concl && concl.data) || []).filter(function (d) {
+      return !d || !d.itemStyle || palette.indexOf(d.itemStyle.color) < 0;
     });
     check(bad.length === 0,
           '结论带出现调色板外的颜色 ' + bad.length + ' 个 —— 别把事后信息画进色带');

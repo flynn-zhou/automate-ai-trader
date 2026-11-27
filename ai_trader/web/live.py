@@ -184,8 +184,13 @@ def _build(symbol: str, interval: str) -> dict:
         "interval": interval,
         "interval_ms": ALLOWED_INTERVALS[interval],
         "warmup": len(raw),
-        # 蜡烛：[open_time, open, close, low, high]（ECharts 要求 开/收/低/高）
-        "bars": [[int(r[0]), float(r[1]), float(r[4]), float(r[3]), float(r[2])]
+        # 蜡烛：[open_time, open, close, low, high, volume]
+        #   ECharts 要求 开/收/低/高 这个顺序；
+        #   成交量放**第 6 位**是刻意选的：前 5 位是老契约，所有读
+        #   b[0..4] 的既有代码（pack_api、前端、测试）都不用改。
+        #   币安原始 kline 的列序是 [ts,o,h,l,c,v,...]，所以这里是重排。
+        "bars": [[int(r[0]), float(r[1]), float(r[4]), float(r[3]), float(r[2]),
+                  float(r[5]) if len(r) > 5 else None]
                  for r in tail],
         "ema": {k: v[off:] for k, v in emas.items()},
         "server_time": int(time.time() * 1000),

@@ -24,7 +24,28 @@ import urllib.parse
 import urllib.request
 from typing import List, Optional
 
+from ..market import official as _official
+
 logger = logging.getLogger(__name__)
+
+
+class _KBar:
+    """官方 K 线的内部形状。
+
+    属性名是 `open_time` 而不是 `ts`（历史契约，`on_bar` 与测试都按它取）。
+    以前这个类定义在 `bar_from_kline` 函数体内，导致只有那一条路径能造它；
+    挪到模块级后 `fetch_official_bar` 复用同一个形状，不会再出现两份。
+    """
+
+    __slots__ = ("open_time", "open", "high", "low", "close", "volume")
+
+    def __init__(self, open_time, o, h, l, c, v):
+        self.open_time = open_time
+        self.open = o
+        self.high = h
+        self.low = l
+        self.close = c
+        self.volume = v
 
 
 # 这里原本有个 _sma() 辅助函数，从未被调用，而 state() 里还内联了一份
@@ -165,6 +186,15 @@ class TrendStrategy:
         return True
 
     # ---------- 官方 K 线（保证线上喂进去的和回测同源同构造）----------
+    @staticmethod
+    def _mk_bar(open_time, o, h, l, c, v):
+        """把 (t,o,h,l,c,v) 包成策略认识的 bar 形状。
+
+        属性名（`open_time` 而不是 `ts`）是历史契约，`on_bar` 与测试都按它取，
+        所以包装放在这里而不是让调用方自己拼。
+        """
+        return _KBar(open_time, o, h, l, c, v)
+
     def bar_from_kline(self, raw):
         """把交易所 kline 数组变成策略认识的 bar，不可用则返回 None。
 
@@ -177,60 +207,33 @@ class TrendStrategy:
 
         宁可多一次 REST 请求（一天 6 次），也要让线上判断建立在与回测
         完全相同的输入上。
+
+        ★ 2026-11-27：三条校验移到 `market/official.parse_ohlcv`，
+          与区间演化的 1h 共用同一份实现（见该模块开头的说明）。
         """
-        try:
-            if not raw or len(raw) < 6:
-                return None
-            t = int(raw[0])
-            o = float(raw[1]); h = float(raw[2]); l = float(raw[3])
-            c = float(raw[4]); v = float(raw[5])
-            close_time = int(raw[6]) if len(raw) > 6 else t + self.iv - 1
-        except (TypeError, ValueError, IndexError):
+        got = _official.parse_ohlcv(raw, int(self.iv))
+        if got is None:
             return None
-        # 未收盘的 K 不能当已实现信号用
-        if close_time >= int(time.time() * 1000):
-            return None
-        # 0 价/负价一律拒绝（第 81 轮那类畸形数据的防线）
-        if not (o > 0 and h > 0 and l > 0 and c > 0):
-            return None
-        if l > min(o, c) or h < max(o, c):
-            return None
-
-        class _KBar:
-            __slots__ = ("open_time", "open", "high", "low", "close", "volume")
-
-            def __init__(self, *a):
-                (self.open_time, self.open, self.high,
-                 self.low, self.close, self.volume) = a
-
-        return _KBar(t, o, h, l, c, v)
+        return self._mk_bar(*got)
 
     def fetch_official_bar(self, open_time: int):
         """取某一根已收盘 4h K 的官方数据。失败返回 None（调用方退回本地 bar）。
 
         同步实现，调用方需放到线程里跑，不能阻塞事件循环。
+
+        ★ 2026-11-27：取法与校验移到 `market/official.py`，与区间演化的 1h
+          共用**同一份**实现。原因不是"想复用"，而是这份校验一旦两处各写一份，
+          改一边另一边会静默不跟 —— 而它正是"官方 bar 才可信"的最后一道关口。
         """
-        opener = (urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": self.proxy, "https": self.proxy}))
-            if self.proxy else urllib.request.build_opener())
-        q = urllib.parse.urlencode({"symbol": self.symbol, "interval": "4h",
-                                    "startTime": int(open_time), "limit": 1})
-        req = urllib.request.Request(self.fapi + "/fapi/v1/klines?" + q,
-                                     headers={"User-Agent": "ai-trader/1.0"})
-        try:
-            with opener.open(req, timeout=15) as r:
-                rows = json.loads(r.read())
-        except Exception as e:
-            logger.warning("取官方 4h K 线失败：%s", e)
+        got = _official.fetch_one(self.fapi, self.symbol, "4h",
+                                  int(open_time), proxy=self.proxy,
+                                  interval_ms=int(self.iv))
+        if got is None:
             return None
-        if not rows:
+        ts, o, h, low, c, v = got
+        if int(ts) != int(open_time):
             return None
-        bar = self.bar_from_kline(rows[0])
-        if bar is None:
-            return None
-        if int(bar.open_time) != int(open_time):
-            return None
-        return bar
+        return self._mk_bar(ts, o, h, low, c, v)
 
     # ---------- 判断 ----------
     def _closes(self) -> List[float]:

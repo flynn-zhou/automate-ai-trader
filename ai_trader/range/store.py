@@ -28,9 +28,13 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import logging
 
 from ..dbutil import synchronized as _synchronized
+from ..market import official as _official
 from typing import Iterable, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS range_evolution (
@@ -76,11 +80,18 @@ CREATE TABLE IF NOT EXISTS bars_1h (
     ts_h        VARCHAR(20) NOT NULL,
     open        REAL, high REAL, low REAL, close REAL,
     volume      REAL,
+    src         VARCHAR(16),
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     UNIQUE(symbol, ts)
 );
 CREATE INDEX IF NOT EXISTS idx_bars_1h_ts ON bars_1h(symbol, ts);
 """
+
+# ★ 这两个标记的**唯一定义**在 `market/official.py`（那里同时定义了"官方"是什么），
+#   这里只是转出，别在本文件另写字面量 —— 一个字面量抄错就会静默关掉下面的
+#   "本地不可覆盖官方"条款，而那种失效在线上完全看不出来。
+SRC_OFFICIAL = _official.SRC_OFFICIAL
+SRC_LOCAL = _official.SRC_LOCAL
 
 
 def rows_from_states(states: Iterable[Sequence], ts8) -> List[Tuple]:
@@ -151,7 +162,24 @@ class RangeStore:
         self._con = sqlite3.connect(path, check_same_thread=False)
         self._con.execute("PRAGMA journal_mode=WAL")
         self._con.executescript(SCHEMA)
+        self._migrate_src()
         self._con.commit()
+
+    def _migrate_src(self) -> None:
+        """给老库补 `src` 列。
+
+        `CREATE TABLE IF NOT EXISTS` 对已存在的表是**空操作**，所以新库有这列、
+        老库没有 —— 只能显式补。缺列时 `bars_1h()` 的 SELECT 会直接炸，
+        表现为整个区间演化页 500，而库其实好好的。
+        老行的 src 留 NULL（= 来源未知），**不猜成 official**：
+        猜错就等于把没验证过的数据当成权威数据放行。
+        """
+        cols = [r[1] for r in
+                self._con.execute("PRAGMA table_info(bars_1h)").fetchall()]
+        if "src" not in cols:
+            self._con.execute("ALTER TABLE bars_1h ADD COLUMN src VARCHAR(16)")
+            self._con.commit()
+            logger.info("bars_1h 已补 src 列（老行留 NULL = 来源未知）")
 
     @_synchronized
     def close(self) -> None:
@@ -165,16 +193,35 @@ class RangeStore:
 
     # ---------- 写入 ----------
     @_synchronized
-    def upsert_bars_1h(self, symbol: str, rows: Iterable[Tuple]) -> int:
-        payload = [(symbol,) + tuple(r) for r in rows]
+    def upsert_bars_1h(self, symbol: str, rows: Iterable[Tuple],
+                       src: Optional[str] = None) -> int:
+        """写 1h K 线。**官方数据不可被本地聚合覆盖**（见下面的 WHERE）。
+
+        Args:
+            src: 'official' / 'local' / None（None 保留既有标记）。
+                 缺省的 None 是给"只补 OHLC、不动来源"的调用方用的；
+                 老代码 `persist_run` 不传，等价于"来源不变"，不会把
+                 official 行悄悄降级成 NULL。
+        """
+        payload = [(symbol,) + tuple(r) + (src,) for r in rows]
         if not payload:
             return 0
+        # ★ 优先级条款是本仓库的结构性防线，不是性能优化：
+        #   - excluded.src = 'official'      -> 官方永远可以写（覆盖本地）
+        #   - bars_1h.src IS NOT 'official'  -> 目标行不是官方时才允许本地写
+        #   两条件取或。`IS NOT` 在 SQLite 里对 NULL 安全（NULL IS NOT 'official'
+        #   为真），所以老行（src 为 NULL）可以被官方修正，反方向不行。
+        #   没有这条子句，一次 WS 断线攒出的窄 bar 就会把已经对好账的官方值
+        #   永久覆盖 —— 这正是 2026-11 那批坏数据的成因。
         cur = self._con.executemany(
-            "INSERT INTO bars_1h (symbol, ts, ts_h, open, high, low, close, volume) "
-            "VALUES (?,?,?,?,?,?,?,?) "
+            "INSERT INTO bars_1h (symbol, ts, ts_h, open, high, low, close, "
+            "volume, src) VALUES (?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(symbol, ts) DO UPDATE SET "
             "  ts_h=excluded.ts_h, open=excluded.open, high=excluded.high, "
-            "  low=excluded.low, close=excluded.close, volume=excluded.volume",
+            "  low=excluded.low, close=excluded.close, volume=excluded.volume, "
+            "  src=COALESCE(excluded.src, bars_1h.src) "
+            "WHERE bars_1h.src IS NOT 'official' "
+            "   OR excluded.src = 'official'",
             payload)
         self._con.commit()
         return cur.rowcount
@@ -235,7 +282,7 @@ class RangeStore:
     # ---------- 读取 ----------
     @_synchronized
     def bars_1h(self, symbol: str, since_ts: Optional[int] = None) -> List[Tuple]:
-        sql = ("SELECT ts, ts_h, open, high, low, close, volume FROM bars_1h "
+        sql = ("SELECT ts, ts_h, open, high, low, close, volume, src FROM bars_1h "
                "WHERE symbol = ?")
         args: List = [symbol]
         if since_ts is not None:

@@ -20,6 +20,8 @@ AI_WEB_PASS=
 AI_SECRET_KEY=
 AI_DB_PATH=/home/cryptobot/ai-trader/data/market.db
 AI_HTTP_PROXY=
+# 1h 是否向交易所对账（on = 默认开；off 只给离线回放/测试）。
+AI_OFFICIAL_1H=on
 # K 线演化增量编排时记进 kbar_meta，用于复现来源。留空只少 command 一项。
 AI_KBAR_BUILD_CMD=
 AI_SYMBOL=BTCUSDT

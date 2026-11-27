@@ -1003,7 +1003,7 @@ class TradeDB:
             # 记录的盈亏少减一笔手续费——方向是让亏损看起来更小。
             r = c.execute("SELECT id,symbol,side,qty,entry_ts,entry_price,stop_price,target_price,"
                           "open_reason,paper,COALESCE(max_hold_bars,0),"
-                          "COALESCE(fee,0) FROM trades"
+                          "COALESCE(fee,0),COALESCE(origin,'') FROM trades"
                           " WHERE exit_ts IS NULL ORDER BY id DESC LIMIT 1").fetchone()
         finally:
             c.close()
@@ -1012,7 +1012,10 @@ class TradeDB:
         return {"id": r[0], "symbol": r[1], "side": r[2], "qty": r[3], "entry_ts": r[4],
                 "entry_price": r[5], "stop_price": r[6], "target_price": r[7],
                 "open_reason": r[8], "paper": r[9], "max_hold_bars": r[10],
-                "fee": float(r[11] or 0.0)}
+                "fee": float(r[11] or 0.0),
+                # ★ B2：重启恢复必须把来源带回来，否则持仓对象里没有 origin，
+                #   部分减仓重记那一行又会写成空串。
+                "origin": r[12] or ""}
 
     def open_trades(self, limit: int = 5) -> List[dict]:
         """**所有**未平仓记录，按 id 倒序。
@@ -1032,7 +1035,7 @@ class TradeDB:
             rows = c.execute(
                 "SELECT id,symbol,side,qty,entry_ts,entry_price,stop_price,target_price,"
                 "open_reason,paper,COALESCE(max_hold_bars,0),"
-                "COALESCE(fee,0) FROM trades"
+                "COALESCE(fee,0),COALESCE(origin,'') FROM trades"
                 " WHERE exit_ts IS NULL ORDER BY id DESC LIMIT ?",
                 (int(limit),)).fetchall()
         finally:
@@ -1040,7 +1043,8 @@ class TradeDB:
         return [{"id": r[0], "symbol": r[1], "side": r[2], "qty": r[3],
                  "entry_ts": r[4], "entry_price": r[5], "stop_price": r[6],
                  "target_price": r[7], "open_reason": r[8], "paper": r[9],
-                 "max_hold_bars": r[10], "fee": float(r[11] or 0.0)}
+                 "max_hold_bars": r[10], "fee": float(r[11] or 0.0),
+                 "origin": r[12] or ""}
                 for r in rows]
 
     def closed_trades(self, limit: int = 200) -> List[dict]:

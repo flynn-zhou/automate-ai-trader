@@ -105,17 +105,27 @@ def match_close(fills: list, side: str, qty: float, entry_ts: int):
 
     与 `engine._close_from_user_trades` 同一套判据 —— 工具和产品代码
     口径必须一致，否则补完的账和以后新记的账对不上。
+
+    ★ B1（2026-11-27 审查）：**必须排除开仓成交**。
+      只按「方向相反」筛是不够的：开仓成交的方向同样可能与持仓相反。
+      实测流水里就有反例 —— 11-26 22:16 和 22:26 的两笔 BUY 是**开多仓**
+      （realizedPnl=0），22:30 的 SELL 才是平仓。
+      判别器：开仓成交的 realizedPnl 恒为 0，平仓成交非 0。
     """
     want = "BUY" if side == "short" else "SELL"
     covered = 0.0
     notional = 0.0
     fee = 0.0
     used = 0
+    last_ts = 0
     for f in fills:
-        if int(f.get("time") or 0) < entry_ts:
+        _ts = int(f.get("time") or 0)
+        if _ts < entry_ts:
             continue
         if str(f.get("side") or "").upper() != want:
             continue
+        if abs(float(f.get("realizedPnl") or 0.0)) < 1e-12:
+            continue                      # ★ B1：开仓成交，跳过
         q = abs(float(f.get("qty") or 0.0))
         px = float(f.get("price") or 0.0)
         if q <= 0 or px <= 0:
@@ -127,13 +137,54 @@ def match_close(fills: list, side: str, qty: float, entry_ts: int):
         notional += px * take
         fee += abs(float(f.get("commission") or 0.0)) * (take / q)
         used += 1
+        last_ts = max(last_ts, _ts)
         if covered >= qty - 1e-9:
             break
     if covered <= 0 or notional <= 0:
         return None
     if covered + 1e-9 < qty:
         return None
-    return notional / covered, fee, used
+    return notional / covered, fee, used, last_ts
+
+
+def match_open_fee(fills: list, side: str, qty: float, entry_ts: int) -> float:
+    """还原这笔仓的**开仓手续费**（B4）。
+
+    为什么需要：接管仓的 `trades.fee` 是**故意记 0** 的
+    （`engine.py` 里那段注释："开仓手续费我们客观上不知道，
+    记 0 是诚实的下界"）。但那只对**当时**成立 —— 离线补账时
+    整段流水都在手上，能直接数出来。
+
+    不补的代价：净盈亏系统性偏乐观。实测
+      #41 少算 0.43294U（净 -13.6466，真实 -14.0796）
+      #40 少算 0.36726U
+    方向永远是"让亏损看起来更小"，正好是最不能错的那个方向。
+
+    判据：开仓成交 = 与持仓同向、时间 <= 平仓、realizedPnl 为 0。
+    按时间顺序吃到覆盖 qty 为止（和 match_close 对称）。
+    """
+    want = "SELL" if side == "short" else "BUY"
+    covered = 0.0
+    fee = 0.0
+    for f in fills:
+        _ts = int(f.get("time") or 0)
+        if _ts > entry_ts + 120_000:      # 开仓成交必然在入场前后（容差 2 分钟）
+            break
+        if str(f.get("side") or "").upper() != want:
+            continue
+        if abs(float(f.get("realizedPnl") or 0.0)) > 1e-12:
+            continue                      # 这是平仓成交，不是开仓
+        q = abs(float(f.get("qty") or 0.0))
+        if q <= 0:
+            continue
+        take = min(q, qty - covered)
+        if take <= 0:
+            break
+        covered += take
+        fee += abs(float(f.get("commission") or 0.0)) * (take / q)
+        if covered >= qty - 1e-9:
+            break
+    return fee if covered + 1e-9 >= qty else 0.0
 
 
 UNPRICED_SQL = (
@@ -174,6 +225,8 @@ def main() -> int:
     ap.add_argument("--symbol", default="BTCUSDT")
     ap.add_argument("--ids", default="", help="只修这些 id（逗号分隔）")
     ap.add_argument("--apply", action="store_true", help="真写库（默认 dry-run）")
+    ap.add_argument("--recheck", action="store_true",
+                    help="连已补过的记录一起重算（口径变更后用）")
     ap.add_argument("--no-backup", action="store_true")
     args = ap.parse_args()
 
@@ -182,7 +235,16 @@ def main() -> int:
 
     con = sqlite3.connect(args.db)
     con.row_factory = sqlite3.Row
-    rows = list(con.execute(UNPRICED_SQL))
+    sql = UNPRICED_SQL
+    if args.recheck:
+        # ★ 口径变了就得能重算已补过的行。
+        #   实测：B4 加上"开仓手续费还原"之后，#40/#41 不再符合占位判据，
+        #   于是工具直接跳过 —— 而它们恰恰需要按新口径改一次。
+        sql = ("SELECT id, symbol, side, qty, entry_ts, entry_price, exit_ts,"
+               " exit_price, stop_price, fee, pnl_net, close_reason FROM trades"
+               " WHERE exit_ts IS NOT NULL AND entry_ts IS NOT NULL"
+               "   AND entry_price > 0 AND stop_price > 0")
+    rows = list(con.execute(sql))
 
     only = {int(x) for x in args.ids.split(",") if x.strip()} if args.ids else None
     if only is not None:
@@ -214,10 +276,13 @@ def main() -> int:
             print("  #%-4d %-5s %.4f  查不到匹配成交 → 跳过（保持占位）"
                   % (tid, side, qty))
             continue
-        xp, xfee, used = got
+        xp, xfee, used, x_ts = got
         d = -1.0 if side == "short" else 1.0
         gross = (xp - entry) * qty * d
-        open_fee = abs(float(r["fee"] or 0.0))
+        # ★ B4：开仓手续费从流水还原（接管仓的 trades.fee 故意记 0）
+        open_fee = match_open_fee(fills, side, qty, int(r["entry_ts"]))
+        if open_fee <= 0:
+            open_fee = abs(float(r["fee"] or 0.0))     # 退回流里记的值
         net = gross - open_fee - xfee
         # ★ 止损价也用交易所真实值重算，否则 R 还是错的
         stop = resolve_real_stop(con, qty, int(r["entry_ts"]),
@@ -233,9 +298,11 @@ def main() -> int:
         if args.apply:
             con.execute(
                 "UPDATE trades SET exit_price=?, fee=?, pnl_gross=?, pnl_net=?,"
-                " stop_price=?, close_reason=? WHERE id=?",
+                " stop_price=?, exit_ts=?, close_reason=? WHERE id=?",
                 (round(xp, 8), round(open_fee + xfee, 8), round(gross, 8),
                  round(net, 8), round(stop, 8) if stop else r["stop_price"],
+                 # ★ B3：出场时间用**真实成交时间**，不是对账时刻。
+                 int(x_ts) if x_ts else r["exit_ts"],
                  "实盘对账：按交易所成交流水补记（%d 笔，原按入场价占位）"
                  % used, tid))
             fixed += 1

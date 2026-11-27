@@ -204,10 +204,13 @@ def test_stop_fill_is_booked_at_its_real_price_not_at_entry():
     st = _st(pos=_pos(), ex=ex)
     got = _run(E.DecisionEngine._resolve_closed_slot_price(st, st.pos))
     assert got is not None, "地板单明明成交了，却没认出来"
-    px, fee, src = got
+    # ★ B3（2026-11-27）：返回值扩展成 4 元组，第 4 项是真实成交时间
+    #   （条件单对象上没有可靠时间，这里退回 0 让调用方用 now 兜底）。
+    px, fee, src, xts = got
     assert px == pytest.approx(94.0), "没用真实成交价：%r" % (px,)
     assert fee > 0, "平仓手续费应当是正数（不许记 0）"
     assert "AI-SLP-" in src
+    assert xts == 0, "条件单没有可靠成交时间，应为 0（调用方回退 now）"
 
 
 def test_stop_fill_falls_back_to_none_when_nothing_is_found():

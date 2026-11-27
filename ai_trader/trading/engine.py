@@ -277,6 +277,31 @@ PROV_OURS = "ours"
 #: 归类结论：查不到 / 凑不出差额 / 执行器不支持（保守方向：照旧硬停）。
 PROV_UNKNOWN = "unknown"
 
+#: ★ 落库用的「谁开的仓」取值（`trades.origin`）。
+#:   注意与上面三个 PROV_* 不是一回事：那三个是**接管时对差额的归因**，
+#:   有 `ours` 这个只在对账语境下成立的值；`origin` 是要长期留在账上
+#:   给人看的来源，只分「系统 / 人工 / 查不清」。
+#:   以前这里是两套混用，`origin` 里可能被塞进 `ours`，
+#:   而看板只认 system/manual/unknown —— 于是显示成「未知」。
+ORIGIN_SYSTEM = "system"
+ORIGIN_MANUAL = "manual"
+ORIGIN_UNKNOWN = "unknown"
+
+
+def _prov_to_origin(prov: str) -> str:
+    """把接管时的归因结论翻成落库用的来源。
+
+    映射必须显式写出来：`PROV_OURS`（我方单、回报丢了）在来源语义上
+    就是「系统开的」，直接塞 `ours` 进 `origin` 会让看板的
+    system/manual/unknown 三态匹配不上。
+    """
+    p = (prov or "").strip().lower()
+    if p in (PROV_OURS, ORIGIN_SYSTEM):
+        return ORIGIN_SYSTEM
+    if p == PROV_MANUAL:
+        return ORIGIN_MANUAL
+    return ORIGIN_UNKNOWN
+
 #: 判「差额能不能被这些成交解释」的容差（BTC 那种 8 位小数够用）。
 _DELTA_EPS = 1e-9
 
@@ -853,6 +878,12 @@ class DecisionEngine:
             # 其间它本来还在正常轨道上。
             "max_hold_bars": int(open_trade.get("max_hold_bars") or 10 ** 9),
             "open_reason": open_trade.get("open_reason") or "",
+            # ★ B2（2026-11-27 审查发现）：来源必须跟着持仓对象一起恢复。
+            #   这一行原来缺 origin，于是重启后持仓里没有它，
+            #   「部分减仓重记」那条路径（`pos.get("origin") or ""`）写出来
+            #   就是空串 → 看板又按 open_reason 猜来源 → 系统仓显示成「接管」。
+            #   正好落在我们最关心的接管仓上（它们本来就 open_reason=接管）。
+            "origin": (open_trade.get("origin") or ""),
             # 必须带出来源的 paper 标记。
             # reconcile_live() 关闭遗留持仓时要按它记账，以前那里写死 paper: 0，
             # 于是纸面仓被记成真实交易，纸面/实盘两本账当场串掉。
@@ -1155,6 +1186,12 @@ class DecisionEngine:
             return
         if not orders:
             return
+        # ★ B5（2026-11-27 审查发现）：一张止损单只能用一次。
+        #   `pos` 和 `adopted_pos` 可能同方向同数量（各自 0.035 空），
+        #   而交易所上只有一张止损单时，不加限制就会把**同一张单**的触发价
+        #   同时桥给两个槽 —— 第二个槽的 1R 是被第一张单的价"借"出来的，
+        #   它自己的保护单可能根本不是这个价。
+        _used_cid = set()
         for which in ("pos", "adopted"):
             slot = getattr(self, "adopted_pos" if which == "adopted" else "pos",
                            None)
@@ -1168,6 +1205,7 @@ class DecisionEngine:
                 # 平空 = BUY，平多 = SELL
                 close_side = "BUY" if side == "short" else "SELL"
                 real = 0.0
+                _used = ""
                 for o in orders:                      # 已按 updated_ts 倒序
                     if str(o.get("purpose") or "") != "stop":
                         continue
@@ -1177,15 +1215,22 @@ class DecisionEngine:
                         continue
                     if abs(abs(float(o.get("qty") or 0.0)) - qty) > 1e-6:
                         continue
+                    _cid = str(o.get("client_order_id") or "")
+                    if _cid and _cid in _used_cid:    # ★ B5：已被别的槽用掉
+                        continue
                     sp = float(o.get("stop_price") or 0.0)
                     if sp > 0:
                         real = sp
+                        _used = _cid
                         break
                 if real <= 0:
                     continue
                 old = float(slot.get("stop") or 0.0)
                 if old > 0 and abs(real - old) < 1e-6:
+                    _used_cid.add(_used)              # 没变也算用掉这张单
                     continue                          # 没变，不刷噪声
+                if _used:
+                    _used_cid.add(_used)
                 slot["stop"] = real
                 # R 口径同步落库，供看板与统计直接读
                 entry = float(slot.get("entry") or 0.0)
@@ -1465,10 +1510,14 @@ class DecisionEngine:
                     continue
                 # 先试着还原真实平仓价（地板单/接管止损单成交）
                 _real = await self._resolve_closed_slot_price(_slot)
-                _xts = int(time.time() * 1000)
+                # ★ B3：优先用**真实成交时间**当出场时间与 MFE 窗口上界。
+                #   以前一律 `now`，窗口一直延伸到对账那一刻，把出场之后
+                #   的行情也算进 MFE/MAE（实测 #41 多算 3 分 58 秒）。
+                _real_ts = int(_real[3]) if _real and len(_real) > 3 else 0
+                _xts = _real_ts if _real_ts > 0 else int(time.time() * 1000)
                 _mfe, _mae = await self._mfe_mae_from_bars(_slot, _xts)
                 if _real:
-                    _xp, _xfee, _src = _real
+                    _xp, _xfee, _src = _real[0], _real[1], _real[2]
                     _pnl = (float(_xp) - float(_slot["entry"])) * float(_slot["qty"])
                     if self._norm_side(_slot.get("side")) == "short":
                         _pnl = -_pnl
@@ -1780,13 +1829,22 @@ class DecisionEngine:
                 except Exception as e:                       # noqa: BLE001
                     logger.warning("[对账] 判定持仓来源失败，记 unknown：%s", e)
                     _prov = PROV_UNKNOWN
+                # ★ B2（2026-11-27 审查发现）：这里必须**翻译**，不能直接塞 _prov。
+                #   `_classify_position_delta` 返回的是 {manual, ours, unknown}，
+                #   其中 `ours` 在来源语义上就是"系统开的"；而消费方
+                #   （live_ledger.mark_source / 看板三态）只认
+                #   {system, manual, unknown}。
+                #   直接塞 `ours` 的后果：匹配不上三态 → 落到兜底分支 →
+                #   又按 open_reason=='实盘对账接管' 判成"接管"。
+                #   也就是说 ERM-A4 对系统仓**从未真正生效过**。
+                _org = _prov_to_origin(_prov)
                 self.db.log_trade({
                     "symbol": self.tcfg.symbol, "side": side, "qty": qty_delta,
                     "entry_ts": _now, "entry_price": entry,
                     "stop_price": stop, "target_price": 0.0,
                     "open_reason": ADOPT_REASON, "paper": 0,
                     "strategy": self.tcfg.strategy,
-                    "origin": _prov,
+                    "origin": _org,
                     "max_hold_bars": 10 ** 9 if self._is_chan()
                     else self.tcfg.max_hold_bars})
                 # ★ 注意：`_now` 在上面（log_trade 之前）就取好了，
@@ -1815,6 +1873,13 @@ class DecisionEngine:
                         "max_hold_bars": 10 ** 9 if self._is_chan()
                         else self.tcfg.max_hold_bars,
                         "open_reason": ADOPT_REASON,
+                        # ★ B2（2026-11-27 审查发现）：来源必须跟着持仓对象走。
+                        #   这一行原来缺 origin —— 而 `_settle_close` 之后的
+                        #   「部分减仓重记」路径（见 `pos.get("origin")` 那处）
+                        #   要靠它把来源写进新行。缺了它，减仓后那行的 origin
+                        #   变成空串，看板又退回按 open_reason 猜来源，
+                        #   ERM-A4 在最需要的场景（接管仓）下等于没修。
+                        "origin": _org,
                         # 接管的仓位是交易所上本来就有的，它的开仓手续费
                         # 我们客观上不知道（可能是人工买的、或早于本系统上线）。
                         # 记 0 是诚实的下界，不是漏写——但代价是这笔的盈亏
@@ -5186,6 +5251,10 @@ class DecisionEngine:
                         "bars": 0, "best": entry, "worst": entry, "trade_id": None,
                         "max_hold_bars": self.tcfg.max_hold_bars,
                         "open_reason": PENDING_FILL_REASON, "paper": 0,
+                        # ★ B2：来源必须落在持仓对象上。否则部分减仓后
+                        #   重记那一行时拿不到 origin，又会退回按
+                        #   open_reason 猜来源（ERM-A4 修复在这里断掉）。
+                        "origin": ORIGIN_SYSTEM,
                         # ★ OWN-1：归属标记（见加仓那一段的注释）
                         "thesis_id": str(th.thesis_id),
                         # ★ BOOK-1：这一腿就是一个 lot
@@ -6570,7 +6639,8 @@ class DecisionEngine:
                     "bars": 0, "best": fill.price, "worst": fill.price,
                     "trade_id": None, "dust": pre_dust,
                     "max_hold_bars": plan.max_hold_bars or self.tcfg.max_hold_bars,
-                    "open_reason": sig["reason"], "fee": fill.fee, "signal": sig["name"]}
+                    "open_reason": sig["reason"], "fee": fill.fee, "signal": sig["name"],
+                    "origin": ORIGIN_SYSTEM}
         self.db.log_trade({"symbol": self.tcfg.symbol, "side": side_txt, "qty": got_qty,
                            "entry_ts": now_ms, "entry_price": fill.price,
                            "stop_price": plan.stop, "target_price": plan.target,
@@ -7251,10 +7321,14 @@ class DecisionEngine:
             AI-SL-<entry_ts>   接管仓保护单
 
         Returns:
-            ``(exit_price, fee, source)`` ；查不到返回 None（**不猜价**）。
+            ``(exit_price, fee, source, exit_ts)`` ；查不到返回 None（**不猜价**）。
             `fee` 是平仓那一侧的 taker 费，拿不到就 0（宁可少算费，
             也不编一个数 —— 少算费只会让净盈亏偏乐观一点，
             编一个价会让整笔交易的归因全错）。
+            `exit_ts` 是**真实成交时间**，拿不到就 0（调用方退回用当前时间）。
+            ★ B3：以前这个函数不返回时间，调用方一律拿 `now` 当出场时间，
+              于是 MFE/MAE 的统计窗口会一直延伸到对账那一刻 ——
+              实测 #41 真实成交 16:19:44，却按 16:23:42 算，多算近 4 分钟。
         """
         try:
             entry_ts = int(slot.get("entry_ts") or 0)
@@ -7289,7 +7363,8 @@ class DecisionEngine:
                                    _cid, got, qty)
                     continue
                 fee = abs(float(px * got) * 0.0005)      # taker 0.05% 估
-                return px, fee, "%s %s" % (_src, _cid)
+                # 条件单对象上没有可靠的成交时间，返回 0 让调用方用 now 兜底
+                return px, fee, "%s %s" % (_src, _cid), 0
 
             # ★ ERM-A1（2026-11-27）：上面的 client_id 全部落空时，再退一步
             #   **问交易所的成交流水**。为什么必须补这一层：
@@ -7327,6 +7402,27 @@ class DecisionEngine:
 
         ★ 为什么按比例摊手续费：部分取用一笔成交时（它同时平了别的仓），
           整笔费记进来会高估这笔的成本。按 qty 比例摊是唯一自洽的做法。
+
+        ★★ B1（2026-11-27 审查发现）：**必须排除开仓成交**。
+          原来只按「方向相反 + 时间在入场之后」筛，但那远远不够 ——
+          开仓成交的方向同样可能与持仓相反。实测流水里就有反例：
+
+            11-26 22:16:24  BUY  0.0100 @60758.40  realizedPnl=0        ← 开多仓
+            11-26 22:26:01  BUY  0.0110 @60702.80  realizedPnl=0        ← 开多仓
+            11-26 22:30:12  SELL 0.0210 @60728.00  realizedPnl=-0.0268  ← 平掉上面两笔
+
+          某空单的真实平仓成交若不在流水里，循环会继续吃后面**开多仓**的
+          BUY，把它当成平仓价 —— 那就是"用错价记盈亏"，正是 A1 要修的
+          同一类错误换了个方向，而且比不修更危险（错价看着像真的）。
+
+          `realized_pnl` 是交易所给的干净判别器：开仓成交恒为 0，
+          平仓成交非 0。只认非 0 的那些。
+          代价：恰好平价平仓的成交（realizedPnl 也是 0）会被漏掉，
+          于是覆盖不满 → 返回 None → 退回占位记账。宁可记不准也不记错。
+
+        Returns:
+            ``(price, fee, src, last_ts)`` 或 None。`last_ts` 是最后一笔
+            平仓成交的真实时间（毫秒），供调用方当出场时间用（B3）。
         """
         fn = getattr(self.ex, "user_trades", None)
         if fn is None:
@@ -7350,10 +7446,16 @@ class DecisionEngine:
         notional = 0.0
         fee = 0.0
         used = 0
+        last_ts = 0
         for f in fills or []:
-            if int(f.get("ts") or 0) < entry_ts:
+            _ts = int(f.get("ts") or 0)
+            if _ts < entry_ts:
                 continue
             if str(f.get("side") or "").upper() != want:
+                continue
+            # ★ B1：只认**平仓**成交。开仓成交的 realizedPnl 恒为 0，
+            #   混进来就会把别人的开仓价当成这笔的平仓价。
+            if abs(float(f.get("realized_pnl") or 0.0)) < 1e-12:
                 continue
             q = abs(float(f.get("qty") or 0.0))
             px = float(f.get("price") or 0.0)
@@ -7366,6 +7468,7 @@ class DecisionEngine:
             notional += px * take
             fee += abs(float(f.get("commission") or 0.0)) * (take / q)
             used += 1
+            last_ts = max(last_ts, _ts)
             if covered >= qty - 1e-9:
                 break
         if covered <= 0 or notional <= 0:
@@ -7375,7 +7478,7 @@ class DecisionEngine:
             logger.warning("[对账] 成交流水只覆盖 %.6f/%.6f，不据此还原整笔",
                            covered, qty)
             return None
-        return notional / covered, fee, "交易所成交流水 %d 笔" % used
+        return notional / covered, fee, "交易所成交流水 %d 笔" % used, last_ts
 
     async def _algo_fill_price(self, o):
         """从一张"可能是条件单"的订单对象里取出**真实成交价与成交量**。

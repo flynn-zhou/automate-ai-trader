@@ -282,7 +282,14 @@ def mark_source(rounds: Sequence[dict], trade_index: dict) -> None:
         #   `origin` 在接管那一刻由「差额是否由我方 AI- 前缀单解释」钉死，
         #   之后不再改写。空串 = 迁移前的老数据，退回旧启发式。
         org = (info.get("origin") or "").strip().lower()
-        if org in ("system", "manual", "unknown"):
+        # ★ B7（2026-11-27 审查发现）：`ours` 也必须认。
+        #   接管时 `_classify_position_delta` 返回的是 {manual, ours, unknown}，
+        #   早期版本把 `ours` 原样写进了 origin。`ours` 在来源语义上就是
+        #   "系统开的"，不认它就落到下面的兜底分支 → 又按 open_reason
+        #   判成「接管」。这里做一层兼容，历史数据才不会错。
+        if org in ("system", "ours"):
+            r["source"] = "system"
+        elif org in ("manual", "unknown"):
             r["source"] = org
         elif why and why == "实盘对账接管":
             # 老数据兜底：没有 origin 时，接管记录仍按人工处理（宁可保守）。

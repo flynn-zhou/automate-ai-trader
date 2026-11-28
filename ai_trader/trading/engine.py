@@ -7654,10 +7654,42 @@ class DecisionEngine:
             end = int(exit_ts or time.time() * 1000)
             if end <= entry_ts:
                 return None, None
+            # ★★ 2026-11-28 修复（全量回归卡死的根因）：
+            #   `entry_ts` 异常小（脏数据 / 测试桩写的 1 / 单位混用）时，
+            #   下面会去拉「从 1970 年到现在」的 1m K 线：`fetch_range`
+            #   每页 20s 超时、最多 200 页 —— 那是**数小时**的同步阻塞，
+            #   而且它跑在 async 引擎循环里（见下面 to_thread 那段），
+            #   整个交易循环完全停摆。
+            #
+            #   这里加两道边界，不改任何正常路径的结论：
+            #   ① 区间超过 MAX_SPAN_H 小时 → 不拉，退回原逻辑
+            #      （MFE/MAE 本来就是"取不到就退回"，不是必须项）
+            #   ② 正常区间也在 to_thread + 超时里跑
+            _MAX_SPAN_MS = 72 * 3600 * 1000      # 持仓不可能超过 72h
+            if end - entry_ts > _MAX_SPAN_MS:
+                logger.warning(
+                    "[MFE] %s 持仓区间异常（%d → %d，超过 %dh），"
+                    "不拉官方 K 线，退回原逻辑",
+                    slot.get("side"), entry_ts, end, _MAX_SPAN_MS // 3600000)
+                return None, None
             from ..market import official as _off
             now = int(time.time() * 1000)
-            raw = _off.fetch_range(_off.DEFAULT_FAPI, self.tcfg.symbol, "1m",
-                                   entry_ts, end_ms=end)
+            # ★★ 2026-11-28 修复（全量测试卡死的根因）：
+            #   `official.fetch_range` 走的是**同步 `urllib.request.urlopen`**
+            #   （`market/official.py:90`）。在 async 引擎循环里直接调它 =
+            #   **整个事件循环停住** —— 这段时间不处理任何 K 线、不做风控、
+            #   不响应信号。实测（Windows）它卡在
+            #   `urllib.request.proxy_bypass → socket.getfqdn`，
+            #   全量回归就是死在这一条上（`test_reconcile_paper` 之后无进展）。
+            #
+            #   改法：丢进线程池 + 超时兜底。拿不到行情本来就该退回原逻辑
+            #   （`return None, None`，调用方有这个分支），
+            #   所以超时不会改变结论，只是不再拖住主循环。
+            def _fetch() -> list:
+                return _off.fetch_range(_off.DEFAULT_FAPI, self.tcfg.symbol,
+                                        "1m", entry_ts, end_ms=end) or []
+
+            raw = await asyncio.wait_for(asyncio.to_thread(_fetch), timeout=8.0)
             bars = [g for g in (_off.parse_ohlcv(x, 60_000, now_ms=now)
                                 for x in (raw or [])) if g is not None]
             if not bars:

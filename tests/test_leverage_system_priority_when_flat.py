@@ -78,7 +78,15 @@ async def test_空仓且有挂单时返回_skipped_orders_让调用方去撤单(
 
 
 @pytest.mark.asyncio
-async def test_有持仓时返回_skipped_position_调用方绝不撤单():
+async def test_有持仓时返回_skipped_position_由调用方尽力先降():
+    """有持仓时执行器只报状态，**怎么处理由调用方决定**。
+
+    ★ 2026-11-28 用户第二次纠正：调用方**不再**「绝不撤单、放弃降杠杆」，
+      而是 `_clear_foreign_orders(include_own=True)` 撤掉占保证金的进场单
+      （排除 reduceOnly 保护单）后重试，降不下来才跳过开仓。
+      这条只钉执行器的契约：执行器自己不撤单（撤单是 engine 的职责，
+      因为它要区分"外来单"与"我方 AI-pend-*"）。
+    """
     e = _ex(103, has_pos=True, orders=[{"client_id": "aos_coin_x"}])
     status = await e.set_leverage(22)
     assert status == "skipped_position", "有持仓必须报 skipped_position，实际 %r" % (status,)

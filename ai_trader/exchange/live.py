@@ -348,6 +348,23 @@ class LiveExecutor(Executor):
                             {"symbol": self.cfg.trading.symbol})
         rows = d if isinstance(d, list) else [d]
         lev, has_pos = 0, False
+        # ★ 残仓阈值（2026-11-28 用户拍板）：
+        #   原来只要 `positionAmt` 非 0 就判「有仓」，于是一笔灰尘残仓
+        #   （例如 0.0001）会**永久**把降杠杆挡在 `skipped_position` 上，
+        #   而杠杆降不下来又会让止损落在爆仓价之外 —— 一个小数点卡死整条链。
+        #   阈值取最小下单量：低于它的量在交易所侧根本平不掉，不算仓位。
+        #   取不到配置时退回 1e-9（等价于「非零即有仓」的旧行为，不放大风险）。
+        _min_qty = 0.0
+        for _a in ("min_qty", "qty_step", "step_size"):
+            try:
+                _v = float(getattr(self, _a, 0.0) or 0.0)
+            except (TypeError, ValueError, AttributeError):
+                _v = 0.0
+            if _v > 0:
+                _min_qty = _v
+                break
+        if _min_qty <= 0:
+            _min_qty = 1e-9
         for p in rows:
             if not isinstance(p, dict):
                 continue
@@ -361,7 +378,7 @@ class LiveExecutor(Executor):
                 amt = abs(float(p.get("positionAmt") or 0))
             except (TypeError, ValueError):
                 amt = 0.0
-            if amt > 0:
+            if amt >= _min_qty:
                 has_pos = True
         return lev, has_pos
 

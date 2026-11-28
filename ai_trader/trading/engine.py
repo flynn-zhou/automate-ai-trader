@@ -6177,7 +6177,8 @@ class DecisionEngine:
             return 0.0
         return q * px / lev
 
-    async def _clear_foreign_orders(self, tid: str) -> int:
+    async def _clear_foreign_orders(self, tid: str,
+                                    include_own: bool = False) -> int:
         """撤掉**全部**外来开仓挂单，只为给"降杠杆"腾出保证金。
 
         Returns: 撤掉的张数。
@@ -6191,8 +6192,16 @@ class DecisionEngine:
         ★ 调用前提（调用方负责）：**空仓**。有持仓时撤掉一张挂单
           可能就是在撤这张仓位的保护单 —— 那会制造裸仓，代价比杠杆错配更大。
 
+        ★ `include_own=True`（2026-11-28 用户第二次纠正后新增）：
+          原来只撤「外来单」（非 `AI-` 前缀），理由是自己人的单交给状态机。
+          但**降杠杆要的是起始保证金**，而腾保证金的来源有两块：
+          挂单占的（能撤）、仓位占的（撤单腾不出来）。有持仓时想尽力降，
+          就必须连**我方 `AI-pend-*` 进场单**一起撤 —— 否则腾不干净、
+          每一次重试都必然 −2028。保护单（`reduce_only`）仍然永远不碰：
+          它不占保证金，撤了只会让持仓失去保护。
+
         ★ 筛选口径与 `_reclaim_margin` 完全一致（同一件事不能有两套判据）：
-          只撤 `client_id` 不以 `AI-` 开头、且非 `reduce_only` 的单。
+          只撤非 `reduce_only` 的单；`include_own=False` 时再排除 `AI-` 前缀。
         """
         n = 0
         try:
@@ -6203,7 +6212,7 @@ class DecisionEngine:
         for o in (rows or []):
             try:
                 cid = str(getattr(o, "client_id", "") or "")
-                if cid.startswith(AI_CLIENT_PREFIX):
+                if cid.startswith(AI_CLIENT_PREFIX) and not include_own:
                     continue                    # 自己的单，交给状态机
                 if bool(getattr(o, "reduce_only", False)):
                     continue                    # 保护性单，永不撤
@@ -6335,9 +6344,21 @@ class DecisionEngine:
                 #       用户已授权：撤掉这些占位单，把杠杆降到位，再下单。
                 #       不这么做就会带着 103x 的真实杠杆开仓，而止损是按
                 #       22x 的爆仓距离设计的 —— 止损永不触发，先被强平。
-                #   skipped_position —— 有持仓。**绝不能撤单**：一张挂单可能
-                #       正是保护这张仓位的止损单，撤掉就是裸仓。放弃降杠杆，
-                #       按原杠杆继续（爆仓安全性由 position_guard 盯真实爆仓价）。
+                #   skipped_position —— 有持仓。**尽力先降**（2026-11-28 用户
+                #       第二次纠正，原话：「杠杆必须能调下来，把当前管的单子
+                #       撤了不就下来了？」）。
+                #
+                #       我上一版写「有仓就放弃降杠杆、按原杠杆继续」，等于用
+                #       放弃机会回避风险，是错的。降杠杆要的是**起始保证金**，
+                #       腾保证金的来源有两块：挂单占的（能撤）、仓位占的
+                #       （撤单腾不出来）。所以先尽力把能腾的腾干净再试：
+                #       撤的是**占保证金的进场挂单**（含我方 AI-pend-*），
+                #       保护单（reduce_only）永不碰 —— 它不占保证金，
+                #       撤了只会制造裸仓。
+                #
+                #       仍降不下来 = 仓自身占的保证金腾不出来（−2028 照旧）。
+                #       此时**不开仓**：止损按更高杠杆的爆仓距离设计，
+                #       开了也没有保护（止损永不触发，先被强平）。
                 if status == "skipped_orders":
                     n = await self._clear_foreign_orders(tid)
                     logger.warning(
@@ -6345,6 +6366,25 @@ class DecisionEngine:
                         tid, lev, n)
                     if n:
                         status = await setter(lev)
+                elif status == "skipped_position":
+                    n = await self._clear_foreign_orders(tid, include_own=True)
+                    logger.warning(
+                        "[挂单] %s 有持仓，杠杆 %.1f 倍需先腾保证金："
+                        "已撤 %d 张占保证金挂单（reduceOnly 保护单保留）后重设",
+                        tid, lev, n)
+                    if n:
+                        status = await setter(lev)
+                    if status not in ("set", "same"):
+                        logger.error(
+                            "[挂单] %s 杠杆收敛失败（返回 %s，目标 %.1f 倍）："
+                            "仓自身占的保证金腾不出来，本轮不开仓",
+                            tid, status, lev)
+                        self.db.log_risk(
+                            "leverage_not_converged",
+                            "%s: 目标 lev=%.1f，set_leverage 返回 %s，"
+                            "已撤 %d 张挂单仍失败 → 跳过开仓（止损在爆仓价外，"
+                            "开了也没有保护）" % (tid, lev, status, n))
+                        return False, None, "杠杆未收敛到 %.1f 倍" % lev
                 logger.info("[挂单] %s 杠杆处置：%s（目标 %.1f 倍，"
                             "止损 %.3f%%，安全上限见 sizing）",
                             tid, status or "set", lev,
@@ -6741,11 +6781,18 @@ class DecisionEngine:
             #   缺这个字段的旧配置必须退化成"沿用共用键"，不能抛。
             "sizing.risk_pct_engulf": float(
                 getattr(self.tcfg, "risk_pct_engulf", 0.0) or 0.0),
-            # ★ 2026-11-28：用**交易所真实杠杆**，不用配置上限。
-            #   配置 22x / 实际 103x 时，爆仓距离 0.471% < 止损 1.5%
-            #   → 止损永不触发、先被强平；这里换成真值后
-            #   `plan_position` 的 max_stop_distance_pct 会自然挡下。
-            "sizing.leverage": self._eff_leverage(),
+            # ★★ 2026-11-28 撤回上一版错误改动（曾经写 self._eff_leverage()）。
+            #   当时的理由「让 plan_position 的 max_stop_distance_pct 自然判
+            #   止损放不下」**不成立**：该键在挂单链上是**止损距离的计算基数**
+            #   （`pending_plan.py:465-478`），不是闸门。103x 代入后
+            #   d_max 1.618% → 0.188%，挂单止损 926 点被压成 68 点、
+            #   手数放大 6.7 倍；同一个数还经 `lev_cap` → `resolve_leverage(cap=)`
+            #   被当成「配置上限」，系统会主动去设 87.7x。
+            #   安全不变量靠「开仓前把杠杆降到目标倍数」满足（见
+            #   `_place_pending_order` 的收敛链），不靠把真实杠杆混进
+            #   止损与手数的计算。
+            "sizing.leverage": float(
+                getattr(self.tcfg, "max_leverage", 0.0) or 0.0),
             # 保证金上限没有对应的 TradingCfg 字段，配置页也不暴露它，
             # 默认 100% = 不额外截断。
             "sizing.margin_cap_pct": 100.0,

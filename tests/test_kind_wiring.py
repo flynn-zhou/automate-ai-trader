@@ -50,12 +50,27 @@ def test_plans_passes_enabled_kinds(monkeypatch):
     kw = calls[0]
     assert "kinds" in kw, "plans() 没传 kinds → 会静默回退到三条全开"
     assert tuple(kw["kinds"]) == tuple(P.ENABLED_KINDS)
-    assert P.KIND_WICKS not in kw["kinds"], "三引线不许出现在生产启用集合里"
+    # ★ 契约变更（2026-11-28）：用户明确要求打开三引线 ——
+    #   「三引线开多和开空，反包做空都打开…标记一下打开原因是我要求，
+    #     但回测数据很差！」
+    # 原断言是 `KIND_WICKS not in kinds`，那条钉住的是"三引线必须停用"这个
+    # 当时的决定，不是一条更根本的性质。真正要防的回归是
+    # **启用集合只有一个来源**（不许某处硬编码另一个集合 / 静默回退到全开），
+    # 以及"停用 ≠ 删除"（探测器必须还在）。所以改钉这两条。
+    assert set(kw["kinds"]) <= set(P.KINDS), "启用集合必须是全集的子集"
     assert kw["require_window"] is True, "生产必须要求开仓窗口"
     assert kw["include_mirror"] is True, "上涨镜像必须打开"
 
 
 def test_enabled_kinds_is_a_subset_of_kinds():
-    """启用集合必须是全集的子集（停用 ≠ 删除）。"""
+    """启用集合必须是全集的子集（停用 ≠ 删除）。
+
+    ★ 2026-11-28：用户要求打开三引线，三条全开。原断言 `len == 2`
+      钉的是"三引线已停用"的当时状态；现在改钉更根本的性质 ——
+      停用不等于删除，探测器必须一直存在，启用集合永远是全集的子集。
+    """
     assert set(P.ENABLED_KINDS) <= set(P.KINDS)
-    assert len(P.ENABLED_KINDS) == 2
+    assert P.KIND_WICKS in P.KINDS, "三引线的探测器不许删（停用 ≠ 删除）"
+    assert P.KIND_WICKS in P.ENABLED_KINDS, (
+        "2026-11-28 用户要求打开三引线双向；若已关回，同步改这条断言并"
+        "在 docs/DISCUSSIONS.md 记录原因")

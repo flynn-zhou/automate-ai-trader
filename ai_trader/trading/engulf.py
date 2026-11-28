@@ -262,6 +262,20 @@ def up_shadow_ratio(bar: Any) -> float:
     return (float(bar.h) - float(bar.c)) / amp
 
 
+def down_shadow_ratio(bar: Any) -> float:
+    """下影占振幅的比例 = (收 − 低) / 振幅。★ 做空方向的镜像 G4。
+
+    做多要求「上影短」= 收在高位（多头掌控收盘）；
+    做空镜像要求「下影短」= 收在低位（空头掌控收盘）。
+
+    振幅为 0 时返回 1.0 = **不通过**（无法判断收盘强度，宁可不出单）。
+    """
+    amp = amplitude(bar)
+    if amp <= 0:
+        return 1.0
+    return (float(bar.c) - float(bar.l)) / amp
+
+
 def amp_ratio(prev: Any, cur: Any) -> float:
     """反包K 振幅 ÷ 被包线振幅。被包线振幅为 0 时返回 inf = 不通过。"""
     pamp = amplitude(prev)
@@ -297,9 +311,16 @@ def regime_distance_pct(prev_close: float, line_price: float) -> float:
 
 def regime_ok(ctx: P.PlanContext, i: int,
               min_pct: float = REGIME_MIN_DISTANCE_PCT,
-              line_key: str = REGIME_LINE_KEY
+              line_key: str = REGIME_LINE_KEY,
+              direction: str = "UP"
               ) -> Tuple[Optional[bool], float]:
-    """G3 背景闸：上一根**已收盘**的收盘价必须在背景线之上 ≥ `min_pct`%。
+    """G3 背景闸：上一根**已收盘**的收盘价必须在背景线**同向** ≥ `min_pct`%。
+
+    做多：价格在均线**之上** ≥ min_pct（顺势回调后的反包）
+    做空：价格在均线**之下** ≤ −min_pct（顺势反弹后的反包）
+
+    ★ 2026-11-28：做空方向按用户要求打开。判据是做多的镜像，
+      不是另定一个阈值 —— 对称才可比。
 
     ★ 取的是 **i−1 根**（`prev`）而不是 i 根 —— i 根的均线值需要 i 根
       **收盘后**才算得出来，用它就是未来函数。
@@ -316,6 +337,8 @@ def regime_ok(ctx: P.PlanContext, i: int,
     if line is None:
         return None, float("nan")
     dist = regime_distance_pct(float(prev.c), float(line.price))
+    if str(direction).upper() == "DOWN":
+        return (dist <= -float(min_pct)), dist
     return (dist >= float(min_pct)), dist
 
 
@@ -376,8 +399,8 @@ def _tick(params: Optional[P.PendingParams]) -> float:
     return t if t > 0 else 0.1
 
 
-def tranche_prices(bar: Any, params: Optional[P.PendingParams] = None
-                   ) -> List[Dict[str, float]]:
+def tranche_prices(bar: Any, params: Optional[P.PendingParams] = None,
+                   direction: str = "UP") -> List[Dict[str, float]]:
     """把一根反包K 拆成 ``(档位, 挂单价, 止损, 止盈, 振幅)``。单档 → 一条。
 
     做多口径（`bar` 必须是阳线，即 `c > o`）：
@@ -387,6 +410,18 @@ def tranche_prices(bar: Any, params: Optional[P.PendingParams] = None
         挂单   = 开盘 + 0.9 × 实体
         止盈   = 挂单 + 0.6 × 振幅
 
+    做空口径（`direction=DOWN`，`bar` 必须是阴线，即 `c < o`）——**完全镜像**：
+
+        振幅   = 最高 − 最低                    ← 同一个量，不取反
+        止损   = 最高点 + 1 tick                ← 上方的尖
+        挂单   = 开盘 − 0.9 × |实体|            ← 实体 90% 位置的限价卖单
+        止盈   = 挂单 − 0.6 × 振幅
+
+    ★ 2026-11-28 用户要求打开做空，并明确「标记打开原因是我要求，
+      但回测数据很差」。所以这里是**按做多口径镜像**实现的，
+      没有另外调参——镜像本身才是可比的，改参数会让"回测很差"
+      分不清是形态问题还是调参问题。
+
     ★ 返回的 `amp` 是**振幅**；旧版的 `r1`（= 收盘 − 最低）已废弃。
       两者中位差 22%，用错会让止盈一直定近，而且不会报错。
     """
@@ -394,11 +429,25 @@ def tranche_prices(bar: Any, params: Optional[P.PendingParams] = None
                   float(bar.l), float(bar.c))
     body = c - o
     amp = h - l
-    if body <= 0 or amp <= 0:
+    if amp <= 0:
         return []
     tick = _tick(params)
-    stop = l - STOP_TICKS * tick
     out = []
+    if str(direction).upper() == "DOWN":
+        if -body <= 0:          # 必须是阴线（实体向下）
+            return []
+        stop = h + STOP_TICKS * tick
+        for level, mult in zip(TRANCHE_LEVELS, TRANCHE_TARGETS):
+            # level=0.9 → 从开盘往下走实体 90%（更靠近最低点 = 更好的卖价）
+            entry = o - float(level) * (-body)
+            target = entry - float(mult) * amp
+            out.append({"level": float(level), "amp_mult": float(mult),
+                        "entry": entry, "stop": stop, "target": target,
+                        "amp": amp, "tick": tick})
+        return out
+    if body <= 0:               # 做多需要阳线
+        return []
+    stop = l - STOP_TICKS * tick
     for level, mult in zip(TRANCHE_LEVELS, TRANCHE_TARGETS):
         entry = o + float(level) * body
         target = entry + float(mult) * amp
@@ -414,7 +463,16 @@ def detect_engulf(i: int, ctx: P.PlanContext,
                   direction: str = T.UP) -> Tuple[List[P.Plan], str]:
     """在第 `i` 根 15m 上产出反包单档计划。返回 ``(plans, why)``。
 
-    只做多（`direction=T.UP`）。做空镜像**未启用**（净值 ≈ 0，样本外换符号）。
+    **两个方向都支持**（2026-11-28 用户要求打开做空）：
+      · `T.UP`   做多：阳线反包阴线，价格在 ema50@15m **上方** ≥0.6%
+      · `T.DOWN` 做空：阴线反包阳线，价格在 ema50@15m **下方** ≤−0.6%
+
+    ★★ 打开原因：**用户要求**。原文档（SPEC-15m反包K策略 §5.7 X7）
+      记录做空「暂不启用」：毛值对称（+0.236R vs +0.232R）但净值≈0
+      （+0.006R ± 0.119）、样本外换符号（−0.022 / +0.025）。
+      用户 2026-11-28 明确指示打开并回测，且预判「回测数据很差」。
+      所以这里的实现**严格镜像做多口径、不另调参** —— 改动参数会让
+      "回测很差"这件事分不清是形态本身的问题还是调参的问题。
 
     ``why`` 是**未成立原因**（项目纪律：禁止静默过滤）。成立时为空串。
 
@@ -426,40 +484,48 @@ def detect_engulf(i: int, ctx: P.PlanContext,
     if i < 1 or i >= n:
         return [], "no_bar"
     prev, cur = bars[i - 1], bars[i]
-    if direction != T.UP:
-        return [], "direction_not_supported"
+    up = str(direction).upper() != "DOWN"
     # G1 形态
-    if not is_up_engulfing(prev, cur):
-        return [], "no_engulf"
-    # G2 振幅下限
+    if up:
+        if not is_up_engulfing(prev, cur):
+            return [], "no_engulf"
+    else:
+        # ★ 用上了此前定义齐全但零调用的 `is_down_engulfing`。
+        if not is_down_engulfing(prev, cur):
+            return [], "no_engulf"
+    # G2 振幅下限（两向同口径）
     if not amplitude_ok(cur, MIN_AMPLITUDE_PTS):
         return [], "amp_too_small"
-    # G4 收盘强度（上影）
-    if not closed_strong_ok(cur, MAX_UP_SHADOW):
-        return [], "up_shadow_too_long"
+    # G4 收盘强度：做多看"上影短"，做空镜像看"下影短"
+    if up:
+        if not closed_strong_ok(cur, MAX_UP_SHADOW):
+            return [], "up_shadow_too_long"
+    else:
+        if down_shadow_ratio(cur) > MAX_UP_SHADOW:
+            return [], "down_shadow_too_long"
     # G5 相对被包线振幅（默认关闭）
     if not amp_ratio_ok(prev, cur, MAX_AMP_RATIO):
         return [], "amp_ratio_too_large"
-    # G3 背景：价格在 ema50@15m 之上
-    regime, dist = regime_ok(ctx, i)
+    # G3 背景：做多在背景线之上，做空在之下（镜像）
+    regime, dist = regime_ok(ctx, i, direction=direction)
     if regime is None:
         # ★ 背景线取不到 → 拒绝（fail-closed），并把原因写出去。
         #   静默放行等于在缺数据的行情里裸奔，而这条闸是本策略最大的单项收益。
         return [], "regime_line_missing"
     if not regime:
-        return [], "regime_not_up"
+        return [], ("regime_not_up" if up else "regime_not_down")
     # 成本闸
     amp = amplitude(cur)
     if not r_cost_ok(float(cur.c), amp):
         return [], "r_too_small_vs_fee"
-    prices = tranche_prices(cur, params)
+    prices = tranche_prices(cur, params, direction=direction)
     if not prices:
         return [], "bad_bar"
     plans: List[P.Plan] = []
     for t in prices:
         plan = P.Plan(
             kind=KIND_ENGULF,
-            direction=T.UP,
+            direction=T.UP if up else T.DOWN,
             order_type=T.ORDER_LIMIT,
             bar_index=int(i),
             bar_ts=int(cur.ts),
@@ -478,6 +544,10 @@ def detect_engulf(i: int, ctx: P.PlanContext,
                 "target_amp_multiple": t["amp_mult"],
                 "amp_points": t["amp"],
                 "up_shadow": up_shadow_ratio(cur),
+                "down_shadow": down_shadow_ratio(cur),
+                "direction": "UP" if up else "DOWN",
+                "enabled_by_user": True,
+                "reason": "2026-11-28 用户要求打开做空（原文档记录净值≈0）",
                 "amp_ratio": amp_ratio(prev, cur),
                 "regime_line": REGIME_LINE_KEY,
                 "regime_distance_pct": dist,
@@ -506,19 +576,33 @@ def detect_engulf(i: int, ctx: P.PlanContext,
 
 def detect(ctx: P.PlanContext,
            params: Optional[P.PendingParams] = None,
-           direction: str = T.UP
+           direction: Optional[str] = None
            ) -> Tuple[List[P.Plan], Dict[str, int]]:
     """扫全 15m 序列，返回 ``(计划列表, 未成立原因计数)``。
 
-    ★ 不去重：单档，同一根 K 只出一条；跨根去重由引擎的
+    Args:
+        direction: ``None`` = **两个方向都跑**（做多 + 做空镜像）。
+            2026-11-28 用户要求打开做空后改成这个默认值。
+            传 ``"UP"``/``"DOWN"`` 则只跑一个方向（回测做 A/B 用）。
+
+    ★ 不去重：单档，同一根 K 每个方向只出一条；跨根去重由引擎的
       `_pending_harvest`（按 `claim_ts == 当前15m`）负责。
+      ★ 注意两个方向各自去重：同一根 K 不可能同时是阳线反包和阴线反包，
+        所以不会重复出单（`is_up_engulfing` 与 `is_down_engulfing` 互斥）。
     """
     plans: List[P.Plan] = []
     stats: Dict[str, int] = {}
     bars = ctx.bars15 or []
-    for i in range(len(bars)):
-        sub, why = detect_engulf(i, ctx, params, direction)
-        key = "%s:%s" % (KIND_ENGULF, why or "ok")
-        stats[key] = stats.get(key, 0) + 1
-        plans.extend(sub)
+    if direction is None:
+        dirs = (T.UP, T.DOWN)
+    else:
+        dirs = (direction,)
+    for d in dirs:
+        for i in range(len(bars)):
+            sub, why = detect_engulf(i, ctx, params, d)
+            key = "%s:%s" % (KIND_ENGULF, why or "ok")
+            if d == T.DOWN:
+                key = "%s:空:%s" % (KIND_ENGULF, why or "ok")
+            stats[key] = stats.get(key, 0) + 1
+            plans.extend(sub)
     return plans, stats

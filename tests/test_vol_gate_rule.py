@@ -169,16 +169,28 @@ def test_production_constants_are_the_calibrated_values():
     assert P.TAG_REVERSAL in P.WINDOW_START_TAGS
 
 
-def test_three_wicks_disabled_in_production_kinds():
-    """★ 三引线必须**不在**生产启用集合里。
+def test_three_wicks_enabled_by_user_request():
+    """★ 三引线**已由用户要求打开**（2026-11-28 契约变更）。
 
-    758 笔真实样本、胜率 14%、均 R -0.515 —— 窗口内也是负的（11 笔 -0.586R）。
-    要试回来必须改这一个常量，不能靠"探测器默认还在"蒙混过关。
+    原测试名 `test_three_wicks_disabled_in_production_kinds`，断言
+    「三引线必须不在生产启用集合里」。那条钉的是当时的**决定**
+    （758 笔、胜率 14%、均 R −0.515），不是一条更根本的性质。
+
+    用户原话：
+    「三引线开多和开空，反包做空都打开，打开后回测一下，心里有个数，
+      标记一下打开原因是我要求，但回测数据很差！」
+
+    ★ 提醒：负期望这件事**没有改变**。本工具实测
+      （`tools/bt_wicks_ab.py`，5m 34561 根，2026-07~11，未加窗口闸）：
+        做多 n=561 均 R −0.716 / 做空 n=642 均 R −0.767 / 合并 −894R
+      打开的理由是用户要"心里有个数"，不是数据支持。
+      关回去只改 `P.ENABLED_KINDS` 一个常量。
     """
-    assert P.KIND_WICKS not in P.ENABLED_KINDS
+    assert P.KIND_WICKS in P.ENABLED_KINDS, (
+        "用户 2026-11-28 要求打开三引线双向；若已关回，请同步改这条断言")
     assert P.KIND_INVERSE_V in P.ENABLED_KINDS
     assert P.KIND_EMA_REJECT in P.ENABLED_KINDS
-    # 探测器本身必须还在（只是不启用），否则是删资产不是停用
+    # 探测器本身必须一直存在（停用 ≠ 删除）
     assert P.KIND_WICKS in P.KINDS
     assert P.KIND_WICKS in P.DETECTORS
 

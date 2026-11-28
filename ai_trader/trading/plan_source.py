@@ -282,7 +282,10 @@ class PlanSource:
         #   缺省会落回 0.1 的兜底值 —— 对 BTC 恰好对，对别的品种就错。
         #   兜底值存在只是为了不抛异常，不是可以省略的理由。
         from . import engulf as E
-        eplans, estats = E.detect(ctx, params)
+        # ★ 2026-11-28 用户要求打开反包做空：`direction=None` 表示两向都跑。
+        #   关回去只需把 `P.ENGULF_SHORT_ENABLED` 置 False（唯一来源）。
+        _dir = None if getattr(P, "ENGULF_SHORT_ENABLED", False) else "UP"
+        eplans, estats = E.detect(ctx, params, direction=_dir)
         plans.extend(eplans)
         for k, v in estats.items():
             stats[k] = stats.get(k, 0) + v

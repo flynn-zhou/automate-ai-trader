@@ -62,6 +62,29 @@ def _bars_ok():
 IDX = 20
 
 
+def _bars_short_ok():
+    """一根必过所有闸的**做空**反包（做多 `_bars_ok` 的严格镜像）。
+
+    前一根阳线、当根阴线且实体吞没它：
+        prev: o=59500 h=60150 l=59400 c=60100   （阳线）
+        cur : o=60100 h=60750 l=59400 c=59500   （阴线，收在最低附近）
+    下影 = (收 − 低)/振幅 = (59500-59400)/1350 ≈ 0.074 < 0.20 → 过 G4
+    """
+    bars = _flat()
+    bars.append(_bar(59500.0, 60150.0, 59400.0, 60100.0, ts=19 * SPACE_MS))
+    bars.append(_bar(60100.0, 60750.0, 59400.0, 59500.0, ts=20 * SPACE_MS))
+    return bars
+
+
+def _ctx_short(bars, *, ema50_ratio=1.01):
+    """价格在背景线**下方**的 PlanContext（做空要过 G3 镜像闸）。
+
+    ema50_ratio=1.01 → 均线 = 收盘 × 1.01 → 价格在均线下方约 1%，
+    过 `dist <= -0.6%` 的做空背景闸。
+    """
+    return _ctx(bars, ema50_ratio=ema50_ratio)
+
+
 # ---------------------------------------------------------------- 1. 形态判定
 class TestEngulfing:
     def test_真实反包_今开恰好等于前收(self):
@@ -489,11 +512,42 @@ class TestDetect:
         assert plans == []
         assert why == "no_engulf"
 
-    def test_做空方向未启用(self):
+    def test_做空方向已启用_做多K上不出空单(self):
+        """★ 契约变更（2026-11-28 用户要求打开反包做空）。
+
+        原测试钉的是「做空方向未启用 → direction_not_supported」。
+        做空打开后那个返回值不再存在，改钉两条更有意义的性质：
+          1. 做多形态的 K 线上，**做空方向不该出单**（形态互斥）
+          2. 做空方向**不再被 direction_not_supported 拦掉**
+             —— 它现在是真跑判定，只是这一根不满足阴线反包
+        """
         plans, why = E.detect_engulf(IDX, _ctx(_bars_ok()), P.PendingParams(),
                                      direction=T.DOWN)
-        assert plans == []
-        assert why == "direction_not_supported"
+        assert plans == [], "做多形态的K不该产出做空计划"
+        assert why == "no_engulf", "做空方向应真正参与判定，实际 %r" % (why,)
+        assert why != "direction_not_supported", "做空方向已启用"
+
+    def test_做空镜像能产出计划(self):
+        """阴线反包 + 价格在背景线下方 ≥0.6% → 做空单。
+
+        镜像口径（与做多严格对称，不另调参——用户要求的是"打开"，
+        不是"调参"，否则回测很差这件事分不清是形态还是调参）。
+        """
+        bars = _bars_short_ok()
+        plans, why = E.detect_engulf(IDX, _ctx_short(bars), P.PendingParams(),
+                                     direction=T.DOWN)
+        assert why == "", "做空镜像应成立，实际未成立原因 %r" % (why,)
+        assert len(plans) == 1
+        p = plans[0]
+        cur = bars[IDX]
+        assert p.direction == T.DOWN
+        # 挂单 = 开盘 − 0.9×|实体|（从开盘往下走 90% 实体）
+        assert abs(p.order_price - (float(cur.o) - 0.9 * abs(float(cur.c) - float(cur.o)))) < 0.05
+        # 止损在最高点之上（做空的尖在上方）
+        assert p.stop_price > float(cur.h)
+        # 止盈 = 挂单 − 0.6×振幅
+        amp = float(cur.h) - float(cur.l)
+        assert abs(p.target_price - (p.order_price - 0.6 * amp)) < 0.05
 
     def test_越界索引(self):
         plans, why = E.detect_engulf(0, _ctx(_bars_ok()), P.PendingParams())

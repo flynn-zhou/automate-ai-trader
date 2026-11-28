@@ -159,14 +159,21 @@ def test_book_fill_merges_into_system_lot_as_add_on():
         "side": "long", "qty": 0.004, "entry": 60000.0, "stop": 59000.0,
         "target": 66000.0, "entry_ts": 1795140000000,
         "open_reason": "挂单成交", "paper": 0})
-    _run(E.DecisionEngine._pending_book_fill(st, _thesis()))
+    th0 = _thesis()
+    _run(E.DecisionEngine._pending_book_fill(st, th0))
     assert st.db.trades[0]["qty"] == 0.005, "落账只记我这一单的量"
     assert st.pos["qty"] == pytest.approx(0.009), "同向成交要累加，不许覆盖"
     # (60000*0.004 + 61689.78*0.005) / 0.009
     assert st.pos["entry"] == pytest.approx(
         (60000.0 * 0.004 + 61689.78 * 0.005) / 0.009, rel=1e-6)
-    assert st.pos["stop"] == 59000.0, "止损取更保守的（多头取更高那条）"
-    assert st.pos["target"] == 66000.0, "止盈取更远的（多头取更高那条）"
+    # ★ 2026-11-28：加仓后「收紧」，止损和止盈都取**更近**的那一侧。
+    #   旧实现写的是 long stop=min / target=max —— 两条都在放宽，
+    #   与它自己的注释相反。这个断言原来也自相矛盾：消息写「取更高那条」
+    #   （= 更近 = 60735.71），却断言了更低的值 59000.0。
+    assert st.pos["stop"] == pytest.approx(max(59000.0, th0.stop_price)), \
+        "多头止损取更高（更近）那条：加仓不许放宽保护"
+    assert st.pos["target"] == pytest.approx(min(66000.0, th0.target_price)), \
+        "多头止盈取更低（更近）那条"
 
 
 def test_book_fill_refuses_to_overwrite_opposite_side_lot():

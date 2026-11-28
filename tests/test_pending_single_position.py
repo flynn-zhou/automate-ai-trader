@@ -40,11 +40,23 @@ class _Db:
         self.risks.append((kind, str(detail)))
 
 
-def _engine(pos=None, adopted=None):
-    """最小假引擎：只给闸门/撤单用得到的那几个槽位。"""
+def _engine(pos=None, adopted=None, cancel_ok=True):
+    """最小假引擎：只给闸门/撤单用得到的那几个槽位。
+
+    ★ 2026-11-28：必须带 `ex`。冲突撤单以前只往库里写一条
+      `kind="cancel"` 的动作（**没人执行**，却记「已撤 N 张」）；
+      现在改成真的调交易所撤单，所以桩里必须有 `cancel_order`，
+      并且要能断言「交易所真的被调了」——那才是这条修复的意义。
+    """
     st = types.SimpleNamespace(
         pos=pos, adopted_pos=adopted, db=_Db(),
+        cancelled=[], _cancel_ok=cancel_ok,
         _push=lambda *a, **kw: None)
+
+    async def _cancel(client_id="", order_id=""):
+        st.cancelled.append(client_id)
+        return st._cancel_ok
+    st.ex = types.SimpleNamespace(cancel_order=_cancel)
     return st
 
 
@@ -126,6 +138,19 @@ class _Pending:
         self.actions.append(kw)
         return True
 
+    def get(self, tid):
+        for r in self.rows:
+            if r.get("thesis_id") == tid:
+                return r
+        return None
+
+    def upsert_thesis(self, row):
+        for i, r in enumerate(self.rows):
+            if r.get("thesis_id") == row.get("thesis_id"):
+                self.rows[i] = row
+                return
+        self.rows.append(row)
+
 
 def _row(tid, kind, state):
     th = types.SimpleNamespace(thesis_id=tid, kind=kind)
@@ -152,14 +177,37 @@ class TestCancelOnConflict:
         assert st.pending.actions == []
 
     def test_有仓则撤已挂出的反包单(self, pts):
+        """★ 核心断言改了（2026-11-28）：必须**真的撤单**。
+
+        原来只断言「往库里写了一条 cancel 动作」—— 那条动作没有任何
+        执行者（`pending_actions()` 零生产调用），所以那张单从来没被撤过，
+        而日志和 risk_events 都写着「已撤」。测试绿着，保护是假的。
+        现在钉三条：交易所真被调、client_id 口径对、状态真的落成 CANCELLED。
+        """
         st = _engine(pos={"qty": 0.01})
         st.pending = _Pending([_row("t1", E.KIND_ENGULF, T.ARMED)])
         assert self._run(st) == 1
-        act = st.pending.actions[0]
-        assert act["kind"] == "cancel"
-        assert act["thesis_id"] == "t1"
-        assert act["state_after"] == T.CANCELLED
-        assert act["payload"]["reason"] == "conflict_with_position"
+        assert st.cancelled == [ENG.pending_client_id("t1")], (
+            "必须在交易所撤掉这张单，实际调用 %r" % (st.cancelled,))
+        row = st.pending.get("t1")
+        assert row["state"] == T.CANCELLED, "撤单成功必须落状态，否则每轮重复撤"
+        assert row["note"] == "conflict_with_position"
+
+    def test_撤单失败不谎报成功(self, pts):
+        """撤不掉时**不许**计成功、不许改状态、要留失败痕迹。
+
+        撤单返回 False 可能意味着「已经成交」—— 这时把它标成 CANCELLED
+        会让那笔真实持仓失去状态机跟踪。
+        """
+        st = _engine(pos={"qty": 0.01}, cancel_ok=False)
+        st.pending = _Pending([_row("t1", E.KIND_ENGULF, T.ARMED)])
+        assert self._run(st) == 0
+        assert st.pending.get("t1")["state"] == T.ARMED, "撤不掉不能改状态"
+        assert any(k == "pending_cancel_on_conflict_failed"
+                   for k, _ in st.db.risks), "撤单失败必须留痕"
+        assert not any(k == "pending_cancel_on_conflict"
+                       for k, _ in st.db.risks), "不许写「已撤」"
+        assert st.pending.actions == [], "不该再写一条没人执行的动作"
 
     def test_不撤别的形态(self, pts):
         """★ 撤三引线的单等于改它们的策略语义（它们允许多单并存）。"""

@@ -699,6 +699,44 @@ class DecisionEngine:
         self._warn_if_stop_unreachable(side, entry, stop)
         return stop
 
+    def _eff_leverage(self) -> float:
+        """参与全部安全计算的杠杆：**优先用交易所真实值**。
+
+        ★ 2026-11-28 用户定案：不另加一条"拒单"规则，而是把真实杠杆
+          喂进已有的推导链 —— 配置 22x 而实际 103x 时，`sizing.derive()`
+          算出的爆仓距离会从 4.045% 缩到 0.471%，`plan_position` 里那道
+          `max_stop_distance_pct` 就自然判"止损放不下"。
+          即：安全判定来自现实，而不是来自一个可能早已不成立的配置值。
+
+          反过来也成立：实际杠杆低于配置时（用户手动调到 10x），
+          系统会按 10x 的爆仓距离放行更大的止损，而不是拿 22x 硬套。
+
+        取不到真实值（0）时回退配置值 —— 这样离线/纸面/测试不受影响。
+        """
+        real = float(getattr(self, "_real_lev", 0.0) or 0.0)
+        if real > 0:
+            return real
+        return float(getattr(self.tcfg, "max_leverage", 0.0) or 0.0)
+
+    async def _refresh_real_leverage(self) -> float:
+        """现查一次交易所真实杠杆，缓存在 `self._real_lev`。
+
+        ★ 必须现查、不能缓存：用户 2026-11-28 实测账户是 103x，
+          而 `_lev_set_int` 还记着 55 —— 缓存与事实可以差一倍
+          （见 `live._leverage_and_position` 的 docstring）。
+        失败只降级成"未知"（回退配置值），绝不因为查不到就不跑策略。
+        """
+        fn = getattr(self.ex, "_leverage_and_position", None)
+        if fn is None:
+            return 0.0
+        try:
+            lev, _has_pos = await fn()
+            self._real_lev = float(lev or 0.0)
+        except Exception as e:
+            logger.warning("[杠杆] 查真实杠杆失败，回退配置值：%s", e)
+            self._real_lev = 0.0
+        return float(getattr(self, "_real_lev", 0.0) or 0.0)
+
     def _liq_distance_pct(self) -> float:
         """爆仓距离（价格 %）。算不出返回 0。
 
@@ -3370,6 +3408,7 @@ class DecisionEngine:
             return 0
         kind_now = _engulf_kind()
         n = 0
+        failed = 0
         for row in rows or ():
             try:
                 th = _PTS.thesis_of(row)
@@ -3380,21 +3419,59 @@ class DecisionEngine:
                 tid = str(row.get("thesis_id") or "")
                 if not tid:
                     continue
-                # 推一条 cancel 动作，由同一轮的 `_apply_pending_action` 执行。
-                # bar_ts 用 0：撤单与"哪根 K"无关，且 0 不会和状态机的
-                # 推进游标冲突（那是成交判据用的）。
-                self.pending.put_action(
-                    thesis_id=tid, kind="cancel",
-                    state_after=_T.CANCELLED, bar_ts=0, price=0.0,
-                    payload={"reason": "conflict_with_position"})
+                # ★★ 2026-11-28 修复：这里原来只 `put_action(kind="cancel")`，
+                #   然后无条件 `n += 1` 并写风险事件「已撤 N 张」。
+                #
+                #   但 `pending_actions()`（读 applied=0 的唯一入口）**全仓没有
+                #   任何生产调用点** —— 只有 tests 用。真正执行动作的
+                #   `_apply_pending_action` 只吃状态机返回的 `res.actions`。
+                #   于是这张单**从来没被撤过**，而日志和 risk_events 都写着
+                #   「已撤」—— 一条与事实相反的记录，比没有记录更能把排查带偏。
+                #
+                #   现在：真撤（复用 `_pending_cancel` 的 client_id 口径），
+                #   撤成功才计数并把状态落成 CANCELLED；撤不掉就记失败，
+                #   **绝不再谎报**。
+                cid = pending_client_id(tid)
+                fn = getattr(self.ex, "cancel_order", None)
+                if fn is None:
+                    logger.error("[挂单] %s 冲突撤单：执行器不支持撤单", tid)
+                    failed += 1
+                    continue
+                ok = await fn(client_id=cid)
+                if not ok:
+                    # 撤单返回 False 可能是「已经成交 / 已经不在了」。
+                    # 这时**不能**标 CANCELLED —— 它可能已经变成持仓，
+                    # 交给状态机的成交/幽灵分支去收口。
+                    failed += 1
+                    logger.error(
+                        "[挂单] %s 冲突撤单未成功（可能已成交），"
+                        "保持现状交给状态机收口", tid)
+                    continue
+                # 状态必须落地，否则状态机继续把它当 ARMED，每轮重复撤
+                try:
+                    _row = self.pending.get(tid)
+                    if _row:
+                        _row["state"] = _T.CANCELLED
+                        _row["note"] = "conflict_with_position"
+                        self.pending.upsert_thesis(_row)
+                except Exception as e:
+                    logger.error("[挂单] %s 撤单成功但落状态失败：%s", tid, e)
                 n += 1
-                logger.warning("[挂单] %s 反包K 挂单与已有持仓冲突，撤销", tid)
+                logger.warning("[挂单] %s 反包K 挂单与已有持仓冲突，已撤单", tid)
             except Exception as e:
+                failed += 1
                 logger.error("[挂单] 冲突撤单处理 %r 失败：%s", row, e)
         if n:
             try:
                 self.db.log_risk("pending_cancel_on_conflict",
                                  "已撤 %d 张反包K 挂单（已有持仓）" % n)
+            except Exception:
+                pass
+        if failed:
+            try:
+                self.db.log_risk("pending_cancel_on_conflict_failed",
+                                 "%d 张反包K 挂单撤单未成功（可能已成交，"
+                                 "交由状态机收口）" % failed)
             except Exception:
                 pass
         return n
@@ -3522,6 +3599,36 @@ class DecisionEngine:
                              tid, e, exc_info=True)
         if added:
             logger.warning("[挂单] 采集到 %d 条新计划（bar_ts=%s）", added, cur15)
+        # ★★ 2026-11-28 修复：`stats` 在此之前**只在赋值那一行出现过一次**，
+        #   之后全文再没被引用 —— 每道闸的拒绝原因（no_engulf / amp_too_small /
+        #   regime_not_down / outside_window / ref_too_far …）100% 丢弃。
+        #
+        #   配合下面这条「零计划也要有日志」：否则「今天没信号」和
+        #   「探测器全崩了」在日志面与库面上完全同形 ——
+        #   这正是项目纪律「禁止静默过滤」点名要防的事。
+        #
+        #   只打**前 8 个原因**并按 1 小时节流，避免 5 分钟刷一次屏；
+        #   零计划那条不节流（它就是最需要被看见的情况）。
+        try:
+            if not added:
+                _why = ""
+                if stats:
+                    _top = sorted(stats.items(), key=lambda kv: -kv[1])[:8]
+                    _why = "；".join("%s=%d" % (k, v) for k, v in _top)
+                logger.warning(
+                    "[挂单] 本轮 0 条新计划（bar_ts=%s）。拒绝原因 TOP：%s",
+                    cur15, _why or "（计划源未给出任何统计）")
+                self.db.log_risk("pending_no_plan",
+                                 "bar_ts=%s %s" % (cur15, _why[:400]))
+            elif stats:
+                _now_s = int(now_ms // 1000)
+                if _now_s - int(getattr(self, "_plan_stats_ts", 0) or 0) >= 3600:
+                    self._plan_stats_ts = _now_s
+                    _top = sorted(stats.items(), key=lambda kv: -kv[1])[:8]
+                    logger.info("[挂单] 本轮拒绝原因 TOP：%s",
+                                "；".join("%s=%d" % (k, v) for k, v in _top))
+        except Exception as e:
+            logger.warning("[挂单] 记录拒绝原因失败：%s", e)
 
     async def _step_selfcheck(self, b15, b5=None) -> None:
         """消费一次链路自检请求（请求文件读走即删，所以只会触发一次）。
@@ -4431,6 +4538,15 @@ class DecisionEngine:
         #    必须放在 `_pending_harvest` **之前**：撤单会产生新的 cancel 动作，
         #    同一轮就能被下面的 `rows` 循环推进掉；放之后就要等下一根 5m，
         #    而反包单是限价单，多挂 5 分钟就可能成交成第二笔仓。
+        # ★ 2026-11-28：每轮现查一次**交易所真实杠杆**，供本轮所有安全计算使用
+        #   （用户定案「按真实杠杆重算止损与仓位」）。
+        #   必须在这里（async 上下文）做：`_pending_harvest` 是同步函数，
+        #   而 `_leverage_and_position()` 要发 HTTP。
+        try:
+            await self._refresh_real_leverage()
+        except Exception as e:
+            logger.warning("[挂单] 刷新真实杠杆失败：%s", e)
+
         try:
             await self._pending_cancel_on_conflict()
         except Exception as e:
@@ -5337,10 +5453,18 @@ class DecisionEngine:
                 _old = float(self.pos.get(_k) or 0.0)
                 _new = float((stop if _k == "stop" else target) or 0.0)
                 if _old > 0 and _new > 0:
+                    # ★★ 2026-11-28 修复：原代码与它自己的注释**相反**。
+                    #   注释写"取更近的那一条（更保守的一侧）……不能放宽"，
+                    #   但写的是 long stop=min / target=max —— min 让多头止损
+                    #   **更低（更松）**，max 让止盈**更远**，两条都是放宽。
+                    #   空头对称地也放宽。加仓后单笔风险因此可能超出 1R 口径。
+                    #
+                    #   收紧口径：多头止损取 max（抬上去）、止盈取 min（拉回来）；
+                    #   空头止损取 min（压下来）、止盈取 max（拉回来）。
                     if side == "long":
-                        self.pos[_k] = min(_old, _new) if _k == "stop" else max(_old, _new)
-                    else:
                         self.pos[_k] = max(_old, _new) if _k == "stop" else min(_old, _new)
+                    else:
+                        self.pos[_k] = min(_old, _new) if _k == "stop" else max(_old, _new)
                 elif _new > 0:
                     self.pos[_k] = _new
             logger.warning("[挂单] %s 系统仓加仓：+%.6f @ %.2f → 合计 %.6f，均价 %.2f",
@@ -6233,9 +6357,21 @@ class DecisionEngine:
                     "%s: lev=%.1f %s" % (tid, lev, str(e)[:180]))
         # 下单接口认 buy/sell，不认 long/short —— 这里转一次，别把口径带下去。
         api_side = "BUY" if side == "LONG" else "SELL"
+        # ★★ 2026-11-28 修复：STOP 类入场单必须把触发价带上。
+        #
+        #   倒V / EMA拒绝 的 order_type 就是 STOP（`pending_plan.PATTERN_SPEC`），
+        #   而执行器 `_PENDING_TYPES` 那条规则是：
+        #       if order_type != "LIMIT" and not stop_price: REJECTED
+        #   之前这里只传 `price`，于是这两条形态**每一次**都被执行器拒掉，
+        #   退化成 failed_place → EXPECTED 僵尸，而且测试桩不校验 stop_price，
+        #   所以回归永远是绿的（"验证手段本身会撒谎"的典型）。
+        #
+        #   注意：STOP 单的 `price` 是**触发后的委托价**，`stop_price` 才是触发价。
+        #   本项目按"触价即市价成交"的口径，两者取同一个值。
+        _stop_px = None if otype == "LIMIT" else float(intent.entry)
         order, err = await self.ex.place_order(
             api_side, qty, order_type=otype, price=intent.entry,
-            client_id=intent.client_id)
+            stop_price=_stop_px, client_id=intent.client_id)
         if err:
             logger.error("[挂单] %s 下单失败：%s", tid, err)
             self.db.log_risk("pending_place_failed", "%s: %s" % (tid, err[:220]))
@@ -6605,7 +6741,11 @@ class DecisionEngine:
             #   缺这个字段的旧配置必须退化成"沿用共用键"，不能抛。
             "sizing.risk_pct_engulf": float(
                 getattr(self.tcfg, "risk_pct_engulf", 0.0) or 0.0),
-            "sizing.leverage": float(getattr(self.tcfg, "max_leverage", 0.0) or 0.0),
+            # ★ 2026-11-28：用**交易所真实杠杆**，不用配置上限。
+            #   配置 22x / 实际 103x 时，爆仓距离 0.471% < 止损 1.5%
+            #   → 止损永不触发、先被强平；这里换成真值后
+            #   `plan_position` 的 max_stop_distance_pct 会自然挡下。
+            "sizing.leverage": self._eff_leverage(),
             # 保证金上限没有对应的 TradingCfg 字段，配置页也不暴露它，
             # 默认 100% = 不额外截断。
             "sizing.margin_cap_pct": 100.0,
@@ -8005,11 +8145,18 @@ class DecisionEngine:
             if "erm_boundary" not in p:
                 p["erm_boundary"] = boundary
 
-            # 收盘价序列：用已收完的 15m 收盘（警惕一律用收盘价，插针不算）
+            # 收盘价序列：**只用已收完的 15m 收盘**（警惕一律用收盘价，插针不算）。
+            #
+            # ★★ 2026-11-28 修复：这里原来还追加了一个 `float(price)`，
+            #   注释写"当前价当作尚未收完的那根，也不参与确认"。但
+            #   `expectation.evaluate` 取 `closes[-STAND_BACK_N:]`，而
+            #   `STAND_BACK_N = 1` —— 那个实时价**恰好就是唯一被判定的那根**。
+            #   于是注释承诺的"插针不算"从未生效，一根插针就能占掉一条警惕额度
+            #   （`warned` 只增不减，不会撤销）。
+            #   宁可少一次确认（推迟出场），也不能让插针触发全平。
             closes = [float(b.close) for b in (b15 or [])][-8:]
             if not closes:
                 closes = [float(price)]
-            closes = closes + [float(price)]   # 当前价当作"尚未收完"的那根也不参与确认
 
             res = expectation.evaluate(
                 closes, side=p.get("side") or "", entry=entry, stop=stop,

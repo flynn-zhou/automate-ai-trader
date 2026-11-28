@@ -393,7 +393,7 @@ class LiveExecutor(Executor):
         if as_int < 1:
             as_int = 1
         if as_int == self._lev_set_int:
-            return
+            return "same"
 
         # ---- 有持仓时：只允许调大，绝不允许调低（2026-11-28 用户裁决） ----
         #
@@ -444,9 +444,11 @@ class LiveExecutor(Executor):
         # ★ 调大仍走原路径（也**不一定**成功），异常交给调用方捕获回落，
         #   不在这里吞掉——"没设成"必须留痕。
         skip_reason = ""
+        skip_kind = ""
         if cur_lev > 0 and as_int < cur_lev:
             if has_pos:
                 skip_reason = "有持仓（逐仓下调低杠杆会要求追加保证金）"
+                skip_kind = "position"
             else:
                 has_orders = True
                 try:
@@ -458,6 +460,7 @@ class LiveExecutor(Executor):
                     logger.warning("[实盘] 查挂单失败，按有挂单处理（跳过降杠杆）：%s", e)
                 if has_orders:
                     skip_reason = "有挂单占着保证金（降杠杆会要求追加保证金）"
+                    skip_kind = "orders"
 
         if skip_reason:
             logger.info("[实盘] 不调低杠杆（当前 %dx → 目标 %dx，已跳过）：%s",
@@ -466,7 +469,11 @@ class LiveExecutor(Executor):
             # 同时 `_lev_set` 对外报的是真实生效杠杆，不是"我们想要的那个"。
             self._lev_set_int = int(cur_lev)
             self._lev_set = float(cur_lev)
-            return
+            # ★ 返回值让调用方能分辨"跳过原因"（2026-11-28）：
+            #   下单路径在**空仓**时按用户裁决「系统优先」——
+            #   `skipped_orders` 可以先撤外来占位单再重试；而
+            #   `skipped_position` 绝不能撤单（撤了会制造裸仓），必须放弃。
+            return "skipped_%s" % skip_kind
 
         await self._req("POST", "/fapi/v1/leverage",
                         {"symbol": self.cfg.trading.symbol,
@@ -478,6 +485,7 @@ class LiveExecutor(Executor):
                         cur_lev, int(as_int))
         logger.info("[实盘] 杠杆已设置为 %dx（请求 %.2f 倍，向下取整）",
                     int(as_int), want)
+        return "set"
 
     def _maybe_clear_halt(self) -> None:
         """让熔断自己过期（与 spot.py 同款，理由见那里的长注释）。"""

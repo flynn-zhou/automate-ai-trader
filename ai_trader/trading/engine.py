@@ -6053,6 +6053,51 @@ class DecisionEngine:
             return 0.0
         return q * px / lev
 
+    async def _clear_foreign_orders(self, tid: str) -> int:
+        """撤掉**全部**外来开仓挂单，只为给"降杠杆"腾出保证金。
+
+        Returns: 撤掉的张数。
+
+        ★ 与 `_reclaim_margin` 的区别（两者不能合并）：
+          `_reclaim_margin` 是**够用即停**——它解决的是"这一单的保证金差多少"，
+          多撤一张就多改变一次账户状态。
+          而这里是给**降杠杆**腾地方，交易所要按新杠杆重算整张仓位的
+          起始保证金，需要多少说不准，所以只能清空这一批。
+
+        ★ 调用前提（调用方负责）：**空仓**。有持仓时撤掉一张挂单
+          可能就是在撤这张仓位的保护单 —— 那会制造裸仓，代价比杠杆错配更大。
+
+        ★ 筛选口径与 `_reclaim_margin` 完全一致（同一件事不能有两套判据）：
+          只撤 `client_id` 不以 `AI-` 开头、且非 `reduce_only` 的单。
+        """
+        n = 0
+        try:
+            rows = await self.ex.open_orders()
+        except Exception as e:
+            logger.warning("[挂单] %s 拉挂单列表失败，无法清理占位单：%s", tid, e)
+            return 0
+        for o in (rows or []):
+            try:
+                cid = str(getattr(o, "client_id", "") or "")
+                if cid.startswith(AI_CLIENT_PREFIX):
+                    continue                    # 自己的单，交给状态机
+                if bool(getattr(o, "reduce_only", False)):
+                    continue                    # 保护性单，永不撤
+                qo = None
+                qfn = getattr(self.ex, "query_order", None)
+                if qfn is not None:
+                    qo = await qfn(client_id=cid)
+                if qo is not None and not getattr(qo, "working", True):
+                    continue                    # 已经成交/不在了
+                ok = await self.ex.cancel_order(client_id=cid)
+                if ok:
+                    n += 1
+                    logger.info("[挂单] %s 已撤外来占位单 %s（为降杠杆腾保证金）",
+                                tid, cid[:28])
+            except Exception as e:
+                logger.warning("[挂单] %s 撤单 %s 失败：%s", tid, cid[:24], e)
+        return n
+
     async def _reclaim_margin(self, tid: str, need: float):
         """撤掉**外来**占位挂单，直到可用保证金够用（或没得撤了）。
 
@@ -6155,10 +6200,31 @@ class DecisionEngine:
         setter = getattr(self.ex, "set_leverage", None)
         if lev > 1.0 and setter is not None:
             try:
-                await setter(lev)
-                logger.info("[挂单] %s 已把交易所杠杆设为 %.1f 倍"
-                            "（止损 %.3f%%，安全上限见 sizing）",
-                            tid, lev, float(ctx.get("stop_pct") or 0.0))
+                status = await setter(lev)
+                # ★★ 2026-11-28 用户裁决（原话）：
+                #   「没有持仓时，以系统优先，合约金额和杠杆不对的时候，
+                #     可以撤掉之前的限价挂单，调整杠杆到系统要求的杠杆倍数，
+                #     再下单」
+                #
+                # 所以这里分两种情况：
+                #   skipped_orders   —— **空仓**，只是外来挂单占着保证金。
+                #       用户已授权：撤掉这些占位单，把杠杆降到位，再下单。
+                #       不这么做就会带着 103x 的真实杠杆开仓，而止损是按
+                #       22x 的爆仓距离设计的 —— 止损永不触发，先被强平。
+                #   skipped_position —— 有持仓。**绝不能撤单**：一张挂单可能
+                #       正是保护这张仓位的止损单，撤掉就是裸仓。放弃降杠杆，
+                #       按原杠杆继续（爆仓安全性由 position_guard 盯真实爆仓价）。
+                if status == "skipped_orders":
+                    n = await self._clear_foreign_orders(tid)
+                    logger.warning(
+                        "[挂单] %s 杠杆 %.1f 倍被外来挂单挡住，已撤 %d 张占位单后重设",
+                        tid, lev, n)
+                    if n:
+                        status = await setter(lev)
+                logger.info("[挂单] %s 杠杆处置：%s（目标 %.1f 倍，"
+                            "止损 %.3f%%，安全上限见 sizing）",
+                            tid, status or "set", lev,
+                            float(ctx.get("stop_pct") or 0.0))
             except Exception as e:
                 logger.error("[挂单] %s 设杠杆 %.1f 倍失败，按原杠杆继续：%s",
                              tid, lev, str(e)[:160])

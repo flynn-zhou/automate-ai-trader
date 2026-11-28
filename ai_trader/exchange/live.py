@@ -329,6 +329,42 @@ class LiveExecutor(Executor):
         # 所以这里只在本地也拿不到时才返回 0。
         return float(getattr(self.feed, "last_price", 0.0) or 0.0)
 
+    async def _leverage_and_position(self):
+        """查交易所当前的**杠杆**与**是否有持仓**。
+
+        Returns:
+            (leverage:int, has_position:bool)；查不到时抛异常由调用方兜。
+
+        ★ 为什么单独查一次 `/fapi/v2/positionRisk` 而不复用 `position()`：
+          `position()` 的契约是"返回持仓四件套"，里面**没有 leverage**
+          这个字段。往它里面塞会导致所有调用方都要重新审一遍；
+          而这里只需要两个数，单独查询语义更清楚。
+
+        ★ 为什么不缓存：杠杆可能被人工在 App 里改过（用户 2026-11-28
+          实测当前是 103x，而我们把 `_lev_set_int` 记成 55 —— 缓存不可信）。
+          "当前交易所真实杠杆"只能现查。
+        """
+        d = await self._req("GET", "/fapi/v2/positionRisk",
+                            {"symbol": self.cfg.trading.symbol})
+        rows = d if isinstance(d, list) else [d]
+        lev, has_pos = 0, False
+        for p in rows:
+            if not isinstance(p, dict):
+                continue
+            try:
+                lv = int(float(p.get("leverage") or 0))
+            except (TypeError, ValueError):
+                lv = 0
+            if lv > 0:
+                lev = lv
+            try:
+                amt = abs(float(p.get("positionAmt") or 0))
+            except (TypeError, ValueError):
+                amt = 0.0
+            if amt > 0:
+                has_pos = True
+        return lev, has_pos
+
     async def set_leverage(self, lev: float) -> None:
         """把交易所杠杆设成 `lev`。**向下取整**，绝不向上。
 
@@ -358,11 +394,88 @@ class LiveExecutor(Executor):
             as_int = 1
         if as_int == self._lev_set_int:
             return
+
+        # ---- 有持仓时：只允许调大，绝不允许调低（2026-11-28 用户裁决） ----
+        #
+        # 用户原话：「有持仓的时候不要调低现有逐仓下的杠杆，不会成功的，
+        #   只有调大的可能，也不一定成功！」
+        #
+        # 为什么调低必然失败：逐仓下杠杆一变，交易所要按**新杠杆重算**
+        #   这张仓位的起始保证金。调低 = 需要更多保证金，而持仓已经把
+        #   保证金占住了，余下的可用不够 → `-2028 insufficient margin balance`。
+        #   这不是网络抖动，重试一万次也不会成。
+        #
+        # 实测（2026-11-28）：账户 103x、空仓、可用 51.60U，
+        #   一张人工 LIMIT BUY 0.09 BTC @57859（名义 5207U，按 103x 占 50.6U）
+        #   把可用吃光，于是每次启动都报 −2028。日志里那三条 ERROR 就是它。
+        #
+        # ★ 调大也**不一定**成功（可能被最大杠杆上限、保证金档位拒绝），
+        #   所以这里只是"尝试"，异常仍由调用方捕获并回落 —— 不在这里吞。
+        try:
+            cur_lev, has_pos = await self._leverage_and_position()
+        except Exception as e:                      # 查不到就不阻断原逻辑
+            cur_lev, has_pos = 0, False
+            logger.warning("[实盘] 查当前杠杆失败，按无持仓处理（目标 %dx）：%s",
+                           int(as_int), e)
+
+        if has_pos and cur_lev > 0 and as_int == cur_lev:
+            self._lev_set_int = int(cur_lev)
+            self._lev_set = float(cur_lev)
+            return
+
+        # ---- 调低杠杆的两道否决（2026-11-28 用户裁决） ----
+        #
+        # 用户原话：「有持仓的时候不要调低现有逐仓下的杠杆，不会成功的，
+        #   只有调大的可能，也不一定成功！」
+        #
+        # 为什么调低必然失败：逐仓下杠杆一变，交易所要按**新杠杆重算**
+        #   起始保证金。调低 = 需要更多保证金，而账户里的保证金已被
+        #   **持仓或挂单**占住，余下的可用不够 →
+        #   `-2028 Leverage is smaller than permitted: insufficient margin balance`。
+        #   这不是网络抖动，重试一万次也不会成。
+        #
+        # 实测（2026-11-28）：账户 103x、**空仓**、可用 51.60U，
+        #   一张人工 LIMIT BUY 0.09 BTC @57859（名义 5207U，103x 下占 50.6U）
+        #   把可用吃光 → 每次启动都报 −2028。日志里那三条 ERROR 就是它。
+        #
+        # ★ 所以否决判据不能只看"有没有持仓"：**空仓但有挂单也一样失败**。
+        #   两块都要查，否则修完 -2028 照旧。
+        #
+        # ★ 调大仍走原路径（也**不一定**成功），异常交给调用方捕获回落，
+        #   不在这里吞掉——"没设成"必须留痕。
+        skip_reason = ""
+        if cur_lev > 0 and as_int < cur_lev:
+            if has_pos:
+                skip_reason = "有持仓（逐仓下调低杠杆会要求追加保证金）"
+            else:
+                has_orders = True
+                try:
+                    rows = await self.open_orders()
+                    has_orders = bool(rows)
+                except Exception as e:
+                    # 查不到挂单就按"有"处理：保守跳过，宁可保持现状
+                    # 也不要在启动时反复制造 −2028 噪音。
+                    logger.warning("[实盘] 查挂单失败，按有挂单处理（跳过降杠杆）：%s", e)
+                if has_orders:
+                    skip_reason = "有挂单占着保证金（降杠杆会要求追加保证金）"
+
+        if skip_reason:
+            logger.info("[实盘] 不调低杠杆（当前 %dx → 目标 %dx，已跳过）：%s",
+                        cur_lev, int(as_int), skip_reason)
+            # 缓存记**交易所真实值**而不是目标值：下次拿目标值比较才不会再发请求，
+            # 同时 `_lev_set` 对外报的是真实生效杠杆，不是"我们想要的那个"。
+            self._lev_set_int = int(cur_lev)
+            self._lev_set = float(cur_lev)
+            return
+
         await self._req("POST", "/fapi/v1/leverage",
                         {"symbol": self.cfg.trading.symbol,
                          "leverage": int(as_int)})
         self._lev_set_int = int(as_int)
         self._lev_set = float(as_int)
+        if has_pos:
+            logger.info("[实盘] 有持仓，尝试调高杠杆 %dx → %dx",
+                        cur_lev, int(as_int))
         logger.info("[实盘] 杠杆已设置为 %dx（请求 %.2f 倍，向下取整）",
                     int(as_int), want)
 

@@ -97,8 +97,11 @@ def play(trade: dict, bars15: List[tuple], rule: str = "", p: Optional[dict] = N
         return {"r": 0.0, "why": "no_bars", "fired_at": -1}
 
     p = p or {}
-    activate = float(p.get("activate", 1.0))
-    give_back = float(p.get("give_back", 0.5))
+    # ★ 默认值必须从**生产常量**取，不许写死 ——
+    #   否则生产的 TRAIL_ACTIVATE_R 改了，回测还在按老参数"验证通过"。
+    #   （这正是本项目反复吃的「同一事实两个来源」。）
+    activate = float(p.get("activate", EX.TRAIL_ACTIVATE_R))
+    give_back = float(p.get("give_back", EX.TRAIL_GIVEBACK_R))
     buffer_r = float(p.get("buffer", 0.0))
     min_warns = int(p.get("min_warns", 3))
 

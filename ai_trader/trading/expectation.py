@@ -49,6 +49,33 @@ MFE_ACTIVATE_R = 1.0
 STAND_BACK_N = 1
 REBOUND_R = 0.5          # ① 的反抽幅度
 
+# ---------------------------------------------------------------- 价位型保护
+#
+# ★★ 2026-11-29 重定义（用户选 B + 方式一 + 1.5R）。
+#
+#   原来（上面的三项警惕 + `evaluate`）是**确认型**出场：
+#   等收盘确认三项齐备，再用市价平。机制上必然滞后 ——
+#   因为 ② 是「回到入场价」、③ 是「穿过结构边界」，
+#   这两项成立时价格已经在成本或更差，再叠加市价滑点，
+#   成交价必然落在成本下方。1210 笔 / 120 天实测：
+#   只触发 6 次、3 好 3 坏（等于噪声）。
+#
+#   新口径是**价位型**：激活后把出场价直接定在「极值 ∓ GIVEBACK×R」，
+#   价格碰到就走，不确认、不追市价。
+#   激活瞬间保护位 ≈ 入场 + (ACTIVATE − GIVEBACK) = 入场 + 1.0R，
+#   所以**结构上不可能把盈利仓变成亏损仓**。
+#
+#   参数依据（tools/bt_erm_redesign.py，1210 笔 / 120 天，公平回放）：
+#     A=1.5 G=0.5 是唯一在「60天前半/后半 × 120天前半/后半」四格
+#     都做到 Δ>0 且改善>恶化的配置（8/2、16/10、5/2、23/11）。
+#     A=1.0 G=0.3 在 60 天里最漂亮，120 天前半 18 好 21 坏 —— 过拟合。
+#   ⚠ 这些数字来自「正好在保护位成交」的假设。方式一走轮询市价，
+#     实盘要打折，所以先上线观察日志再决定是否升级成真实止损单。
+TRAIL_ACTIVATE_R = 1.5   # 浮盈到多少 R 才启用保护（没利润不谈保护）
+TRAIL_GIVEBACK_R = 0.5   # 允许自极值回撤多少 R（沿用原 ① 的 0.5 口径）
+
+PROTECT_REASON = "protect_trail_%gR" % TRAIL_GIVEBACK_R
+
 # 三项警惕
 W1 = "break_failed"      # ① 向下突破失败（自极值反抽 >= 0.5R）
 W2 = "back_to_entry"     # ② 回到入场价
@@ -62,6 +89,71 @@ _PRIORITY = (W1, W2, W3)
 
 def _side_dir(side: str) -> int:
     return 1 if str(side).lower() == "long" else -1
+
+
+def protect_level(side: str, entry: float, stop: float, extreme: float,
+                  *, ratchet: Optional[float] = None) -> Optional[float]:
+    """算「价位型保护位」：激活后允许自极值回撤 ``TRAIL_GIVEBACK_R`` 个 R。
+
+    参数
+    ----
+    side : "long" / "short"
+    entry : 入场价
+    stop : **原始**止损价（只用来定 1R 的长度，绝不要传已经抬高过的价）
+    extreme : 持仓期间的最有利价（多单取最高、空单取最低）
+    ratchet : 上一轮的保护位。传了就会**只朝有利方向移动**：
+              多单取较大者、空单取较小者。
+
+    返回
+    ----
+    保护位价格；**还没激活（浮盈不足 ``TRAIL_ACTIVATE_R``）时返回 None**。
+
+    ★★ 为什么 ``stop`` 必须是原始止损（这是本模块最容易出错的地方）
+      R 的长度一旦被「抬高后的止损」重算，R 会变小、MFE 的 R 值随即放大，
+      于是「浮盈够不够 1.5R」判断失真，规则会在不该激活的时候激活。
+      所以调用方必须把 **原始止损** 和 **保护位** 分开存
+      （引擎里是 `stop0` 与 `_erm_protect`），这条有测试钉住。
+
+    ★ 为什么用「极值 − GIVEBACK×R」而不是「极值 × 百分比」
+      用 R 做单位，参数在不同价位的品种上语义一致；
+      百分比止盈在低价币上等于没有保护、在高价币上等于过早出场。
+    """
+    e = float(entry or 0.0)
+    s = float(stop or 0.0)
+    x = float(extreme or 0.0)
+    if e <= 0 or s <= 0 or x <= 0:
+        return None
+    r = abs(e - s)
+    if r <= 0:
+        return None
+    d = _side_dir(side)
+    mfe_r = (x - e) * d / r
+    if mfe_r < TRAIL_ACTIVATE_R:
+        return None                    # 没到激活线，不谈保护利润
+    lvl = x - TRAIL_GIVEBACK_R * r * d
+    if ratchet is not None:
+        try:
+            prev = float(ratchet)
+        except (TypeError, ValueError):
+            prev = 0.0
+        # 只朝有利方向移动：多单只能抬高、空单只能压低
+        if prev > 0:
+            lvl = max(lvl, prev) if d > 0 else min(lvl, prev)
+    return float(lvl)
+
+
+def protect_hit(side: str, level: Optional[float], price: float) -> bool:
+    """价格是否已经碰到保护位（多单跌到下方 / 空单涨到上方）。"""
+    if level is None:
+        return False
+    try:
+        lv = float(level)
+        px = float(price)
+    except (TypeError, ValueError):
+        return False
+    if lv <= 0 or px <= 0:
+        return False
+    return px <= lv if _side_dir(side) > 0 else px >= lv
 
 
 def evaluate(closes: list, *, side: str, entry: float, stop: float,

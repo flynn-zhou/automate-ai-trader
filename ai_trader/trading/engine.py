@@ -4013,32 +4013,23 @@ class DecisionEngine:
         plan = _plan_exit(decision, qty, self._qty_step(), price)
 
         if plan.is_noop:
-            # ★ ERM-B（2026-11-27 上线）：预期现实管理 · 三次警惕。
+            # ★ ERM（2026-11-29 重定义为价位型）：保护位。
             #   用户定案「别管人工仓还是系统仓，对预期的管理都要一样」，
             #   所以这里和 `_manage`（系统仓）调的是**同一个**判定函数，
             #   不另外写一份 —— 两份必然漂移。
             #
             #   位置：守卫说"继续持有"之后。守卫看的是爆仓距离/结构，
-            #   它不管"止盈预期还现不现实"；三次警惕管的正是后者。
+            #   它不管"止盈预期还现不现实"；保护位管的正是后者。
             #   两者不冲突：守卫要出场就直接出场，守卫不动时才轮到我们。
             try:
-                _erm_best = float(pos.get("best") or entry)
-                _erm_r = abs(entry - stop) if stop > 0 else 0.0
-                if _erm_r > 0:
-                    pos["_erm_mfe_r"] = ((_erm_best - entry) * (1 if up else -1)
-                                         / _erm_r)
-                if await self._erm_3warn_should_exit(pos, bars_by_iv, price):
-                    logger.warning(
-                        "[ERM] 接管仓三次警惕齐备 → 全平 %s %.6f 入场 %.2f",
-                        side, qty, entry)
+                if await self._erm_protect_should_exit(pos, bars_by_iv, price):
                     await self._adopted_close(
                         qty, side, entry,
-                        "%s（①突破失败 ②回入场 ③越边界，MFE 曾达 %.2fR）"
-                        % (expectation.REASON, float(pos.get("_erm_mfe_r") or 0.0)))
+                        pos.get("_erm_reason") or expectation.PROTECT_REASON)
                     return
             except Exception:
                 # 预期现实管理是额外保护，它出错绝不能阻断守卫与止损
-                logger.error("[ERM] 接管仓三次警惕判定异常（继续持有）",
+                logger.error("[ERM] 接管仓保护位判定异常（继续持有）",
                              exc_info=True)
             # ★ A1：持有期间维持交易所侧那张保护性止损单。
             #   放在这一支而不是函数入口：本 tick 若已经要平仓，
@@ -8389,83 +8380,85 @@ class DecisionEngine:
         # ★ ERM-B（2026-11-27 上线）：预期现实管理 · 三次警惕。
         #   参数来自回测：MFE 激活 1.0R、站回窗口 N=1（0.8R 已证伪）。
         #   放在止损/止盈/超时之后：那三个是硬规则，优先级更高。
-        if await self._erm_3warn_should_exit(p, bars_by_iv, price):
+        if await self._erm_protect_should_exit(p, bars_by_iv, price):
             return await self._close(
-                "%s（①突破失败 ②回入场 ③越边界，MFE 曾达 %.2fR）"
-                % (expectation.REASON, float(p.get("_erm_mfe_r") or 0.0)),
+                p.get("_erm_reason") or expectation.PROTECT_REASON,
                 price, price, bars_by_iv)
         return False
 
-    async def _erm_3warn_should_exit(self, p: dict, bars_by_iv,
-                                     price: float) -> bool:
-        """预期现实管理 · 三次警惕是否需要全平。系统仓与接管仓共用。
+    async def _erm_protect_should_exit(self, p: dict, bars_by_iv,
+                                       price: float) -> bool:
+        """预期现实管理 · **价位型**保护位是否需要全平。系统仓与接管仓共用。
 
-        ★ 为什么单独抽一个方法而不是写在 `_manage` 里：
+        ★ 为什么单独抽一个方法，而不是写在 `_manage` / `_step_adopted_exit` 里：
           用户定案「别管人工仓还是系统仓，对预期的管理都要一样」。
           两处各写一遍必然漂移——这正是本项目反复踩的坑
           （同一个判定两个来源，然后其中一个忘了改）。
-          所以判定只此一处，系统仓在 `_manage` 调、接管仓在
-          `_step_adopted_exit` 调。
+          所以判定只此一处。
 
-        ★ 状态存在 `p["_erm"]`，跟着持仓对象走：
-          重启后由 `_pos_from_row` 重建（`_erm` 丢失等于重新数一次警惕，
-          这是可接受的：重新数只会**推迟**出场，不会提前误杀）。
+        ★★ 2026-11-29 重定义：确认型 → 价位型（用户选 B / 方式一 / 1.5R）
+        ------------------------------------------------------------------
+          旧实现（`_erm_3warn_should_exit`）要求①②③三项警惕齐备才出场，
+          而 ② 是「收盘回到入场价」、③ 是「穿过结构边界」——
+          这两项成立时价格**已经在成本或更差**，再叠加市价滑点，
+          成交价必然落在成本下方。1210 笔 / 120 天实测只触发 6 次、
+          3 好 3 坏，等于噪声。这不是阈值问题，是**结构问题**。
 
-        返回 True = 三项齐备，调用方应立即全平。
+          新实现：浮盈到 `TRAIL_ACTIVATE_R`(1.5R) 后，把出场价定在
+          「极值 ∓ TRAIL_GIVEBACK_R×R」，价格碰到就走。
+          激活瞬间保护位 ≈ 入场 + 1.0R，**结构上不可能由盈转亏**。
+
+          ⚠ 方式一 = 轮询到价后**市价**平，成交会比保护位差一点
+            （方式二是把保护位变成交易所侧止损单，成交更准，但要处理
+            R 锚点，留待观察日志后再升级）。所以这里把「理论保护位」
+            和「实际成交价」都打进日志，方便日后核对折扣。
+
+        ★ 状态跟着持仓对象走（`p["_erm_protect"]` / `p["stop0"]`）：
+          · `p["stop0"]` 是**原始止损**，R 的长度只由它决定。
+            绝不能用 `p["stop"]` —— 那个可能在别处被抬高过，
+            用它算 R 会让 R 变小、MFE 的 R 值放大，激活判断失真。
+          · `p["_erm_protect"]` 只朝有利方向移动（棘轮），
+            重启后丢失等于重新从当前极值起算 —— 只会**推迟**出场，
+            不会提前误杀，可以接受。
+
+        返回 True = 碰到保护位，调用方应立即全平。
         """
         try:
-            d = 1 if p.get("side") == "long" else -1
+            side = p.get("side") or ""
             entry = float(p.get("entry") or 0.0)
-            stop = float(p.get("stop") or 0.0)
-            if entry <= 0 or stop <= 0 or abs(entry - stop) <= 0:
+            # ★ R 的锚点：优先用原始止损 stop0；没有才退回 stop。
+            #   一旦某个版本开始写 stop0，就再也不会被「抬高后的 stop」污染。
+            stop0 = float(p.get("stop0") or p.get("stop") or 0.0)
+            if entry <= 0 or stop0 <= 0 or abs(entry - stop0) <= 0:
                 return False
-            r_dist = abs(entry - stop)
+            p.setdefault("stop0", stop0)      # 第一次判定时把锚点钉住
+
+            r_dist = abs(entry - stop0)
             best = float(p.get("best") or entry)
-            mfe_r = (best - entry) * d / r_dist
-            p["_erm_mfe_r"] = mfe_r
-            if mfe_r < expectation.MFE_ACTIVATE_R:
-                return False              # 没到激活线，不谈保护利润
+            d = 1 if str(side).lower() == "long" else -1
+            p["_erm_mfe_r"] = (best - entry) * d / r_dist
 
-            # 结构边界只用**入场之前**已收完的 15m（不许未来函数）
-            b15 = bars_by_iv.get(900_000) if bars_by_iv else None
-            boundary = 0.0
-            if b15:
-                # OHLC 五元组，与 expectation.boundary_from_bars 的约定一致
-                _bars = [(self._bar_ts(b),) + self._bar_ohlcv(b) for b in b15]
-                boundary = expectation.boundary_from_bars(
-                    _bars, side=p.get("side") or "",
-                    before_ts=int(p.get("entry_ts") or 0))
-            if "erm_boundary" not in p:
-                p["erm_boundary"] = boundary
+            lvl = expectation.protect_level(
+                side, entry, stop0, best, ratchet=p.get("_erm_protect"))
+            if lvl is None:
+                return False                  # 还没到激活线
+            p["_erm_protect"] = lvl
 
-            # 收盘价序列：**只用已收完的 15m 收盘**（警惕一律用收盘价，插针不算）。
-            #
-            # ★★ 2026-11-28 修复：这里原来还追加了一个 `float(price)`，
-            #   注释写"当前价当作尚未收完的那根，也不参与确认"。但
-            #   `expectation.evaluate` 取 `closes[-STAND_BACK_N:]`，而
-            #   `STAND_BACK_N = 1` —— 那个实时价**恰好就是唯一被判定的那根**。
-            #   于是注释承诺的"插针不算"从未生效，一根插针就能占掉一条警惕额度
-            #   （`warned` 只增不减，不会撤销）。
-            #   宁可少一次确认（推迟出场），也不能让插针触发全平。
-            closes = [float(b.close) for b in (b15 or [])][-8:]
-            if not closes:
-                closes = [float(price)]
-
-            res = expectation.evaluate(
-                closes, side=p.get("side") or "", entry=entry, stop=stop,
-                boundary=float(p.get("erm_boundary") or 0.0),
-                extreme=best, mfe_r=mfe_r, state=p.get("_erm"))
-            p["_erm"] = {"warned": res["warned"], "fired": res["fire"]}
-            if res["fire"]:
+            if expectation.protect_hit(side, lvl, price):
                 logger.warning(
-                    "[ERM] 三次警惕齐备 → 全平：%s %s %.6f 入场 %.2f "
-                    "（MFE %.2fR，警惕 %s）",
-                    p.get("side"), self.tcfg.symbol, float(p.get("qty") or 0.0),
-                    entry, mfe_r, ",".join(res["warned"]))
-            return bool(res["fire"])
+                    "[ERM] 保护位被触及 → 全平：%s %s %.6f 入场 %.2f "
+                    "保护位 %.2f 现价 %.2f（MFE %.2fR）",
+                    side, self.tcfg.symbol, float(p.get("qty") or 0.0),
+                    entry, lvl, float(price), p["_erm_mfe_r"])
+                # 把结论留在持仓对象上，调用方的平仓原因串要用它
+                p["_erm_reason"] = ("%s（保护位 %.2f，MFE 曾达 %.2fR）"
+                                    % (expectation.PROTECT_REASON, lvl,
+                                       p["_erm_mfe_r"]))
+                return True
+            return False
         except Exception:
             # 预期现实管理是"额外的保护"，它自己出错绝不能阻断止损/止盈。
-            logger.error("[ERM] 三次警惕判定异常（本轮不出场）", exc_info=True)
+            logger.error("[ERM] 保护位判定异常（本轮不出场）", exc_info=True)
             return False
 
     def _sync_close_fail_streak(self) -> None:

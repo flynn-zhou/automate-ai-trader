@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import os
 import sqlite3
 import sys
@@ -115,8 +116,76 @@ def make_ctx(bars, bars15=None, bars1h=None):
                          bars_1h=bars1h or [], bars_5m=bars, windows=None)
 
 
+_TS_CACHE = {}
+
+
+def _ts_list(bars):
+    """`bars` 的 ts 列表（缓存）。settle 每条计划都要用，不建缓存是 O(n²)。"""
+    key = id(bars)
+    hit = _TS_CACHE.get(key)
+    first = int(bars[0].ts) if bars else 0
+    last = int(bars[-1].ts) if bars else 0
+    if hit and hit[0] == len(bars) and hit[1] == first and hit[2] == last:
+        return hit[3]
+    ts = [int(b.ts) for b in bars]
+    _TS_CACHE[key] = (len(bars), first, last, ts)
+    return ts
+
+
+def _start_index(bars, plan):
+    """定位「信号之后第一根可成交的 K」—— **按绝对时间戳**，不用 bar_index。
+
+    ★★ 为什么不能用 `bar_index`（2026-11-29 实测修掉的真 bug）：
+
+      `bar_index` 属于 `plan.bar_space` 那条序列。而 settle 的 `bars`
+      永远是 **5m**（执行网格）。三个形态不同源：
+
+          三引线   bar_space="5m"   → 5m 下标，正好对齐
+          倒V      bar_space="15m"  → 15m 下标，拿去索引 5m = 起点提前
+          EMA拒绝  bar_space="15m"  → 同上
+
+      实测（tools/diag_settle_clock.py）：三引线 728 条 0% 错位，
+      倒V 215 条、EMA 266 条 **100% 错位**，起点早 2~15 小时。
+      后果是拿**信号之前**的行情判成交和止盈 —— 标准前视偏差，
+      表现为倒V/EMA「100% 胜率、均 +2.7R」这种一眼假的数。
+
+      项目里其实早就写下过这条纪律（`pending_plan._b15_index_for_plan`
+      按 bar_ts 换算；`plan_source.py` 写着「不要用 bar_index ——
+      它属于某条序列的下标，序列一改就漂」），**是工具层没遵守**。
+
+    起点怎么算
+    ----------
+    成交只能发生在「决策时刻之后」。决策时刻按形态不同：
+
+      · 有 `claim_ts`（倒V：声明在那根 5m 自己的收盘）→ 决策 = claim_ts，
+        执行网格是 5m，所以 cut = claim_ts + 5m。
+        ★ 这里**不能**用 bar_ts + 15m：倒V 的 bar_ts 是包含信号的那根 15m
+          的起点，等它收盘要多等 10 分钟，就是历史上 343/1053 条被判
+          already_triggered 的原因。
+      · 没有 claim_ts（三引线 on_entry=False / EMA拒绝）→ 决策 = 那根 K
+        的收盘 = bar_ts + 该序列周期。
+
+    这样三引线得到的结果与原来的 `bar_index + 1` 等价（实测 0% 错位），
+    而倒V/EMA 回到正确的时点。
+    """
+    ts = _ts_list(bars)
+    if not ts:
+        return 0
+    claim_ts = int(getattr(plan, "claim_ts", 0) or 0)
+    if claim_ts > 0:
+        cut = claim_ts + P._space_ms("5m")      # 5m 执行网格
+    else:
+        space = str(getattr(plan, "bar_space", "15m") or "15m")
+        cut = int(plan.bar_ts) + P._space_ms(space)
+    return bisect.bisect_left(ts, cut)
+
+
 def settle(bars, plan, horizon=12):
-    """按生产口径结算一个计划，返回净 R（含手续费折 R）。"""
+    """按生产口径结算一个计划，返回净 R（含手续费折 R）。
+
+    ⚠ 入场起点由 `_start_index()` 按**时间戳**定位，不用 `plan.bar_index`
+    —— 原因见那个函数的 docstring（跨时钟索引会让结果整体失真）。
+    """
     entry = float(plan.order_price)
     stop = float(plan.stop_price)
     target = float(plan.target_price)
@@ -124,15 +193,16 @@ def settle(bars, plan, horizon=12):
     risk = abs(entry - stop)
     if risk <= 0:
         return None
-    # ★★ 2026-11-29（C 批）：手续费不再写死 0.0007。
-    #   三引线是**限价**入场（maker 0.0002）+ 市价/止损出场（taker 0.0005）
-    #   = 0.0007 —— 这个数碰巧对，但它是猜的：换成 STOP 入场的形态
-    #   （倒V / EMA拒绝）实际是 0.0010，写死会系统性低估成本。
-    _fee = _B.fee_r(entry, risk, "LIMIT", "MARKET")
     is_stop = str(plan.order_type).upper().endswith("STOP")
+    # ★★ 2026-11-29（二修）：费种必须跟 `order_type` 走。
+    #   这里原来写死 "LIMIT"，而上一行注释已经写明「换成 STOP 入场的形态
+    #   （倒V / EMA拒绝）实际是 0.0010，写死会系统性低估成本」——
+    #   注释描述了要做的修复，代码没做。倒V/EMA 都是 STOP 入场。
+    _fee = _B.fee_r(entry, risk, plan.order_type, "MARKET")
     filled = False
-    start = int(plan.bar_index) + 1
+    start = _start_index(bars, plan)
     for j in range(start, min(start + horizon + 1, len(bars))):
+
         b = bars[j]
         # 触发/成交：STOP 单要穿过触发价，LIMIT 单要够到挂单价
         if is_stop:
@@ -160,12 +230,20 @@ def settle(bars, plan, horizon=12):
     return r - _fee
 
 
-def scan(bars, ctx, direction):
+def scan(bars, ctx, direction, kind=None, params=None):
     """扫全序列。★ 探测器返回**单个** `Optional[Plan]`（不是列表），
-    第一个参数是"以第 i 根为最后一根"的下标语义。"""
+    第一个参数是"以第 i 根为最后一根"的下标语义。
+
+    `kind` / `params` 可覆盖（默认取模块级 `KIND` / `_PARAMS`）——
+    其它工具（如 `bt_lev_ab` 改杠杆）必须**复用这个循环**，
+    不许自己再写一份：同一判定两个来源是本项目反复吃亏的老毛病。
+    """
+    kind = KIND if kind is None else kind
+    params = _PARAMS if params is None else params
+    det = P.DETECTORS[kind]
     out = []
     for i in range(1, len(bars)):
-        plan, why = P.DETECTORS[KIND](i, ctx, _PARAMS, direction)
+        plan, why = det(i, ctx, params, direction)
         if plan is None:
             continue
         r = settle(bars, plan)

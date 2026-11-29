@@ -401,7 +401,12 @@ def load_backtest_trades(days: int = 0, which: str = "both",
         entry = float(plan.order_price)
         up = str(plan.direction).upper() != "DOWN"
         is_stop = str(plan.order_type).upper().endswith("STOP")
-        start_i = int(plan.bar_index) + 1
+        # ★★ 起点统一走 `bt_wicks_ab._start_index`（按时间戳定位），
+        #   不要在这里自己写 `plan.bar_index + 1`：`bar_index` 属于
+        #   `plan.bar_space` 那条序列，倒V/EMA 是 15m 下标，拿去索引 5m
+        #   会让起点提前 2~15 小时（前视偏差）。这是 settle 里刚修掉
+        #   同一个 bug 的第二处，两处必须同一个来源，否则又会漂。
+        start_i = W._start_index(bars, plan)
         for j in range(start_i, min(start_i + 13, len(bars))):
             b = bars[j]
             if is_stop:

@@ -71,6 +71,7 @@ SCOPE = [
     "rehearse_windowed_shapes.py",
     "erm_barrier_probe.py",
     "erm_mfe_probe.py",
+    "bt_snr.py",               # SnR 吞没位 S1 频次（漏斗必须与 scan() 对账）
     "mut_engulf.py",
 ]
 

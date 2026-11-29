@@ -239,6 +239,30 @@ def settle_1h(plan, bars5, params=None):
 
 # ---------------------------------------------------------------- 统计
 
+def variant_map(kinds):
+    """`{任何 kind 名: (基准 kind, direction)}` —— 把镜像版归回基准形态。
+
+    ★ 为什么要这个：`detect_all(include_mirror=True)` 产生的镜像计划**不是**
+      同样一个 `kind`，名字由 `_variant_name()` 按基准方向生成：
+
+          三引线    基准方向 UP → 基准版「下跌三引线…」/ 镜像版「上涨三引线…」
+          倒V       基准方向 UP → 同上
+          EMA拒绝   基准方向 DOWN → 基准版「下跌中继EMA…」/ 镜像版「上涨…」
+
+      于是「按 `pl.kind` 分组、只报 `kinds` 里那三个名字」会把**镜像方向
+      整批丢掉**，而且不报错 —— 第一版正是这么丢掉的（ZERO-2 表里的
+      三引线 n=448 其实只有做多，做空完全没进表）。
+      这正是「同一判定两个来源」的典型：以为 `kinds` 枚举了全部计划。
+
+      映射必须走 `_variant_name`（唯一来源），不许自己拼字符串。
+    """
+    out = {}
+    for base in kinds:
+        for d in (P.UP, P.DOWN):
+            out[P._variant_name(base, d)] = (base, d)
+    return out
+
+
 def quantile(vals, q):
     """线性插值分位数（0<=q<=1）。空列表返回 None。"""
     if not vals:
@@ -498,10 +522,23 @@ def main(argv=None) -> int:
     print()
 
     by_kind = {}
+    vmap = variant_map(kinds)
+    unmapped = 0
     for pl in uniq:
-        by_kind.setdefault(pl.kind, []).append(pl)
+        base, d = vmap.get(pl.kind)
+        if base is None:
+            # 没在 map 里 = 出现了预期外的形态名。不静默丢弃，计数并报出来。
+            unmapped += 1
+            continue
+        by_kind.setdefault(base, {}).setdefault(d, []).append(pl)
     for k in kinds:
-        print("  %-10s %d 笔" % (KIND_LABEL.get(k, k), len(by_kind.get(k, []))))
+        per = by_kind.get(k, {})
+        print("  %-10s 合计 %-4d（%s）"
+              % (KIND_LABEL.get(k, k), sum(len(v) for v in per.values()),
+                 "  ".join("%s %d" % (d, len(per.get(d, [])))
+                           for d in (P.UP, P.DOWN))))
+    if unmapped:
+        print("  ⚠ 无法归类的计划 %d 条（形态名不在 variant_map 里）" % unmapped)
     print()
 
     print("=" * 78)
@@ -509,23 +546,38 @@ def main(argv=None) -> int:
     print("=" * 78)
     all_rs = []
     for k in kinds:
-        group = by_kind.get(k, [])
+        per = by_kind.get(k, {})
         rs, rs_1h, skipped = [], [], {}
-        for pl in group:
-            g, f, why = settle_production(pl, bars15, bars5, book, params, ts15)
-            if g is None:
-                # ★ 保留完整原因（含状态机 state）：`未平仓:waiting`（没成交）与
-                #   `未平仓:holding`（成交了但到样本末还没平）是两件事，
-                #   第一版按冒号前聚合，把两者混成一个数，等于把信息丢了。
-                skipped[why] = skipped.get(why, 0) + 1
-                continue
-            rs.append(dict(gross_r=g, fee_r=f, net_r=g - f,
-                           ts=int(pl.effective_claim_ts),
-                           side=str(pl.direction), why=why))
-            g1, f1 = settle_1h(pl, bars5)
-            if g1 is not None:
-                rs_1h.append(dict(gross_r=g1, fee_r=f1, net_r=g1 - f1,
-                                  ts=int(pl.effective_claim_ts), why="1h"))
+        per_dir = {}
+        for d, group in per.items():
+            rows_d = []
+            for pl in group:
+                g, f, why = settle_production(pl, bars15, bars5, book, params,
+                                              ts15)
+                if g is None:
+                    # ★ 保留完整原因（含状态机 state）：`未平仓:waiting`（没成交）
+                    #   与 `未平仓:holding`（成交了但到样本末还没平）是两件事，
+                    #   第一版按冒号前聚合，把两者混成一个数，等于把信息丢了。
+                    skipped[why] = skipped.get(why, 0) + 1
+                    continue
+                rows_d.append(dict(gross_r=g, fee_r=f, net_r=g - f,
+                                   ts=int(pl.effective_claim_ts),
+                                   side=str(pl.direction), why=why))
+                g1, f1 = settle_1h(pl, bars5)
+                if g1 is not None:
+                    rs_1h.append(dict(gross_r=g1, fee_r=f1, net_r=g1 - f1,
+                                      ts=int(pl.effective_claim_ts), why="1h"))
+            per_dir[d] = rows_d
+            rs.extend(rows_d)
+        # ★ 做多/做空必须分开各一行：合并值会把方向性差异抹平，
+        #   而「顺趋势做多」和「逆趋势做空」本来就不该是同一个数。
+        for d in (P.UP, P.DOWN):
+            st_d = core_stats(per_dir.get(d, []))
+            if st_d.get("n"):
+                print("     %-5s n=%-4d 毛%+.3f 费%.3f 净%+.3f  CI [%+.3f, %+.3f]%s"
+                      % (d, st_d["n"], st_d["gross_per"], st_d["fee_per"],
+                         st_d["net_per"], st_d["lo"], st_d["hi"],
+                         "  跨0" if have_cross_ci(st_d) else ""))
         print_kind(KIND_LABEL.get(k, k), rs, rs_1h, days, ts_lo, ts_span)
         if skipped:
             top = sorted(skipped.items(), key=lambda kv: -kv[1])[:4]

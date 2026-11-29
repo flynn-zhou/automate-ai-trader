@@ -166,3 +166,32 @@ def test_分位数():
     assert Z.quantile([7.0], 0.9) == 7.0
     assert Z.quantile([1.0, 2.0, 3.0], 0.5) == pytest.approx(2.0)
     assert Z.quantile([0.0, 10.0], 0.25) == pytest.approx(2.5)
+
+
+# ---------------------------------------------------------------- 方向归属
+
+def test_镜像版必须归回基准形态():
+    """★ 这条防的是「镜像方向被整批丢掉」。
+
+    `detect_all(include_mirror=True)` 的镜像计划带的是**另一个 kind 名**
+    （由 `_variant_name` 生成）。按 `pl.kind` 分组、只报基准名字，
+    就会把镜像方向静默丢光 —— ZERO-2 第一版正是如此（三引线 n=448
+    其实只有做多）。映射必须走 `_variant_name`（唯一来源）。
+    """
+    from ai_trader.trading import pending_plan as P
+    vmap = Z.variant_map([P.KIND_WICKS])
+    assert len(vmap) == 2, "一个形态应有基准版+镜像版两个名字"
+    labels = list(vmap.values())
+    assert {d for _b, d in labels} == {P.UP, P.DOWN}
+    assert {b for b, _d in labels} == {P.KIND_WICKS}
+
+
+def test_基准方向按PATTERN_SPEC而不是字面方向():
+    """三引线/倒V 的基准方向是 UP，EMA拒绝是 DOWN —— 名字里的「下跌」不代表方向。"""
+    from ai_trader.trading import pending_plan as P
+    vmap = Z.variant_map(list(P.KINDS))
+    assert vmap[P._variant_name(P.KIND_WICKS, P.UP)][1] == P.UP
+    assert vmap[P._variant_name(P.KIND_EMA_REJECT, P.UP)][1] == P.UP
+    # EMA拒绝 的基准版是 DOWN（下跌里做空）
+    assert P.PATTERN_SPEC[P.KIND_EMA_REJECT]["direction"] == P.DOWN
+    assert P.PATTERN_SPEC[P.KIND_WICKS]["direction"] == P.UP

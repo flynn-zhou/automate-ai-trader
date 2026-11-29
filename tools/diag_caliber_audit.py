@@ -73,6 +73,7 @@ SCOPE = [
     "erm_mfe_probe.py",
     "bt_snr.py",               # SnR 吞没位 S1 频次（漏斗必须与 scan() 对账）
     "bt_zero_decomp.py",       # 三形态毛/费/净（起点必须 bisect，禁 .get(,0) 退化）
+    "bt_zero_context.py",      # 背景闸 A/B（复用 decomp 的结算与统计，不自带一套）
     "mut_engulf.py",
 ]
 

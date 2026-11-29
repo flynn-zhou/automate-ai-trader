@@ -496,9 +496,14 @@ class FakeBinance:
                 return None
         cid = q.get("origClientOrderId") or q.get("clientOrderId")
         if cid:
-            for o in self.order_book.values():
-                if o["clientOrderId"] == cid:
-                    return o
+            # ★ 同一个 clientOrderId 可以对应多张单（撤掉后用同一个 id 重挂，
+            #   见 `_place_pending` 的说明）。按 id 查要返回**最新**那张，
+            #   否则撤旧挂新之后按 id 查回来的是那张已经撤掉的旧单，
+            #   调用方会以为"还挂在老价格上"。
+            hits = [o for o in self.order_book.values()
+                    if o["clientOrderId"] == cid]
+            if hits:
+                return max(hits, key=lambda o: int(o.get("orderId") or 0))
         return None
 
     def _place_pending(self, p, side, otype, qty):
@@ -512,8 +517,27 @@ class FakeBinance:
                      "msg": "Mandatory parameter 'stopPrice' was not sent."}, 400)
         cid = p.get("newClientOrderId") or ""
         if cid:
+            # ★ 2026-11-29：唯一性判据改成「**未成交**订单中唯一」，与真币安一致。
+            #
+            #   币安对 `newClientOrderId` 的口径是 "A unique id among **open**
+            #   orders" —— 一张单成交/撤销之后，同一个 id 可以再用。
+            #
+            #   原来这里对**全部历史订单**判重，比现实严。后果很具体：
+            #   引擎在「止损价或手数变了」时的正确做法是撤旧挂新，而新单
+            #   复用同一个 `AI-SL-<entry_ts>`（身份由持仓决定，必须稳定，
+            #   否则重启认不回来）。假交易所把这条路堵死，于是这条**生产上
+            #   正常工作**的路径在测试里走不通 —— 写回归测试时就直接卡在
+            #   `-2010 Duplicate client order id` 上了。
+            #
+            #   生产实证：11-27 同一个 `AI-SL-1795757682391` 挂了三次都成功
+            #   （13:34 / 15:16 / 15:23），后两次都是「先撤再挂」。
+            #
+            #   只放行"已经不在挂着的单"这一种情况；同一张单还挂着时下重复单
+            #   仍然要拒 —— 那才是重启后无法按 id 对账的真实风险
+            #   （tests/test_fake_binance_orders.py 专门守这条）。
             for o in self.order_book.values():
-                if o["clientOrderId"] == cid:
+                if (o["clientOrderId"] == cid
+                        and o["status"] in ("NEW", "PARTIALLY_FILLED")):
                     return ({"code": -2010,
                              "msg": "Duplicate client order id: %s" % cid}, 400)
         o = {

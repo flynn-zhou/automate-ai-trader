@@ -7803,9 +7803,27 @@ class DecisionEngine:
             return
         self._system_stop_immediate_logged = False
 
+        # ★ 价格量化（2026-11-29 实测真 bug）：交易所按 tickSize 取整，
+        #   BTCUSDT 永续 0.1，所以 62848.81 挂上去、查回来都是 62848.80。
+        #
+        #   下面两处「是否已对齐」的比较，以及挂单价和本地记录，**必须**
+        #   统一用这个量化后的值。否则：
+        #     · 重启后拿交易所的 62848.80 和意图价 62848.81 比 → 判为不一致
+        #       → 撤旧挂新（11-27 两次重启各多挂一张，实录见
+        #       risk_events.adopted_stop_ordered 的 15:16:36 / 15:23:21）；
+        #     · 而且挂完记录的还是未量化的价，下一 tick 又对不上，反复撤挂。
+        #   量化口径只有执行器知道（tick + price_precision），所以问它。
+        stop_q = stop
+        _rp = getattr(self.ex, "round_price", None)
+        if _rp is not None:
+            try:
+                stop_q = float(await _rp(stop))
+            except Exception:                 # noqa: BLE001
+                stop_q = stop
+
         cid = _system_stop_cid(pos.get("entry_ts"))
         state = self._system_stop_state()
-        if (state.get("oid") and abs(float(state.get("px") or 0.0) - stop) < 1e-9
+        if (state.get("oid") and abs(float(state.get("px") or 0.0) - stop_q) < 1e-9
                 and abs(float(state.get("qty") or 0.0) - qty) < 1e-12):
             return                                   # 已对齐，不发请求
 
@@ -7834,7 +7852,7 @@ class DecisionEngine:
                 }
                 st2 = self._system_stop_state()
                 if (st2.get("oid")
-                        and abs(float(st2.get("px") or 0.0) - stop) < 1e-9
+                        and abs(float(st2.get("px") or 0.0) - stop_q) < 1e-9
                         and abs(float(st2.get("qty") or 0.0) - qty) < 1e-12):
                     logger.info("[地板] 认回已有的地板单 %s（%.2f）",
                                 st2["oid"], stop)
@@ -7844,7 +7862,7 @@ class DecisionEngine:
 
         try:
             order, err = await place_fn(
-                close_side, qty, order_type="STOP_MARKET", stop_price=stop,
+                close_side, qty, order_type="STOP_MARKET", stop_price=stop_q,
                 reduce_only=True, client_id=cid,
                 working_type="CONTRACT_PRICE")
         except Exception as e:                           # noqa: BLE001
@@ -7857,7 +7875,7 @@ class DecisionEngine:
                                  "%.2f / %.6f：%s" % (stop, qty, err or "无返回 id"))
             self._system_stop = {}
             return
-        self._system_stop = {"oid": oid, "px": stop, "qty": qty}
+        self._system_stop = {"oid": oid, "px": stop_q, "qty": qty}
         logger.warning("[地板] 交易所侧地板单已挂 %s %s %.6f 触发 %.2f（%s）",
                        oid, close_side, qty, stop, cid)
         try:
@@ -8300,6 +8318,24 @@ class DecisionEngine:
             await self._cancel_adopted_stop_order("手数取整后不足一个步长")
             return
 
+        # ★ 价格量化（2026-11-29 实测真 bug）：交易所按 tickSize 取整，
+        #   BTCUSDT 永续 0.1，所以 62848.81 挂上去、查回来都是 62848.80。
+        #
+        #   下面两处「是否已对齐」的比较，以及挂单价和本地记录，**必须**
+        #   统一用这个量化后的值。否则：
+        #     · 重启后拿交易所的 62848.80 和意图价 62848.81 比 → 判为不一致
+        #       → 撤旧挂新（11-27 两次重启各多挂一张，实录见
+        #       risk_events.adopted_stop_ordered 的 15:16:36 / 15:23:21）；
+        #     · 而且挂完记录的还是未量化的价，下一 tick 又对不上，反复撤挂。
+        #   量化口径只有执行器知道（tick + price_precision），所以问它。
+        stop_q = stop
+        _rp = getattr(self.ex, "round_price", None)
+        if _rp is not None:
+            try:
+                stop_q = float(await _rp(stop))
+            except Exception:                 # noqa: BLE001
+                stop_q = stop
+
         is_long = norm_side(pos.get("side")) == "long"
         close_side = "SELL" if is_long else "BUY"
         # 已经触发过了就别挂：进程内这一 tick 就该平掉它。
@@ -8309,7 +8345,7 @@ class DecisionEngine:
 
         cid = self._adopted_stop_cid(pos)
         state = self._adopted_stop_state()
-        if (state.get("oid") and abs(float(state.get("px") or 0.0) - stop) < 1e-9
+        if (state.get("oid") and abs(float(state.get("px") or 0.0) - stop_q) < 1e-9
                 and abs(float(state.get("qty") or 0.0) - qty) < 1e-12):
             return                        # 已对齐，不发请求
 
@@ -8341,7 +8377,7 @@ class DecisionEngine:
                 }
                 st2 = self._adopted_stop_state()
                 if (st2.get("oid")
-                        and abs(float(st2.get("px") or 0.0) - stop) < 1e-9
+                        and abs(float(st2.get("px") or 0.0) - stop_q) < 1e-9
                         and abs(float(st2.get("qty") or 0.0) - qty) < 1e-12):
                     logger.info("[接管] 接管已有的交易所侧止损单 %s（%.2f）",
                                 st2["oid"], stop)
@@ -8351,7 +8387,7 @@ class DecisionEngine:
 
         try:
             order, err = await place_fn(
-                close_side, qty, order_type="STOP_MARKET", stop_price=stop,
+                close_side, qty, order_type="STOP_MARKET", stop_price=stop_q,
                 reduce_only=True, client_id=cid,
                 # 与触发价同源（A2）：币安按最新成交价触发，不是标记价。
                 working_type="CONTRACT_PRICE")
@@ -8368,7 +8404,7 @@ class DecisionEngine:
             self._adopted_stop = {}       # 下一轮重试
             return
 
-        self._adopted_stop = {"oid": oid, "px": stop, "qty": qty}
+        self._adopted_stop = {"oid": oid, "px": stop_q, "qty": qty}
         logger.info("[接管] 交易所侧止损单已挂 %s %s %.6f 触发 %.2f（进程外保护）",
                     oid, close_side, qty, stop)
         try:

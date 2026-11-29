@@ -1033,6 +1033,31 @@ class LiveExecutor(Executor):
             return px
         return round(round(px / tick) * tick, spec["price_precision"])
 
+    async def round_price(self, px: float) -> float:
+        """把价格量化成**交易所会承认的那个值**（公开入口）。
+
+        ★ 为什么需要它（2026-11-29 实测真 bug）：
+          交易所按 tickSize 取整，BTCUSDT 永续是 0.1，所以
+          `stop_price=62848.81` 挂上去，查回来是 **62848.80**。
+
+          调用方如果拿「我想要的价」和「交易所查回来的价」做**精确相等**
+          比较，这个比较**永远不成立**（差 0.01 ≫ 1e-9）。表现是：
+          每次重启，引擎都认为"交易所那张单的参数和我要的不一样"，
+          于是撤旧挂新 —— 白撤一次、白挂一次，而且中间有一段
+          「仓在裸奔」的窗口。
+
+          11-27 生产实录：同一个 `AI-SL-1795757682391` 在 13:34、15:16、15:23
+          被挂了三次，后两次正好在 15:16:33 / 15:23:19 两次重启之后 3 秒。
+
+          所以「比较价格」这件事必须走同一个量化口径，
+          而不是各自 `abs(a - b) < 1e-9`。
+        """
+        try:
+            spec = await self.spec()
+        except Exception:
+            return float(px)
+        return self._round_px(float(px), spec)
+
     async def place_order(self, side: str, qty: float,
                           order_type: str = "LIMIT",
                           price: Optional[float] = None,

@@ -44,7 +44,7 @@ def test_bt_params_用的是生产公式而不是硬编码():
       → 爆仓距离 (1/22 − 0.005) × 100 = 4.045%
       → 上限 4.045 / 2.5 = 1.618%
     """
-    import _bt_params as B
+    import bt_params as B
 
     pct = B.prod_max_stop_pct()
     assert abs(pct - 1.6182) < 0.01, (
@@ -54,7 +54,7 @@ def test_bt_params_用的是生产公式而不是硬编码():
 
 def test_回测参数带上了_max_stop_pct():
     """裸 `PendingParams()` 的 `max_stop_pct=0` 就是那个 15 倍误差的来源。"""
-    import _bt_params as B
+    import bt_params as B
 
     p = B.prod_pending_params()
     assert float(p.max_stop_pct) > 1.0, (
@@ -87,7 +87,7 @@ def test_回测工具不再出现裸的_PendingParams(rel):
     assert not bad, (
         "%s 里有裸 PendingParams() 调用（第 %s 行）—— 它会让 "
         "max_stop_pct=0、止损落回振幅规则，回测 R 偏大约 15 倍。"
-        "请改用 `tools/_bt_params.prod_pending_params()`。"
+        "请改用 `tools/bt_params.prod_pending_params()`。"
         % (rel, [n.lineno for n in bad]))
 
 
@@ -103,7 +103,7 @@ def test_手续费按入场方式区分_maker_taker():
     原来两个工具都写死 0.0007：对限价形态碰巧对，对 STOP 入场的形态
     （倒V / EMA拒绝）**系统性低估成本 30%**。
     """
-    import _bt_params as B
+    import bt_params as B
 
     assert abs(B.fee_rate("LIMIT", "MARKET") - 0.0007) < 1e-9
     assert abs(B.fee_rate("STOP", "MARKET") - 0.0010) < 1e-9
@@ -116,7 +116,7 @@ def test_手续费按入场方式区分_maker_taker():
     "tools/bt_engulf_ab.py",
 ])
 def test_回测工具不再写死费率(rel):
-    """费用必须由 `_bt_params.fee_r()` 按配置与入场方式算。
+    """费用必须由 `bt_params.fee_r()` 按配置与入场方式算。
 
     同样用 AST：只抓**代码里**的 0.0007 字面量，注释里写这个数是为了
     解释它从哪来，不该被判成违规。
@@ -128,7 +128,7 @@ def test_回测工具不再写死费率(rel):
            and abs(n.value - 0.0007) < 1e-12]
     assert not bad, (
         "%s 里还有硬编码费率 0.0007（第 %s 行）—— 请改用 "
-        "`_bt_params.fee_r(entry, risk, entry_type)`，"
+        "`bt_params.fee_r(entry, risk, entry_type)`，"
         "让费率随配置与入场方式变化。" % (rel, [n.lineno for n in bad]))
 
 
@@ -180,3 +180,5 @@ def test_边界排除含入场那一根():
                               before_ts=M15)     # 第二根还没收完
     assert b == 90.0, (
         "含入场的那根不能算进来（它的极值来自入场之后），实际 %r" % (b,))
+
+

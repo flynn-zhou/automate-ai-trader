@@ -27,7 +27,7 @@ sys.path.insert(0, ROOT)
 
 from ai_trader.trading import engulf as E      # noqa: E402
 from ai_trader.trading import pending_plan as P  # noqa: E402
-import _bt_params as _B                          # noqa: E402  (tools/ 同目录)
+import bt_params as _B                          # noqa: E402  (tools/ 同目录)
 
 SPACE_MS = 900_000
 
@@ -189,3 +189,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

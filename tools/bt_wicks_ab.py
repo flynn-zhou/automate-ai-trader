@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from ai_trader.trading import pending_plan as P   # noqa: E402
-import _bt_params as _B                            # noqa: E402  (tools/ 同目录)
+import bt_params as _B                            # noqa: E402  (tools/ 同目录)
 
 # ★★ 2026-11-29（C 批）：挂单参数必须走生产口径。
 #
@@ -214,3 +214,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

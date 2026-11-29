@@ -298,12 +298,41 @@ def _pending_bars():
 
 
 def _fake_pending(written, applied=None, rows=None):
-    """pending store 的最小替身。"""
+    """pending store 的最小替身。
+
+    ★ 2026-11-29 B 批补上 `get` / `set_fill` / `set_exit`：
+      `_book_thesis_exit`（平仓回写）和幽灵自愈都要用它们，
+      桩里没有就会抛 AttributeError 被 except 吞掉 ——
+      于是测试**看起来很绿**，实际回写路径一次都没跑到。
+    """
     applied = [] if applied is None else applied
+    rows = rows or []
+    fills = []
+    exits = []
+
+    def _get(tid):
+        for r in rows:
+            if str(r.get("thesis_id")) == str(tid):
+                return dict(r)
+        return None
+
+    def _set_fill(tid, ts, px):
+        fills.append({"thesis_id": tid, "ts": ts, "price": px})
+
+    def _set_exit(tid, ts, px, net_r, note=""):
+        exits.append({"thesis_id": tid, "ts": ts, "price": px,
+                      "net_r": net_r, "note": note})
+
     return SimpleNamespace(
         live=lambda limit=200: (rows or []),
         applied=applied,
         written=written,
+        rows=rows,
+        fills=fills,
+        exits=exits,
+        get=_get,
+        set_fill=_set_fill,
+        set_exit=_set_exit,
         upsert_thesis=lambda r: written.append(r),
         put_action=lambda *a, **kw: True,
         mark_applied=lambda *a, **kw: applied.append(a))
@@ -414,7 +443,16 @@ def test_phantom_filled_thesis_is_cancelled_not_retried_forever(monkeypatch):
 
     monkeypatch.setattr(T, "step", _boom)
 
-    st = _bind_step_pending(_engine_stub())
+    # ★ 2026-11-29 B-3：幽灵的定义就是「交易所根本没有这张单」。
+    #   不能复用 FakeEx 默认的 query_order（它恒返回 FILLED），
+    #   否则这条测试测的是「真成交也被判幽灵」——恰好是要禁止的行为。
+    _ex = FakeEx()
+
+    async def _order_missing(client_id="", order_id="", symbol=None):
+        return None
+
+    _ex.query_order = _order_missing
+    st = _bind_step_pending(_engine_stub(ex=_ex))
     st.pending = _fake_pending([], rows=[row])
 
     _run(E.DecisionEngine._step_pending(st, _pending_bars(), 61000.0, 100.0,
@@ -427,6 +465,45 @@ def test_phantom_filled_thesis_is_cancelled_not_retried_forever(monkeypatch):
     assert "幽灵" in str(st.pending.written[0].get("note") or ""), (
         "终结时必须写明原因，实际 %r" % (st.pending.written[0].get("note"),))
     assert "pending_phantom_filled" in st.db.risk_kinds(), "必须留一条风险事件"
+
+
+def test_phantom_judgement_refuses_to_cancel_a_really_filled_order(monkeypatch):
+    """B-3 反向约束（2026-11-29）：交易所说已成交，绝不能判 CANCELLED。
+
+    这是「19 条已平仓、18 条 net_r=0」的真正成因：地板单 `AI-SLP-*`
+    打掉止损后没人回写 `filled_ts`，于是下面那条幽灵判据看到
+    「FILLED + filled_ts=0 + 无仓」，把**真实成交**当成旧代码推断的假成交，
+    写成 CANCELLED。缺口恰好落在亏损单上（亏损单才是止损出场的），
+    所以净R样本是方向性偏乐观的。
+
+    判据必须问交易所：查得到且已成交 → 回填成交与出场；
+    只有「查不到 / 已撤 / 已过期」才算幽灵。
+    """
+    th = _thesis()
+    row = _row_of(th, state="FILLED", next_index=400,
+                  filled_ts=0, filled_price=0.0)
+
+    def _boom(*a, **kw):
+        raise AssertionError("真成交必须回填终结，不能继续推进状态机")
+
+    monkeypatch.setattr(T, "step", _boom)
+
+    # FakeEx.query_order 恒返回 status="FILLED" —— 正是"真实成交"场景
+    st = _bind_step_pending(_engine_stub())
+    st.pending = _fake_pending([], rows=[row])
+
+    _run(E.DecisionEngine._step_pending(st, _pending_bars(), 61000.0, 100.0,
+                                       1795400000000))
+
+    _cancelled = [w for w in st.pending.written
+                  if str(w.get("state")) == "CANCELLED"]
+    assert not _cancelled, (
+        "交易所确认已成交，却被写成 CANCELLED —— 真实成交的盈亏被抹掉了：%r"
+        % (_cancelled,))
+    assert st.pending.fills, "必须回填成交时刻（否则下一根 bar 又会被判幽灵）"
+    assert st.pending.exits, "必须回填出场，让这条 thesis 进入终态"
+    assert "pending_phantom_was_real" in st.db.risk_kinds(), (
+        "必须留痕：这次是「疑似幽灵但其实是真成交」")
 
 
 def test_real_filled_thesis_is_not_treated_as_phantom(monkeypatch):

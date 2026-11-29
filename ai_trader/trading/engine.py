@@ -1165,7 +1165,153 @@ class DecisionEngine:
             pos["fee"] = sum(float(l["fee"]) for l in keep)
         else:
             pos.pop("lots", None)
+            # ★★ B-2（2026-11-29）：整笔平完 → 回写 thesis 终态。
+            #   只在 keep 为空（= 全平）时写：部分平仓还没结束，
+            #   提前写终态会让后面剩下的腿失去归属。
+            #
+            #   为什么写成 `DecisionEngine._book_thesis_exit(self, ...)`
+            #   而不是 `self._book_thesis_exit(...)`：`_settle_close` 在
+            #   十几个测试里被绑到 SimpleNamespace 桩上跑（那些桩按方法名
+            #   逐个绑定），实例上没有这个方法。显式传 self 既能保证跑到
+            #   **产品真实现**（不是桩的空壳），又不用让每个桩都再绑一次。
+            DecisionEngine._book_thesis_exit(
+                self, pos, exit_price, exit_ts, close_reason, n_tot,
+                int(paper))
         return g_tot, f_tot, n_tot
+
+    def _book_thesis_exit(self, pos: dict, exit_price: float, exit_ts: int,
+                          close_reason: str, net_pnl: float = 0.0,
+                          paper: int = 0) -> None:
+        """把「这笔仓被平掉了」回写到它对应的 thesis 终态。
+
+        为什么必须有这条线（B-2，2026-11-29）：
+
+          挂单仓的真正止损执行者是**交易所地板单 `AI-SLP-<entry_ts>`**
+          （`_maintain_system_protection` 每 3 秒维护一次）。它成交后代码走
+          `_settle_close` + `self.pos = None`，**全程不碰 `pending_theses`**：
+
+            · `filled_ts` 恒 0 —— `_pending_book_fill` 从来没有调过 `set_fill`
+            · `exit_ts / exit_price / net_r` 恒 0 —— 只有 `_pending_close`
+              会写，而它只在「状态机自己决定平仓」时执行；止损被地板单
+              打掉这条路径根本不经过状态机
+
+          生产库实测：33 条 thesis 里 **32 条 filled_ts=0**；19 条已平仓里
+          **18 条 net_r=0**。而缺口**恰好落在亏损单上**（亏损单才是止损
+          出场的），所以样本是**方向性偏乐观**的 —— 这正是「结论可能对、
+          数字一定错」的那类缺陷：只要有人拿 net_r 去算胜率/期望，得到的
+          是剔除了亏损的样本。
+
+        ★ 为什么用 `pos["thesis_id"]` 而不是反推 `AI-SLP-<entry_ts>`：
+          地板单只带 entry_ts，拿它去反查要匹配时间戳，而 `bar_ts` 列会
+          被状态机推进覆盖（见 `_pending_plan_ts` 的注释）。仓位对象上
+          本来就有 `thesis_id`（`_pending_book_fill` 落账时写的 OWN-1
+          归属标记），用现成的，不新造一条容易错位的映射。
+        """
+        tid = str(pos.get("thesis_id") or "")
+        if not tid:
+            return                      # 接管仓 / 人工仓：没有对应 thesis
+        try:
+            row = self.pending.get(tid)
+            if not row:
+                return
+            _entry = float(pos.get("entry") or 0.0)
+            _stop = float(pos.get("stop") or 0.0)
+            _risk = abs(_entry - _stop)
+            _d = -1.0 if norm_side(pos.get("side")) == "short" else 1.0
+            # 平仓价未知（对账发现交易所已无仓、又查不到成交价）时按
+            # `_settle_close` 自己的口径用入场价占位，净 R 记 0，
+            # **绝不编一个价出来**。
+            _known = bool(exit_price)
+            _px = float(exit_price or 0.0) or _entry
+            _net_r = round(((_px - _entry) * _d) / _risk, 4) \
+                if (_risk > 0 and _known) else 0.0
+            _ets = int(exit_ts or time.time() * 1000)
+            # ① 成交时刻：缺失时先补。幽灵判定（`filled_ts == 0`）依赖它，
+            #    不补的话真实成交在下一根 5m 就会被判成 CANCELLED 幽灵。
+            if not float(row.get("filled_ts") or 0):
+                self.pending.set_fill(tid, int(pos.get("entry_ts") or _ets),
+                                      _entry)
+            # ② 终态：已经写过就不覆盖（`_pending_close` 可能先写过，
+            #    它的口径更细，不该被这里盖掉）。
+            if float(row.get("exit_ts") or 0) > 0:
+                return
+            if _known:
+                _row = dict(row)
+                _row["state"] = "CLOSED_TP" if _net_r > 0 else "CLOSED_SL"
+                _row["note"] = ("%s（平仓回写）"
+                                % (close_reason or "平仓"))[:300]
+                # upsert 只写 FIELDS+state/note，不碰 exit_*（见 store 实现），
+                # 所以先 upsert 再 set_exit 不会互相覆盖。
+                self.pending.upsert_thesis(_row)
+                _note = _row["note"]
+            else:
+                _note = ("%s（平仓价未知，按入场价占位、净R记0）"
+                         % (close_reason or "平仓"))[:300]
+            self.pending.set_exit(tid, _ets, _px, _net_r, note=_note)
+            logger.warning(
+                "[挂单] %s 平仓回写 thesis：%s @ %.2f，净 %+.4fR%s",
+                tid, "CLOSED_TP" if _net_r > 0 else
+                ("CLOSED_SL" if _known else "未知"), _px, _net_r,
+                "" if _known else "（平仓价未知）")
+            try:
+                self.db.log_risk(
+                    "pending_thesis_exit_backfilled",
+                    "%s: %s exit=%.4f net_r=%+.4f known=%s"
+                    % (tid, close_reason or "", _px, _net_r, _known))
+            except Exception:
+                pass
+        except Exception as e:                      # noqa: BLE001
+            # 回写失败只是留痕缺口，不能让平仓本身失败。
+            logger.warning("[挂单] %s 回写 thesis 终态失败：%s", tid, e)
+            try:
+                self.db.log_risk("pending_thesis_exit_book_failed",
+                                 "%s: %s" % (tid, str(e)[:180]))
+            except Exception:
+                pass
+
+    async def _phantom_outcome(self, tid: str) -> tuple:
+        """幽灵成交判定前先问交易所：这张单到底是什么下场。
+
+        返回 ``(outcome, why)``：
+
+          ``"phantom"``  确认是幽灵（单从未存在过 / 已撤 / 已过期）→ 可终结
+          ``"filled"``   交易所说**已成交** → 真实成交，必须回填，不许终结
+          ``"unknown"``  查不了 / 仍挂着 / 状态不认识 → **本轮不动**
+
+        ★ 为什么要分这三种而不是一个布尔（2026-11-29 B-3）：
+
+          原来的判据是「`filled_ts=0` + 无仓」，它假设「没写成交时刻」
+          就一定是**假**成交。可真实成交同样会缺这个字段 —— 因为写它的
+          `set_fill()` 当时**零调用**（B-1 才接上）。于是真实成交被
+          判成 CANCELLED，盈亏被抹掉，而缺口恰好落在亏损单上
+          （止损是地板单打的），样本因此方向性偏乐观。
+
+          「查不了」绝不能等同于「是幽灵」：那等于网络一抖就把真实
+          成交判死，而且是**不可逆**的留痕损伤。宁可留一轮让人看见。
+        """
+        qfn = getattr(self.ex, "query_order", None)
+        if qfn is None:
+            # 纸面/极简执行器没有查单能力：沿用旧判据（与改动前一致，
+            # 不因为这次修复而改变纸面行为）。
+            return "phantom", "执行器不支持查单，沿用旧判据"
+        try:
+            qo = await qfn(client_id=pending_client_id(tid))
+        except Exception as e:                      # noqa: BLE001
+            return "unknown", "查单失败：%s" % str(e)[:100]
+        if qo is None:
+            return "phantom", "交易所查不到这张单"
+        if bool(getattr(qo, "working", False)):
+            return "unknown", "订单仍在挂着"
+        _st = str(getattr(qo, "status", "") or "").upper()
+        if _st in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):
+            return "phantom", "订单状态 %s" % _st
+        try:
+            _fq = abs(float(getattr(qo, "filled_qty", 0) or 0.0))
+        except (TypeError, ValueError):
+            _fq = 0.0
+        if _st == "FILLED" or _fq > 0:
+            return "filled", "订单已成交 %s %.6f" % (_st or "FILLED", _fq)
+        return "unknown", "订单状态不认识：%r" % _st
 
     async def _cost_basis_from_trades(self, ex_qty: float) -> float:
         """用真实成交记录推算持仓成本。拿不到或不自洽时返回 0。
@@ -4628,10 +4774,56 @@ class DecisionEngine:
                         and not float(row.get("filled_ts") or 0)
                         and not self.pos
                         and not getattr(self, "adopted_pos", None)):
+                    # ★★ B-3（2026-11-29）：判 CANCELLED 之前先问交易所。
+                    #
+                    #   原来的判据只有「filled_ts=0 + 无仓」，它把两件
+                    #   完全不同的事混成一件事：
+                    #     (a) 旧代码从 K 线**推断**出来的假成交  → 该终结
+                    #     (b) **真实成交**被地板单打掉、但没人回写 filled_ts
+                    #         → 绝不该判成 CANCELLED（真实盈利/亏损被抹掉）
+                    #   实测生产库 18/19 条已平仓 net_r=0，且缺口恰落在
+                    #   亏损单上 —— 说明 (b) 才是多数。判据必须问交易所。
+                    _outcome, _why = await DecisionEngine._phantom_outcome(
+                        self, tid)
+                    if _outcome == "filled":
+                        # 交易所说这单真成交了：回填成交与出场，
+                        # 让它变成一条**有成交记录的已平仓**，而不是幽灵。
+                        logger.warning(
+                            "[挂单] %s 看着像幽灵成交，但交易所确认已成交"
+                            "（%s）→ 回填成交记录，不按 CANCELLED 终结",
+                            tid, _why)
+                        try:
+                            _px = float(getattr(th, "order_price", 0.0)
+                                        or row.get("filled_price") or 0.0)
+                            self.pending.set_fill(
+                                tid, int(row.get("updated_ts")
+                                         or time.time() * 1000), _px)
+                            self.pending.set_exit(
+                                tid, int(time.time() * 1000), _px, 0.0,
+                                note="交易所确认已成交，平仓价未知：回填成交、"
+                                     "净R记0（2026-11-29 B-3 自愈）")
+                        except Exception as e:          # noqa: BLE001
+                            logger.warning("[挂单] %s 回填成交失败：%s", tid, e)
+                        try:
+                            self.db.log_risk(
+                                "pending_phantom_was_real",
+                                "%s: %s" % (tid, _why))
+                        except Exception:
+                            pass
+                        _briefs.append("确认是真成交，已回填（非幽灵）")
+                        continue
+                    if _outcome != "phantom":
+                        # 查不了 / 仍挂着 / 状态未知 → **不动**。
+                        # 宁可让它多留一轮让人看见，也不要把真实成交
+                        # 写成 CANCELLED（那是不可逆的留痕损伤）。
+                        logger.warning(
+                            "[挂单] %s 疑似幽灵成交，但无法确认（%s）→ 本轮不终结",
+                            tid, _why)
+                        continue
                     logger.warning(
                         "[挂单] %s 状态是 FILLED 但没有任何成交记录、"
-                        "账本与交易所都空仓 → 判定为旧的幽灵成交，按 CANCELLED 终结",
-                        tid)
+                        "账本与交易所都空仓（%s）→ 判定为旧的幽灵成交，"
+                        "按 CANCELLED 终结", tid, _why)
                     try:
                         self.db.log_risk(
                             "pending_phantom_filled",
@@ -5504,6 +5696,28 @@ class DecisionEngine:
                         "fee": open_fee}
         logger.warning("[挂单] %s 成交落账：%s %.6f @ %.2f（止损 %.2f / 止盈 %.2f）",
                        th.thesis_id, side, book_qty, entry, stop, target)
+        # ★★ B-1（2026-11-29）：成交时刻必须落库。
+        #
+        #   `pending_thesis_store.set_fill()` 从写出来那天起**零调用**，
+        #   于是生产库里 33 条 thesis 有 32 条 `filled_ts=0`。这不是
+        #   「少一个统计字段」——下面那段幽灵判定正是拿
+        #   `state==FILLED and not filled_ts and not self.pos` 当判据的：
+        #   真实成交因为没写 filled_ts，会被当成**推断出来的假成交**
+        #   直接判 CANCELLED。留痕缺失在这里变成了事实错误。
+        #
+        #   为什么用 `now_ms`（落账时刻）而不是交易所成交时刻：
+        #   这一笔的 `entry_ts` 本来就取落账时刻（见上面 pos/加仓两处），
+        #   两者必须同源，否则同一笔仓在 trades 与 pending_theses 里
+        #   会有两个不同的入场时间。误差窗口 ≤ 一个轮询周期。
+        try:
+            self.pending.set_fill(str(th.thesis_id), now_ms, entry)
+        except Exception as e:                      # noqa: BLE001
+            logger.warning("[挂单] %s 写成交时刻失败：%s", th.thesis_id, e)
+            try:
+                self.db.log_risk("pending_set_fill_failed",
+                                 "%s: %s" % (th.thesis_id, str(e)[:180]))
+            except Exception:
+                pass
         # 钱动了就要叫人（不节流）
         self._push(
             "【开仓·挂单成交】%s %s %.6f @ %.2f"

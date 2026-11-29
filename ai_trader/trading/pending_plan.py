@@ -87,12 +87,18 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..config import DEFAULT_SURPRISE_PTS
 from ..market.official import SRC_OFFICIAL as _OFFICIAL
 from . import thesis as T
+
+#: 本模块的 logger。**2026-11-29 新增**：去重合并必须留痕
+#: （见 `detect_all` 末尾），而"丢了几条"这种事如果只靠调用方记，
+#: 换个调用方就又静默了。
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- 开关
 
@@ -2197,10 +2203,20 @@ def dedupe_plans(plans: Sequence["Plan"],
     Returns:
         去重后的计划，保持原顺序（第一条胜出）。
 
-    ★ 窗口键为 ``None`` 的计划**不去重** —— 那种情况只出现在
-      ``windows is None``（只验形状）的调用里，此时没有「同一窗口」可比。
-      这里不许静默丢计划：丢了会表现成「少了几条」，比报错难查得多。
-    """
+    ★★ 2026-11-29（D 批）：**无窗口的形态也必须去重**。
+
+      原来 `wkey is None` 的走 `out.append(p)` 直接放过、完全不去重。
+      而 `WINDOW_GATE = {KIND_WICKS: False}` 让三引线**永远** `wkey=None`
+      —— 也就是说 `dedupe_plans` 对三引线这条形态**从来没生效过**，
+      而三引线正是「形态在连续几根上都成立、探测器连续出单」那一类
+      （见下面 2026-08-04 的实测：同一套设置挂了 5 倍的仓）。
+
+      修法：无窗口时退回到**形态自己的结构键** ``(kind, direction,
+      一段)``，而不是放弃去重。这里的「一段」不发明价格阈值
+      （本项目纪律不许为凑数发明数字），而是用**挂单价**本身：
+      同形态同方向、挂单价完全相同，就是同一套设置被数了多次 ——
+      这不需要任何容差，判据是二值的。
+"""
     if not one_per_window or not plans:
         return list(plans)
     if len(window_keys) != len(plans):
@@ -2211,9 +2227,14 @@ def dedupe_plans(plans: Sequence["Plan"],
     seen = set()
     for p, wkey in zip(plans, window_keys):
         if wkey is None:
-            out.append(p)          # 没有窗口可比 → 不去重，不许静默丢
-            continue
-        key = (p.kind, p.direction, int(wkey[0]), int(wkey[1]))
+            # 没有窗口可比 → 用挂单价做结构键（二值判据，不引入阈值）
+            _px = round(float(getattr(p, "order_price", 0.0) or 0.0), 2)
+            if _px <= 0:
+                out.append(p)      # 连价都没有就不猜，宁可多留一条
+                continue
+            key = (p.kind, p.direction, "px", _px)
+        else:
+            key = (p.kind, p.direction, int(wkey[0]), int(wkey[1]))
         if key in seen:
             continue
         seen.add(key)
@@ -2320,8 +2341,20 @@ def detect_all(ctx: PlanContext,
     # ★ 去重放在最后：`stats` 保留**去重前**的真实触发次数（禁止静默过滤），
     #   返回的计划列表才去重。两者的差额就是被合并掉的重复单。
     if dedupe:
+        _before = len(plans)
         plans = dedupe_plans(plans, plan_wkeys,
                              one_per_window=one_per_window)
+        # ★★ 2026-11-29（D 批）：去重必须**留痕**。
+        #   原来 `wkey is None` 的形态完全不去重，而三引线永远无窗口
+        #   —— 等于去重对整条形态永久失效。改成按挂单价去重之后，
+        #   必须能看见「合并掉了多少条」，否则又会变成一种静默丢计划
+        #   （这个项目反复吃亏的就是这一类：数量少了不报错，
+        #    表现成"行情没配合"）。
+        _dup = _before - len(plans)
+        if _dup:
+            stats["dedupe:merged"] = stats.get("dedupe:merged", 0) + _dup
+            logger.info("[挂单] 去重合并 %d 条重复计划（去重前 %d → 去重后 %d）",
+                        _dup, _before, len(plans))
     return plans, stats
 
 

@@ -71,11 +71,35 @@ def test_opposite_directions_are_kept():
     assert len(P.dedupe_plans(plans, keys)) == 2
 
 
-def test_plans_outside_any_window_are_not_deduped():
-    """窗口键 None → 不去重。丢了会表现成「少了几条」，比报错难查。"""
-    plans = [mk(P.KIND_EMA_REJECT, P.DOWN, T0 + i * M15) for i in range(3)]
-    got = P.dedupe_plans(plans, [None, None, None])
-    assert len(got) == 3
+def test_plans_outside_any_window_are_still_deduped_by_price():
+    """★★ 2026-11-29（D 批）行为变更：无窗口时按**挂单价**去重。
+
+    原来这里是 `test_plans_outside_any_window_are_not_deduped`，
+    断言「窗口键 None → 不去重」。理由是「丢了会表现成少了几条」。
+
+    但 `WINDOW_GATE = {KIND_WICKS: False}` 让三引线**永远** `wkey=None`
+    —— 于是那条断言的真实效果是：`dedupe_plans` 对三引线这条形态
+    **永久失效**。而三引线正是「形态在连续几根上都成立、探测器连续
+    出单」的那一类（2026-08-04 实测：同一套设置挂了 5 倍的仓，
+    挂单价全部是 64397.7）。
+
+    现在改成：无窗口时用**挂单价完全相同**做结构键 —— 二值判据，
+    不发明任何容差阈值。担心的「静默丢计划」用留痕解决，
+    见 `test_deduped_duplicates_are_counted_not_silently_dropped`。
+    """
+    # 同价 = 同一套设置被数了多次 → 只留第一条
+    same = [mk(P.KIND_EMA_REJECT, P.DOWN, T0 + i * M15, 100.0) for i in range(3)]
+    got = P.dedupe_plans(same, [None, None, None])
+    assert len(got) == 1, "同价的三条是同一套设置，必须只留一条"
+    assert got[0].bar_ts == T0, "留最早那条"
+
+    # 不同价 = 不同的挂单设置 → 都要留（不能一刀切全去重）
+    diff = [mk(P.KIND_EMA_REJECT, P.DOWN, T0 + i * M15, 100.0 + i)
+            for i in range(3)]
+    got2 = P.dedupe_plans(diff, [None, None, None])
+    assert len(got2) == 3, (
+        "挂单价不同的三条是不同的设置，不该被合并成一条：%r"
+        % ([p.order_price for p in got2],))
 
 
 def test_disabled_returns_everything():

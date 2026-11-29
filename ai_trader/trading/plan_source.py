@@ -73,9 +73,21 @@ RANGE_DB_CANDIDATES = ("market_range.db", "market_range_rebuilt.db")
 #:   真要限制就显式传，不要用一个“看起来合理”的默认值。
 LOOKBACK_15M: Optional[int] = None
 
-#: 建窗口用的量能口径（与 `PendingParams` 一致，不许在这里另调）。
-WINDOW_VOL_MULT = 1.5
-WINDOW_VOL_WIN = 24
+#: 建窗口用的量能口径。
+#:
+#: ★★ 2026-11-29 修正（D 批）：这里原来写死 `1.5`，与
+#:    `PendingParams` 的 `3.0` **不一致** —— 而上一行注释自己就写着
+#:    「与 `PendingParams` 一致，**不许在这里另调**」。注释是对的，值是错的。
+#:
+#:    后果：`build_open_windows` 用 1.5 判放量，`PendingParams.vol_mult`
+#:    用 3.0 判，于是 VOL-1（用户 2026-11-26 重新定的「均量 3 倍」门槛）
+#:    **从来没有真正生效过** —— 窗口是按 1.5 建的，谁都没比较过这两个数。
+#:    用户原话：「量能门槛要跟最近相比大于 3 就行…1.5 是噪声级」。
+#:
+#:    现在直接引用 `pending_plan` 的常量，物理上不可能再分叉
+#:    （不是「两份一样的值」，是**同一个对象**）。
+WINDOW_VOL_MULT = P.WINDOW_VOL_MULT
+WINDOW_VOL_WIN = P.WINDOW_VOL_WIN
 
 
 def resolve_range_db(directory: str) -> str:

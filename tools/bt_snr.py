@@ -44,6 +44,7 @@
 from __future__ import annotations
 
 import argparse
+import random
 import bisect
 import os
 import sqlite3
@@ -581,11 +582,19 @@ def net_ci(trades: Sequence[Dict[str, Any]],
       也就是说这 205 天既不能证明有正期望，也不能证明是负期望。
       只报"净/笔 −0.017"会让人误以为"知道了，接近零"，其实**不知道**。
     """
-    n = len(trades)
+    return mean_ci([t["net_r"] for t in trades], z=z)
+
+
+def mean_ci(vals: Sequence[float], z: float = 1.96) -> Dict[str, Any]:
+    """任意一组样本的均值 95% CI，以及"这个样本最多能检出多大的效应"。
+
+    ★ 毛 R 和净 R **必须各算一次**，不能复用同一个数。第一版在安慰剂
+      对照里把净 R 的区间当毛 R 的区间印出来了 —— 两个数看上去"完全一致"
+      才被发现。区间印错比不印更糟：它看起来像证据。
+    """
+    n = len(vals)
     if n < 2:
-        return dict(n=n, mean=0.0, sd=0.0, se=0.0, lo=0.0, hi=0.0,
-                    mde=None)
-    vals = [t["net_r"] for t in trades]
+        return dict(n=n, mean=0.0, sd=0.0, se=0.0, lo=0.0, hi=0.0, mde=None)
     mean = sum(vals) / n
     sd = (sum((v - mean) ** 2 for v in vals) / (n - 1)) ** 0.5
     se = sd / (n ** 0.5)
@@ -603,7 +612,7 @@ def need_n_for(edge: float, sd: float, z: float = 1.96,
 
 def print_ci(label: str, trades: Sequence[Dict[str, Any]],
              fee_per: Optional[float] = None) -> None:
-    st = net_ci(trades)
+    st = mean_ci([t["net_r"] for t in trades])
     if st["n"] < 2:
         print("  %s: 样本不足（n=%d）" % (label, st["n"]))
         return
@@ -686,8 +695,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--pivot-n", type=int, default=8,
                     help="R2b 尖顶强度（0=关闭）；默认 8 = §9.1 的推荐")
     ap.add_argument("--k", type=float, default=3.0)
-    ap.add_argument("--stage", default="s1", choices=("s1", "s2", "s3"),
-                    help="s1=频次 / s2=k 曲线 / s3=止盈三候选")
+    ap.add_argument("--stage", default="s1",
+                    choices=("s1", "s2", "s3", "placebo", "ablation"),
+                    help="s1=频次 / s2=k 曲线 / s3=止盈三候选 / "
+                         "placebo=安慰剂对照 / ablation=部件消融")
     ap.add_argument("--funnel-only", action="store_true")
     ap.add_argument("--md", action="store_true", help="输出 markdown")
     args = ap.parse_args(list(argv) if argv is not None else None)
@@ -717,6 +728,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("SnR 吞没位 · S2 宽度扫描（k 曲线，出场 = A）")
         print("=" * 70)
         return run_s2(args, norm15, norm5, days)
+    if args.stage == "ablation":
+        print("=" * 70)
+        print("SnR 吞没位 · 部件消融（哪个部件真的在提供信息）")
+        print("=" * 70)
+        return run_ablation(args, norm15, norm5, days)
+    if args.stage == "placebo":
+        print("=" * 70)
+        print("SnR 吞没位 · 安慰剂对照（这个位到底有没有提供信息）")
+        print("=" * 70)
+        return run_placebo(args, norm15, norm5, days)
     if args.stage == "s3":
         print("=" * 70)
         print("SnR 吞没位 · S3 止盈三候选（A / B / C）")
@@ -781,6 +802,215 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("下一步：先按上面①②③定位最狠的那道闸，再谈放宽。"
               if not passed else "")
         print("=" * 70)
+    return 0
+
+
+# ---------------------------------------------------------------- 安慰剂对照
+#
+# ★ 这是回答「这个位到底有没有边缘」的**唯一硬办法**。
+#
+# 只把净 R 和 0 比是不够的：净 R = 毛 R − 费，而费是已知常数 0.105R/笔。
+# 于是「净 R 略小于 0」既可以解释成"策略没有边缘"，也可以解释成
+# "策略有小边缘、只是不够付手续费" —— 两种说法在数据上完全一样。
+#
+# 要分开它们，必须有一个**已知答案为 0 的对照组**：
+#   · 随机时刻 + 随机方向，赔付和成本与真实信号完全相同
+#   · 它的毛 R 必须落在 0 附近（= 对称赔付下无信息）
+#   · 若真实信号的毛 R 与它分不开，就说明"位"没有提供信息
+#
+# 反过来，若安慰剂的毛 R 明显不为 0，那是**测量本身坏了**的签名
+# （比如出入场起点错、同根双触发算错、成本扣错），比任何策略结论都优先。
+
+def placebo_signals(sigs: Sequence[Dict[str, Any]], bars5: Sequence[Any],
+                    mode: str = "random_time", seed: int = 20261129,
+                    shift_bars: int = 12) -> List[Dict[str, Any]]:
+    """构造与真实信号**同赔付、同成本、同样本量**的对照组。
+
+    三个模式回答三个不同的问题：
+
+      `random_time`  —— 位**有没有提供择时信息**？
+                        随机挑 5m 时刻，方向随机，止损距从真实信号的
+                        经验分布里抽（保证成本结构一致）。
+      `flip`        —— 位**方向判断对不对**？
+                        时刻/入场价/止损距全部照抄，只把方向反过来。
+                        若做空整体优于做多，flip 应该显著为负；
+                        flip 与真实两边都≈−费 就说明方向也没信息。
+      `shift`       —— 位**的精确时刻重不重要**？
+                        整个信号往后挪 `shift_bars` 根（默认 12 根 = 1h），
+                        入场价取挪后那根的收盘。若 shift 和真实一样好，
+                        说明"位"只是提供了"随便找个时刻入场"。
+    """
+    rnd = random.Random(seed)
+    closes = [b.c for b in bars5]
+    tss = [b.ts for b in bars5]
+    lo_i, hi_i = 0, len(bars5) - 1
+    #: 用真实信号的止损距分布，保证对照组与真实组的成本结构完全一致
+    risk_pcts = [float(s["risk_pct"]) for s in sigs] or [1.0]
+    fee_rt = 0.0010
+
+    out: List[Dict[str, Any]] = []
+
+    def _mk(entry_ts, entry, side, risk_pct):
+        risk = entry * risk_pct / 100.0
+        if risk <= 0:
+            return None
+        stop = entry + risk if side == S.SHORT else entry - risk
+        return dict(setup="placebo", side=side, entry=entry, stop=stop,
+                    risk=risk, risk_pct=risk_pct, entry_ts=int(entry_ts),
+                    fee_rt=fee_rt,
+                    # 与 snr_level._signal 同一个公式，不许在这里另立一套
+                    fee_over_r=fee_rt * entry / risk)
+
+    for sig in sigs:
+        side = sig["side"]
+        risk_pct = float(sig["risk_pct"])
+
+        if mode == "flip":
+            rec = _mk(sig["entry_ts"], sig["entry"],
+                      S.LONG if side == S.SHORT else S.SHORT, risk_pct)
+        elif mode == "shift":
+            idx = bisect.bisect_left(tss, int(sig["entry_ts"]) + shift_bars * IV5)
+            if idx > hi_i:
+                continue
+            rec = _mk(tss[idx], closes[idx], side, risk_pct)
+        elif mode == "random_time":
+            idx = rnd.randint(lo_i, hi_i)
+            side_r = S.SHORT if rnd.random() < 0.5 else S.LONG
+            rec = _mk(tss[idx], closes[idx], side_r, rnd.choice(risk_pcts))
+        else:
+            raise ValueError("未知的安慰剂模式：%r" % (mode,))
+
+        if rec is not None:
+            out.append(rec)
+    return out
+
+
+def run_placebo(args, bars15, bars5, days) -> int:
+    """安慰剂对照：真实信号 vs 三个对照组，同一结算、同一止损窗口。"""
+    lines = load_lines(args.db)
+    lo = min(b.ts for b in bars15)
+    hi = max(b.ts for b in bars5)
+    split_ts = lo + int(round(days / 2.0)) * 86400_000
+
+    cfg = {"mode": args.gap_mode, "value": args.gap_value,
+           "hold_n": 2, "pivot_n": args.pivot_n}
+    k = args.k
+    p = S.ScanParams(gap_mode=cfg["mode"], gap_value=cfg["value"],
+                     hold_n=cfg["hold_n"], k=k, window5=12,
+                     fee_rt=0.0010, max_wait_bars=480,
+                     pivot_n=cfg["pivot_n"])
+    sigs_raw = S.scan(bars15, bars5, p)
+    sigs = filter_by_stop_window(sigs_raw)
+    print("配置: %s %.3f%% / hold_n=2 / pivot_n=%d / k=%g"
+          % (cfg["mode"], cfg["value"] * 100.0, cfg["pivot_n"], k))
+    print("信号 %d → 窗口内 %d 笔（对照组用同样本量、同样止损距分布、同成本）"
+          % (len(sigs_raw), len(sigs)))
+    print()
+
+    groups = [("真实信号", sigs)]
+    for mode_name, label in (("random_time", "随机时刻+随机方向"),
+                             ("flip", "同时刻反向"),
+                             ("shift", "整体后挪 1h")):
+        groups.append((label, placebo_signals(sigs, bars5, mode=mode_name)))
+
+    rows = []
+    for label, group in groups:
+        trades = settle(group, bars5, lines, mode="A")
+        st = summarize(trades)
+        gci = mean_ci([t["gross_r"] for t in trades])
+        nci = mean_ci([t["net_r"] for t in trades])
+        rows.append((label, st, gci, nci, trades))
+        print("%-18s n=%-4d 胜率 %5.1f%%  毛 %7.2fR (%+.3fR/笔)  "
+              "费 %6.2fR  净 %+7.2fR (%+.3fR/笔)"
+              % (label, st["n"], st["win"], st["gross"], st["gross_per"],
+                 st["fee"], st["net"], st["per"]))
+        print("%-18s 毛R/笔 95%%CI [%+.3f, %+.3f]  净R/笔 95%%CI [%+.3f, %+.3f]"
+              % ("", gci["lo"], gci["hi"], nci["lo"], nci["hi"]))
+        print()
+
+    # ---- 判定：真实信号的毛 R 与安慰剂分不开 = 位没有信息 ----
+    print("=" * 70)
+    real = rows[0][1]
+    print("★ 判定（比较毛 R，因为费是两组共有：都扣 0.105R/笔）")
+    print("  真实信号 毛R/笔 %+.4f  95%%CI [%+.3f, %+.3f]"
+          % (real["gross_per"], rows[0][2]["lo"], rows[0][2]["hi"]))
+    for label, st, gci, _nci, _t in rows[1:]:
+        delta = real["gross_per"] - st["gross_per"]
+        se = (gci["sd"] ** 2 / max(real["n"], 1) + gci["sd"] ** 2
+              / max(st["n"], 1)) ** 0.5
+        t = delta / se if se else 0.0
+        verdict = ("分不开" if abs(t) < 1.96 else
+                   ("真实信号更好" if delta > 0 else "真实信号更差"))
+        print("  vs %-16s 毛R/笔 %+.4f  差 %+.4f  t=%+.2f  → %s"
+              % (label, st["gross_per"], delta, t, verdict))
+    print()
+    print("  安慰剂毛R≈0 是「测量没坏」的前提：若随机时刻都算出明显非零的毛R，")
+    print("  先查结算（起点、同根双触发、成本），不要先解释策略。")
+    print("=" * 70)
+    return 0
+
+
+def run_ablation(args, bars15, bars5, days) -> int:
+    """消融：逐项关掉一个部件，看**毛 R/笔**是否变化。
+
+    ★ 为什么看毛 R 不看净 R：费是常数 0.105R/笔，所有配置都一样扣。
+      如果某个部件真的提供信息，关掉它应该让**毛 R**掉下来；
+      毛 R 不动就说明这个部件在做无用功（它只是改变了留下哪些样本，
+      而这些样本的毛收益期望与没有它时相同）。
+    """
+    lines = load_lines(args.db)
+    lo = min(b.ts for b in bars15)
+    hi = max(b.ts for b in bars5)
+    split_ts = lo + int(round(days / 2.0)) * 86400_000
+    k = args.k
+
+    #: (标签, gap_mode, gap_value, pivot_n, hold_n)
+    configs = [
+        ("基线 gap0.2% pivot8 hold2", "pct", 0.002, 8, 2),
+        ("关掉空档 gap0", "pct", 0.000, 8, 2),
+        ("空档放宽到 0.3%", "pct", 0.003, 8, 2),
+        ("关掉尖顶 pivot0", "pct", 0.002, 0, 2),
+        ("尖顶收紧 pivot12", "pct", 0.002, 12, 2),
+        ("守住根数 hold1", "pct", 0.002, 8, 1),
+        ("守住根数 hold3", "pct", 0.002, 8, 3),
+    ]
+
+    print("配置: k=%g（固定），出场 A，止损窗口已应用，切分点 %s"
+          % (k, _day(split_ts)))
+    print()
+    print("%-28s %-6s %-9s %-9s %-9s %s"
+          % ("配置", "n", "胜率", "毛R/笔", "净R/笔", "毛R/笔 95%CI"))
+    print("-" * 84)
+    rows = []
+    for label, gm, gv, pn, hn in configs:
+        p = S.ScanParams(gap_mode=gm, gap_value=gv, hold_n=hn, k=k,
+                         window5=12, fee_rt=0.0010, max_wait_bars=480,
+                         pivot_n=pn)
+        sigs_raw = S.scan(bars15, bars5, p)
+        sigs = filter_by_stop_window(sigs_raw)
+        trades = settle(sigs, bars5, lines, mode="A")
+        st = summarize(trades)
+        gci = mean_ci([t["gross_r"] for t in trades])
+        nci = mean_ci([t["net_r"] for t in trades])
+        rows.append((label, st, gci, nci))
+        print("%-28s %-6d %5.1f%%   %+8.3f  %+8.3f  [%+.3f, %+.3f]"
+              % (label, st["n"], st["win"], st["gross_per"], st["per"],
+                 gci["lo"], gci["hi"]))
+    print()
+    base = rows[0][1]
+    print("★ 判定：与基线比毛 R/笔，CI 跨 0 即「这个部件没有可测的贡献」")
+    for label, st, gci, _n in rows[1:]:
+        delta = st["gross_per"] - base["gross_per"]
+        se = (gci["sd"] ** 2 / max(st["n"], 1)
+              + rows[0][2]["sd"] ** 2 / max(base["n"], 1)) ** 0.5
+        t = delta / se if se else 0.0
+        print("  %-28s 差 %+.4f  t=%+.2f  %s"
+              % (label, delta, t,
+                 "分不开" if abs(t) < 1.96 else "有差别"))
+    print()
+    n_cross = sum(1 for _l, _s, g, _n in rows if g["lo"] <= 0 <= g["hi"])
+    print("  %d/%d 个配置的毛 R/笔 CI 跨 0 —— 即谁都证明不了自己毛收益非零。"
+          % (n_cross, len(rows)))
     return 0
 
 

@@ -196,22 +196,56 @@ def _run(engine):
 # ---------------------------------------------------------------- 补单
 
 def test_exchange_only_order_is_adopted_into_local_book():
-    """交易所有、本地没有 → 必须补进来。
+    """交易所有、本地没有的**我方**单 → 必须补进来。
 
     这是最危险的一条：漏掉之后引擎不知道自己还挂着一张止损单，
     重启后再挂一张 = 同一笔仓两个止损。
+
+    ★ 2026-11-29（ORD-1）：单号改成 `AI-SL-1`，与生产一致。
+      我方单号一定是 `AI-pend-*`（挂单意图）/ `AI-SL-*`（保护性止损）
+      / `AI-*` 开头；原来这里用的 `cid-1` 是个生产里不存在的形状，
+      而"外来单不补"由 `test_foreign_order_is_not_adopted` 单独守。
     """
     tdb, path = _db()
     try:
-        ex = _Live(remote=[_remote("cid-1")])
+        ex = _Live(remote=[_remote("AI-SL-1")])
         eng = _engine(tdb, ex)
         _run(eng)
         rows = _wait(tdb, lambda r: len(r) == 1, msg="补回 1 张")
-        assert rows[0]["client_order_id"] == "cid-1"
+        assert rows[0]["client_order_id"] == "AI-SL-1"
         assert rows[0]["status"] == "NEW"
         assert rows[0]["exchange_order_id"] == "9001"
         # 补单必须是显眼的，不能只是安静地多一行
         assert "orders_adopted" in _risk_kinds(path, "orders_adopted"), "补单没有记 risk 事件"
+    finally:
+        _cleanup(tdb, path)
+
+
+def test_foreign_order_is_not_adopted():
+    """交易所上的**外来**单（用户手挂的 aos_*）不许被认领成我方挂单。
+
+    ★ ORD-1（2026-11-29）。生产实测：working_orders 61 行里 48 行是
+      非 `AI-` 前缀，其中 `aos_coin_Lu8p8rb0Kx4K1ro1GKxb` 的 note 是
+      「对账查清：CANCELED」—— 它完整走过了我方生命周期：
+      认领 → vanished → query_order → 标撤销。
+
+    危害不是账目脏：那张单会被当成我方的单参与撤单/重挂/保护单管理，
+    用户手工撤掉后还可能被记成「我方成交」。
+    """
+    tdb, path = _db()
+    try:
+        ex = _Live(remote=[_remote("aos_coin_Lu8p8rb0Kx4K1ro1GKxb")])
+        eng = _engine(tdb, ex)
+        _run(eng)
+        # 给对账足够时间跑完，再断言「没有被补进来」
+        time.sleep(1.0)
+        rows = tdb.working_orders(active_only=False)
+        assert not rows, (
+            "外来挂单被认领进本地账了：%r"
+            % ([r["client_order_id"] for r in rows],))
+        # 但要留下痕迹，不能彻底看不见
+        assert "orders_foreign_ignored" in _risk_kinds(
+            path, "orders_foreign_ignored"), "外来单没被记录，等于看不见"
     finally:
         _cleanup(tdb, path)
 
@@ -365,10 +399,12 @@ def test_orders_sync_runs_as_part_of_reconcile_live():
     """启动时 `reconcile_live()` 必须真的走到挂单对账。
 
     这条守的是「接线」本身：方法写好了但没人调，等于没写。
+
+    ★ ORD-1 之后单号用 `AI-SL-1`：外来单不再入账，用 `cid-1` 会一直等不到行。
     """
     tdb, path = _db()
     try:
-        ex = _Live(remote=[_remote("cid-1")])
+        ex = _Live(remote=[_remote("AI-SL-1")])
         eng = _engine(tdb, ex)
         _run(eng)
         assert ex.open_orders_calls == 1, "reconcile_live 没有调 open_orders"

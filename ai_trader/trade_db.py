@@ -483,6 +483,55 @@ def reconcile_orders(local: List[dict], remote: List[dict]) -> dict:
     return out
 
 
+def order_cid(o) -> str:
+    """取一张挂单的 `client_id`，两种入参都认。
+
+    公开版：`_order_cid(order_row(o))` 的组合。存在的理由是调用方
+    （引擎）需要判断归属、打日志，而不该为了取一个字符串去 import 私有名
+    或者自己再写一份键名容错 —— 那正是「同一事实两个来源」。
+    """
+    return str(_order_cid(order_row(o)) or "")
+
+
+def split_own_orders(rows, prefix: str):
+    """把一批挂单按 `client_id` 前缀分成「我方」和「外来」。返回 (own, foreign)。
+
+    ★ 为什么需要它（2026-11-29，ORD-1）
+
+      `reconcile_orders()` 的 `adopted` 语义是「交易所有、本地没有的挂单」，
+      它**只按 client_order_id 配对，不判断这张单是谁下的**。
+      于是交易所上任何活跃挂单（用户手机手挂的 `aos_*`、其它程序的
+      `stToAg_OTO_*`）都会被当成「我方漏记的挂单」补进 `working_orders`。
+
+      后果不是账目脏一点，是那张单会被当成我方的单参与生命周期管理
+      （撤单/重挂/被当成保护单）。用户随时可能手工撤掉它，
+      于是下一轮对账走进 `vanished` → 逐张 `query_order()` →
+      可能被记成「我方成交」。生产上已有 48 行这样的外来单，
+      其中 `aos_coin_Lu8p8rb0Kx4K1ro1GKxb` 完整走过「认领 → vanished →
+      查清 CANCELED」这条我方生命周期。
+
+    ★ 为什么 `prefix` 要由调用方传，而不是在这里写死 "AI-"
+      前缀的唯一来源是 `engine.AI_CLIENT_PREFIX`。在这里再定义一个常量
+      就是「同一事实两个来源」—— 本项目反复因此吃亏（C 批的 15× 误差、
+      D 批的 1.5 vs 3.0）。所以本函数只做机械分组，不持有知识。
+
+    ★ 为什么 cid 要经 `order_row` + `_order_cid`
+      `rows` 可能是 `PendingOrder` 数据类（有 `.client_id`、没有 `.get`），
+      也可能是币安原始 JSON（键叫 `clientOrderId`）。直接 `r.get("client_id")`
+      在 dataclass 上会抛 AttributeError，而 None 前缀判断会把它静默
+      当成「外来单」丢掉 —— 两种入参必须都认，这是 `order_row` 存在的理由。
+    """
+    pfx = str(prefix or "")
+    own, foreign = [], []
+    for r in rows or ():
+        cid = order_cid(r)
+        if pfx and cid.startswith(pfx):
+            own.append(r)
+        else:
+            foreign.append(r)
+    return own, foreign
+
+
 class TradeDB:
     def __init__(self, path: str):
         self._path = path

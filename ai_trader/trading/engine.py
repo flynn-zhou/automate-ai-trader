@@ -15,7 +15,8 @@ import os
 import time
 from typing import Any, Optional
 
-from ..trade_db import TradeDB, ADOPT_REASON, reconcile_orders
+from ..trade_db import (TradeDB, ADOPT_REASON, reconcile_orders,
+                        order_cid, split_own_orders)
 from . import features as feat_mod
 from . import expectation
 from . import signals as sig_mod
@@ -1519,6 +1520,28 @@ class DecisionEngine:
 
             local = tdb.working_orders()
             res = reconcile_orders(local, remote)
+
+            # ★ ORD-1（2026-11-29）：只认领**我方**的挂单，外来单不进本地账。
+            #
+            #   根因：`local` 取的是 active_only=True（只有 NEW/PARTIALLY_FILLED），
+            #   而 `remote` 是交易所**全部**挂单。于是交易所上任何活跃单
+            #   （用户手机手挂的 `aos_*`、其它程序的 `stToAg_OTO_*`）都会
+            #   因为「本地没有」被判成 adopted，然后被 upsert 进 working_orders
+            #   —— 从此被当成我方的单参与撤单/重挂/保护单管理。
+            #   用户手工撤掉它 → 下一轮 vanished → query_order →
+            #   可能被记成「我方成交」。生产上已有 48 行这样的外来单。
+            #
+            #   修法：补进本地之前先按 AI- 前缀分组，外来单**只统计不认领**。
+            #   前缀来源是 `AI_CLIENT_PREFIX`（此处唯一一份），
+            #   分组动作交给 `split_own_orders`，本文件不重复实现。
+            #
+            #   为什么不去动 `reconcile_orders`：它的 adopted 语义本身没错
+            #   （「交易所比本地多出来的单」），过滤属于**认领策略**，
+            #   是引擎的决定，不是账本的。账本层保持无知识。
+            own, foreign = split_own_orders(res.get("adopted") or (),
+                                            AI_CLIENT_PREFIX)
+            res = dict(res)
+            res["adopted"] = own
             out = tdb.apply_order_reconciliation(res)
 
             # `vanished` 必须逐张查清真实终态 —— 见上面第 2 点。
@@ -1533,6 +1556,17 @@ class DecisionEngine:
                 # 和交易所就已经不一致了，那是一次没被发现的异常。
                 logger.warning("[挂单] 从交易所补回 %d 张本地不知道的挂单", out["adopted"])
                 tdb.log_risk("orders_adopted", "从交易所补回 %d 张挂单" % out["adopted"])
+            if foreign:
+                # 外来单不入账，但必须留下痕迹：没有这一行，用户手挂的单
+                # 会彻底从我们的视野里消失（以前是靠「误认领」才看见的）。
+                _fcids = [order_cid(o)[:24] for o in foreign]
+                logger.info("[挂单] 交易所上有 %d 张外来挂单（非 %s 前缀），"
+                            "按归属规则不入本地账：%s",
+                            len(foreign), AI_CLIENT_PREFIX, _fcids[:5])
+                tdb.log_risk(
+                    "orders_foreign_ignored",
+                    "交易所 %d 张外来挂单未认领：%s"
+                    % (len(foreign), ",".join(_fcids)[:200]))
         except Exception as e:
             logger.error("挂单对账失败（不影响交易）", exc_info=True)
             # P3 的验收写的是「失败只记 risk 和日志」—— 只写日志不够：

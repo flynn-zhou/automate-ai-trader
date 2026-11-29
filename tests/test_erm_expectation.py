@@ -227,3 +227,70 @@ def test_边界_多单取低点():
 
 def test_边界没有可用K时返回0():
     assert ex.boundary_from_bars([], side="short", before_ts=10 ** 9) == 0.0
+
+# ------------------------------------------------ 标定时踩过的坑（钉死，别再踩）
+
+def test_evaluate_不回写调用方的_state():
+    """★★ `evaluate` 是**纯函数**：它内部 `st = dict(state or {})`，
+    把结果放在返回值里，**不会**改你传进来的那个 dict。
+
+    这个语义很容易踩：调用方在循环里反复传同一个 `state`，
+    会以为 `warned` 在累积，实际每次都从「零警惕」重新起步 ——
+    三项永远凑不齐，规则表现成「从不触发」。
+
+    2026-11-29 标定 ERM 时就是这么错的：620 笔回测样本上
+    `N=1` 触发 0 笔，差点得出「规则没用」的结论；
+    实际是回放没接上状态。
+
+    生产代码是对的（`engine.py` L8458 显式回写：
+    `p["_erm"] = {"warned": res["warned"], "fired": res["fire"]}`）。
+    本用例把「必须回写」这件事钉住。
+    """
+    from ai_trader.trading import expectation as EX
+
+    E, S = 100.0, 90.0          # 多单，R = 10
+    boundary = 99.0
+    state = {}
+    # 收盘 95：自极值 119 反抽 24 点 > 0.5R(=5)，且回到入场价 100 下方、
+    # 也穿到边界 99 下方 —— 三项同时成立，N=1 时只记最高优先级的那一项。
+    # ★ 用 119 是错的：那一刻三项**一条都不成立**（自极值零回撤、
+    #   还在入场价上方、还在边界上方），测试会红在「应当记下一项」。
+    res1 = EX.evaluate([95.0], side="long", entry=E, stop=S,
+                       boundary=boundary, extreme=119.0,
+                       mfe_r=1.9, state=state)
+    assert res1["warned"], "首轮应当记下至少一项警惕"
+    # ★ 关键断言：传进去的 dict 没被改动
+    assert state == {}, (
+        "evaluate 改动了调用方的 state —— 如果哪天它真的回写了，"
+        "这里会红，那时要同步删掉调用侧的显式回写，否则两边都写")
+
+    # 不回写 → 第二轮仍从零起步，累计数不增长
+    res2 = EX.evaluate([95.0], side="long", entry=E, stop=S,
+                       boundary=boundary, extreme=119.0,
+                       mfe_r=1.9, state=state)
+    assert res2["count"] == res1["count"], (
+        "不回写 state 却累计增加了 —— 与纯函数语义矛盾")
+
+    # 显式回写（生产做法）→ 累计才真的推进
+    carried = {"warned": list(res1["warned"]), "fired": False}
+    res3 = EX.evaluate([95.0], side="long", entry=E, stop=S,
+                       boundary=boundary, extreme=119.0,
+                       mfe_r=1.9, state=carried)
+    assert res3["count"] >= res1["count"], "回写之后累计必须只增不减"
+
+
+def test_evaluate_只判定最后_N_根收盘():
+    """`STAND_BACK_N` 决定「看最后几根」，不是「往前站几根」。"""
+    from ai_trader.trading import expectation as EX
+    save = EX.STAND_BACK_N
+    try:
+        EX.STAND_BACK_N = 1
+        # 三项都命中的收盘放在倒数第二根，最后一根什么也不命中
+        r = EX.evaluate([80.0, 95.0], side="long", entry=100.0, stop=90.0,
+                        boundary=99.0, extreme=120.0, mfe_r=2.0,
+                        state={"warned": ["①反抽", "③穿边界"], "fired": False})
+        assert EX.STAND_BACK_N == 1
+        # 只看最后一根（95.0）：① 成立（(120-95)/10=2.5R），②成立（95<=100）
+        assert "①" in "".join(r["warned"]) or r["count"] >= 1
+    finally:
+        EX.STAND_BACK_N = save

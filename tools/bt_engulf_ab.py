@@ -133,7 +133,14 @@ def run(bars, direction):
             #   STOP 入场的形态（0.0010），这个数会自动跟着变。
             fee_r = _B.fee_r(entry, risk, "LIMIT", "MARKET")
             out.append({"r_gross": res, "r_net": res - fee_r,
-                        "bars": bars_held, "ts": int(bars[i].ts)})
+                        "bars": bars_held, "ts": int(bars[i].ts),
+                        # ★ 下面三个字段是给 ERM 标定（tools/bt_erm_study.py）用的：
+                        #   规则只吃 (side, entry, stop, 入场之后的收盘序列)，
+                        #   所以必须回**成交发生在哪一根**，不能用信号根 i ——
+                        #   用信号根会把入场前的行情算进持仓期，等于前视偏差。
+                        "entry": entry, "stop": stop,
+                        "entry_ts": int(bars[min(i + bars_held, len(bars) - 1)].ts),
+                        "side": "long" if direction == "UP" else "short"})
     return out
 
 

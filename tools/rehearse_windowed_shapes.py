@@ -43,9 +43,20 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 from ai_trader.trading import pending_plan as P        # noqa: E402
 from ai_trader.trading import thesis as T              # noqa: E402
+import bt_params as _B                                 # noqa: E402
+
+#: ★ 口径自检（2026-11-29）：演练**必须**用生产口径的挂单参数。
+#:
+#:   裸 `PendingParams()` 的 `max_stop_pct=0` 会让止损静默落回振幅规则
+#:   （C 批在同类的三引线上量到过 15 倍差）。演练的两条形态
+#:   倒V / EMA拒绝 的止损**真的**走 `pending_plan._stop_distance`，
+#:   所以用裸参数演练出来的计划跟线上不是同一批 —— 那样"演练通过"
+#:   并不能证明线上能出计划，演练就失去意义了。
+PARAMS = _B.prod_pending_params()
 
 M5 = 300_000
 M15 = 900_000
@@ -306,7 +317,7 @@ def step3_inverse_v(win, log):
     hours, _ = make_h1()
     ctx = P.PlanContext(bars15, trend_line_book(bars15), bars_1h=hours, bars_5m=bars5,
                         windows=[win])
-    params = P.PendingParams()
+    params = PARAMS
     plans, stats = P.detect_all(ctx, params, kinds=(P.KIND_INVERSE_V,),
                                 require_window=True)
     log("第 2 步 倒V 探测：计划 %d 条，stats=%s"
@@ -347,7 +358,7 @@ def step4_ema_reject(win, log):
     hours, _ = make_h1()
     ctx = P.PlanContext(bars15, book, bars_1h=hours, bars_5m=bars5,
                         windows=[win])
-    params = P.PendingParams()
+    params = PARAMS
     plans, stats = P.detect_all(ctx, params, kinds=(P.KIND_EMA_REJECT,),
                                 require_window=True)
     log("第 2 步 EMA拒绝 探测：计划 %d 条，stats=%s"
@@ -383,7 +394,7 @@ def step5_negative_control(log):
     bars15 = [Bar(int(b.ts), b.o, b.h, b.l, b.c) for b in bars5[::3]]
     ctx = P.PlanContext(bars15, T.LineBook(), bars_1h=hours, bars_5m=bars5,
                         windows=[moved])
-    plans, stats = P.detect_all(ctx, P.PendingParams(),
+    plans, stats = P.detect_all(ctx, PARAMS,
                                 kinds=(P.KIND_INVERSE_V,),
                                 require_window=True)
     log("第 4 步 反例：窗口挪开后 倒V 计划 %d 条，stats=%s"

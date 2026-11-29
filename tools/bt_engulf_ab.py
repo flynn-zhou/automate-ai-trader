@@ -74,13 +74,29 @@ def make_book(bars, emas):
     return book
 
 
-def run(bars, direction):
-    """按生产闸门跑一遍，返回结算列表（单位 R，用振幅口径）。"""
+def run(bars, direction, params=None):
+    """按生产闸门跑一遍，返回结算列表（单位 R）。
+
+    ★ 2026-11-29（口径自检）：`params` 改成可注入，**默认行为不变**
+      （仍是裸 `PendingParams()`）。原因：默认值一旦改成生产口径，
+      反包K 的止损就从「振幅规则」变成「公式止损（max_stop_pct − 成本）」，
+      而反包K 是 `bt_erm_study` 那 1210 笔 ERM 标定样本的一半 ——
+      那等于悄悄改掉一个支撑已发布结论的输入。
+      所以先用 `tools/diag_engulf_caliber.py` 把影响量出来，再决定切不切。
+      自检工具会继续报 C3，直到这里显式做出选择。
+    """
     emas = ema_line(bars)
     book = make_book(bars, emas)
     ctx = P.PlanContext(bars15=bars, book=book,
                         bars_1h=[], bars_5m=[], windows=[])
-    params = P.PendingParams()
+    # ★ 口径自检（2026-11-29）判定为**良性**，证据三条：
+    #   ① `max_stop_pct` 在 `ai_trader/trading/engulf.py` 里出现 **0 次**；
+    #   ② 反包K 的止损走 `engulf.tranche_prices`（结构性：最低点 − 1 tick），
+    #      不经过 `pending_plan._stop_distance`，所以 `max_stop_pct` 对它无效；
+    #   ③ 实测（tools/diag_engulf_caliber.py，120 天）振幅口径 vs 公式口径：
+    #      n=90 / +10.36R / 止损距中位 0.346% —— **两口径逐项完全相同**。
+    #   即：这里用裸参数与生产是同一口径，"参数没走生产来源"不构成口径差。
+    params = params if params is not None else P.PendingParams()  # caliber-allow: C3 反包K止损走 engulf.tranche_prices，不读 max_stop_pct（实测两口径完全相同）
     out = []
     for i in range(1, len(bars)):
         plans, why = E.detect_engulf(i, ctx, params, direction)
@@ -126,12 +142,13 @@ def run(bars, direction):
                 # 超时：按最后一根收盘价结算
                 last = bars[min(i + 24, len(bars) - 1)].c
                 res = ((last - entry) if direction == "UP" else (entry - last)) / risk
-            # ★★ 2026-11-29（C 批）：手续费从配置算，不写死。
-            #   反包K 是**限价**入场（maker）+ 市价/止损出场（taker），
-            #   永续费率下恰为 0.0007，与原来的硬编码一致 ——
-            #   差别在于现在它是**推出来的**：费率改了、或者换成
-            #   STOP 入场的形态（0.0010），这个数会自动跟着变。
-            fee_r = _B.fee_r(entry, risk, "LIMIT", "MARKET")
+            # ★★ 2026-11-29（口径自检）：费种必须跟单子自己的 order_type 走。
+            #   上一版注释已经写明「现在它是**推出来的**……换成 STOP 入场的
+            #   形态（0.0010），这个数会自动跟着变」，但代码里传的仍是字面量
+            #   "LIMIT" —— 注释描述了修复，实现没做。反包K 当前确实是限价入场，
+            #   所以**数值**没错，错的是「将来换单型时它不会跟着变」。
+            fee_r = _B.fee_r(entry, risk,
+                             getattr(p, "order_type", "LIMIT"), "MARKET")
             out.append({"r_gross": res, "r_net": res - fee_r,
                         "bars": bars_held, "ts": int(bars[i].ts),
                         # ★ 下面三个字段是给 ERM 标定（tools/bt_erm_study.py）用的：

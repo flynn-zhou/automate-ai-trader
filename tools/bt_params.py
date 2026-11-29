@@ -81,7 +81,7 @@ def prod_pending_params():
         # 静默回落正是这次要修的那个缺陷。
         print("[bt_params] 警告：算不出生产 max_stop_pct，"
               "回测将使用裸 PendingParams()（止损按振幅规则，样本会偏乐观）")
-        return PendingParams()
+        return PendingParams()  # caliber-allow: C3 算不出生产 max_stop_pct 时的显式降级，调用方已打印警告
     return PendingParams(max_stop_pct=pct)
 
 

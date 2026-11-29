@@ -21,6 +21,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from ai_trader.trading import pending_plan as P   # noqa: E402
+import _bt_params as _B                            # noqa: E402  (tools/ 同目录)
+
+# ★★ 2026-11-29（C 批）：挂单参数必须走生产口径。
+#
+#   原来 `scan()` 里传的是裸 `P.PendingParams()` —— `max_stop_pct` 默认 0，
+#   止损**静默落回振幅规则**。而 `engine._pending_params()` 的 docstring
+#   早就写明这么做的后果：「仓位被放大 10 倍以上」。
+#
+#   实测差 15 倍：升级前 up −0.716R(n=561) / down −0.767R(n=642)，
+#   升级后 up −0.046R / down −0.059R。也就是说之前那个
+#   「三引线数据很差、不能开」的结论，是建立在一个错了 15 倍的数上。
+_PARAMS = _B.prod_pending_params()
 
 SPACE_MS = 900_000
 KIND = P.KIND_WICKS
@@ -112,6 +124,11 @@ def settle(bars, plan, horizon=12):
     risk = abs(entry - stop)
     if risk <= 0:
         return None
+    # ★★ 2026-11-29（C 批）：手续费不再写死 0.0007。
+    #   三引线是**限价**入场（maker 0.0002）+ 市价/止损出场（taker 0.0005）
+    #   = 0.0007 —— 这个数碰巧对，但它是猜的：换成 STOP 入场的形态
+    #   （倒V / EMA拒绝）实际是 0.0010，写死会系统性低估成本。
+    _fee = _B.fee_r(entry, risk, "LIMIT", "MARKET")
     is_stop = str(plan.order_type).upper().endswith("STOP")
     filled = False
     start = int(plan.bar_index) + 1
@@ -128,19 +145,19 @@ def settle(bars, plan, horizon=12):
             continue
         if up:
             if b.l <= stop:
-                return -1.0 - (entry * 0.0007) / risk
+                return -1.0 - _fee
             if b.h >= target:
-                return (target - entry) / risk - (entry * 0.0007) / risk
+                return (target - entry) / risk - _fee
         else:
             if b.h >= stop:
-                return -1.0 - (entry * 0.0007) / risk
+                return -1.0 - _fee
             if b.l <= target:
-                return (entry - target) / risk - (entry * 0.0007) / risk
+                return (entry - target) / risk - _fee
     if not filled:
         return None
     last = bars[min(start + horizon, len(bars) - 1)].c
     r = ((last - entry) if up else (entry - last)) / risk
-    return r - (entry * 0.0007) / risk
+    return r - _fee
 
 
 def scan(bars, ctx, direction):
@@ -148,7 +165,7 @@ def scan(bars, ctx, direction):
     第一个参数是"以第 i 根为最后一根"的下标语义。"""
     out = []
     for i in range(1, len(bars)):
-        plan, why = P.DETECTORS[KIND](i, ctx, P.PendingParams(), direction)
+        plan, why = P.DETECTORS[KIND](i, ctx, _PARAMS, direction)
         if plan is None:
             continue
         r = settle(bars, plan)

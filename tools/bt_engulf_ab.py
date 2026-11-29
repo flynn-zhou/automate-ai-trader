@@ -27,6 +27,7 @@ sys.path.insert(0, ROOT)
 
 from ai_trader.trading import engulf as E      # noqa: E402
 from ai_trader.trading import pending_plan as P  # noqa: E402
+import _bt_params as _B                          # noqa: E402  (tools/ 同目录)
 
 SPACE_MS = 900_000
 
@@ -125,8 +126,12 @@ def run(bars, direction):
                 # 超时：按最后一根收盘价结算
                 last = bars[min(i + 24, len(bars) - 1)].c
                 res = ((last - entry) if direction == "UP" else (entry - last)) / risk
-            # 手续费：往返约 0.07% 名义；折成 R
-            fee_r = (entry * 0.0007) / risk
+            # ★★ 2026-11-29（C 批）：手续费从配置算，不写死。
+            #   反包K 是**限价**入场（maker）+ 市价/止损出场（taker），
+            #   永续费率下恰为 0.0007，与原来的硬编码一致 ——
+            #   差别在于现在它是**推出来的**：费率改了、或者换成
+            #   STOP 入场的形态（0.0010），这个数会自动跟着变。
+            fee_r = _B.fee_r(entry, risk, "LIMIT", "MARKET")
             out.append({"r_gross": res, "r_net": res - fee_r,
                         "bars": bars_held, "ts": int(bars[i].ts)})
     return out

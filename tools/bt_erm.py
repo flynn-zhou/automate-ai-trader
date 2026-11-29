@@ -107,7 +107,23 @@ def structure_boundary(bars_15m: List[tuple], entry_ts: int,
     prior = [b for b in bars_15m if b[0] + M15 <= entry_ts][-lookback:]
     if not prior:
         return None
-    return max(b[2] for b in prior) if side == "short" else min(b[3] for b in prior)
+    # ★★ 2026-11-29（C 批）：不再自己算边界，直接调产品代码。
+    #
+    #   原来这里是 `max(high) if side == "short" else min(low)` ——
+    #   与 `expectation.boundary_from_bars` 的**方向正好相反**，而
+    #   本文件第 123 行起又明写着「回测直接调用产品代码，规则本体只此一份」。
+    #   于是规则本体是一份、它的输入边界是两份：回测说 A、线上跑 B，
+    #   而且这种漂移**任何测试都发现不了**（两边各自都"自洽"）。
+    #
+    #   实测差异极大：同一批仓，③ 按回测口径命中 5.0%、
+    #   按线上的（反向）口径命中 94.6% —— 19 倍。
+    #
+    #   现在边界只剩一个来源。方向语义见 `boundary_from_bars` 的注释：
+    #   多单跌破前低、空单涨破前高。
+    from ai_trader.trading import expectation as _ex
+    _b = _ex.boundary_from_bars(bars_15m, side=side, lookback=lookback,
+                               before_ts=entry_ts)
+    return float(_b) if _b else None
 
 
 # --------------------------------------------------------------------------

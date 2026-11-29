@@ -162,6 +162,23 @@ def boundary_from_bars(bars15: list, *, side: str, lookback: int = 16,
     if not window:
         return 0.0
     window = window[-int(lookback):]
-    if d < 0:                                  # 空单：之前的低点是被跌破的边界
-        return min(float(b[3]) for b in window)
-    return max(float(b[2]) for b in window)    # 多单：之前的高点
+    # ★★ 2026-11-29 修正方向（C 批）：③ 的边界必须站在**不利侧**。
+    #
+    #   规则本体（`evaluate` 里 ③ 那一条）是：
+    #       (close - boundary) * d <= 0      # d: 多单 +1 / 空单 -1
+    #   即「收盘价穿过了这个边界」。要让这件事代表**结构被破坏、
+    #   原来的预期作废**，边界就必须在持仓的**反方向**一侧：
+    #       · 多单 → 之前 N 根的**最低价**（跌破支撑才算失效）
+    #       · 空单 → 之前 N 根的**最高价**（涨破阻力才算失效）
+    #
+    #   原来两行写反了（多单取 max(high)、空单取 min(low)）：
+    #   多单的 max(high) 落在入场价**上方**，于是 `close <= max(high)`
+    #   几乎恒真 —— ③ 命中率实测 94.6%，而同一判据按回测口径只有 5.0%。
+    #   ③ 恒真之后，「三条警告齐发才出场」在实际效果上退化成两条，
+    #   提前出场从例外变成常态，而且回测/线上互相印证不了。
+    #
+    #   这与用户 2026-11-29 的裁决一致：取**入场前 N 根的极值**
+    #   （不是含入场那根），且方向按「失效」而非「顺势」。
+    if d < 0:                                  # 空单：之前的最高价是失效边界
+        return max(float(b[2]) for b in window)
+    return min(float(b[3]) for b in window)    # 多单：之前的最低价

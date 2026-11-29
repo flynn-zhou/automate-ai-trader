@@ -203,13 +203,26 @@ def test_边界只用入场之前收完的15m():
     ]
     b = ex.boundary_from_bars(bars, side="short",
                               before_ts=M15 + 5 * 60_000)
-    assert b == 99.0, "空单边界取之前窗口的最低点，且不许含入场那根"
+    # ★ 2026-11-29（C 批）：空单取之前窗口的**最高点**。
+    #   空单的失效是「涨破阻力」，所以边界必须在入场价**上方**：
+    #   规则本体是 `(close - boundary) * d <= 0`（d=-1），
+    #   即 `close >= boundary` 才算穿过。
+    #   原来这里写 99.0（取最低点），等于把「跌破支撑」当成空单失效 ——
+    #   方向反了，而且 `close >= 前低` 几乎恒真 → ③ 命中 94.6%。
+    assert b == 110.0, "空单边界取之前窗口的最高点，且不许含入场那根"
 
 
-def test_边界_多单取高点():
+def test_边界_多单取低点():
+    """★ 2026-11-29（C 批）方向修正：多单的失效是**跌破前低**。
+
+    规则本体 `(close - boundary) * d <= 0`（d=+1）→ `close <= boundary`。
+    只有边界站在入场价**下方**（前低），「收盘穿过它」才代表结构被破坏。
+    原来取的是前**高**（110.0），而 `close <= 前高` 几乎恒成立 ——
+    ③ 于是退化成一条恒真的警告。
+    """
     M15 = 900_000
     bars = [(0, 100.0, 110.0, 99.0, 105.0)]
-    assert ex.boundary_from_bars(bars, side="long", before_ts=M15) == 110.0
+    assert ex.boundary_from_bars(bars, side="long", before_ts=M15) == 99.0
 
 
 def test_边界没有可用K时返回0():

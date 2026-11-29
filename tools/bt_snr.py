@@ -57,7 +57,12 @@ if ROOT not in sys.path:
 
 from ai_trader.trading import snr_level as S  # noqa: E402
 
-#: 20 天 = 判定"能不能测"的样本门槛（规格 §5 / §6 P2）。
+#: 两档周期的别名。**唯一来源是 `snr_level`**（它定义了 IV5/IV15 的含义），
+#: 这里只是省掉每次写 `S.IV15`；不许各自硬编码数字。
+IV15 = S.IV15
+IV5 = S.IV5
+
+#: 判定"能不能测"的样本门槛（规格 §5 / §6 P2）。
 MIN_TRADES = 30
 
 
@@ -338,6 +343,339 @@ def pivot_curve(bars15, bars5, gap_mode: str, gap_value: float,
     return out
 
 
+# ---------------------------------------------------------------- 结算（S2/S3）
+#
+# ★ 这是 SnR 这一支**唯一的结算定义**，没有第二处。改动必须同步测试。
+#
+# 六个必须写死的口径（每条都有理由，不是随便选的）：
+#
+# 1) **监控周期用 5m**。入场在 5m 确认那根收盘，止损极值取 5m 的 high/low，
+#    所以出场也必须看同一周期同一批 K 线。用 15m 监控会出现
+#    「止损在 5m 上被打掉、15m 收盘却没碰到」的自相矛盾。
+#
+# 2) **起点按时间戳定位，不用下标**（口径自检 C1）。入场时刻 = 确认那根的
+#    收盘 = `entry_ts + IV5`，所以第一根可用的 5m 是 ts >= entry_ts + IV5。
+#    那根**自己的 high/low 不能用来判断出场**：它的收盘就是入场瞬间。
+#
+# 3) **同一根同时碰到止损和止盈 → 先算止损**。5m 内先后不可知，
+#    两个选择里挑对策略更不利的那个（保守），并在报告里说明。
+#
+# 4) **A 是触及成交，B/C 是收盘确认**（规格 R8 原文）。两者是不同口径，
+#    分开报，不混在一张表里比。
+#
+# 5) **区间线必须"已就绪"**：`line_ready_ms <= 决策时刻`。kbar_line 里同一根
+#    15m 会重复写多行，line_price 是当时的值；用未就绪的行 = 偷未来。
+#    这个项目在 kbar/reaction.py 上栽过 17xx 次假触碰，就是这一类。
+#
+# 6) **净 R = 毛 R − fee_over_r**，费按信号自带的往返 0.10% 折算成 R。
+#    C 分两次出场，但 taker 费按名义额收，两次半仓合计仍是一次往返的量，
+#    所以总费用不随分批变化（这一点容易写错）。
+
+#: 最近的反向位取自 1h 软区间线（规格 R8 指定 `range_soft_dn/up`）。
+LINE_UP = "range_soft_up@1h"
+LINE_DN = "range_soft_dn@1h"
+
+#: 最长持有 5m 根数（7 天）。规格没给持有上限，但不设上界时一个永不触发的
+#: 仓要走到序列末尾；7 天远超任何形态的合理持有期，超出的样本单独标
+#: `exit_reason=timeout` 并计数，不静默丢。
+MAX_HOLD_BARS = 2016
+
+
+def load_lines(db: str,
+               interval: int = IV15) -> Dict[str, Tuple[List[int], List[float]]]:
+    """读 1h 软区间线的**就绪时刻**序列，供反查"某一刻的位在哪"。
+
+    返回 {"up": (ready_ts 列表, 价格列表), "dn": (...)}，按 ready_ts 升序。
+    用 `line_ready_ms` 而不是 `ts` 索引 —— 见口径 5。
+    """
+    out: Dict[str, Tuple[List[int], List[float]]] = {}
+    con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+    try:
+        for key, side in ((LINE_UP, "up"), (LINE_DN, "dn")):
+            rows = list(con.execute(
+                "SELECT line_ready_ms, line_price FROM kbar_line "
+                "WHERE interval_ms=? AND line_key=? AND line_price>0 "
+                "ORDER BY line_ready_ms", (interval, key)))
+            out[side] = ([int(r[0]) for r in rows], [float(r[1]) for r in rows])
+    finally:
+        con.close()
+    return out
+
+
+def line_at(series: Tuple[List[int], List[float]],
+            ts: int) -> Optional[float]:
+    """某一刻**已经就绪**的位价（没有就返回 None）。"""
+    ready, prices = series
+    i = bisect.bisect_right(ready, ts) - 1
+    return prices[i] if i >= 0 else None
+
+
+def _opposite_line(lines: Dict[str, Any],
+                   sig: Dict[str, Any]) -> Optional[float]:
+    """规格 R8：做多取上方最近的软上线、做空取下方最近的软下线。
+
+    只接受**方向正确**的那条（做多要求 line > entry）。方向不对说明这个位
+    已经被穿过去了；拿它当止盈目标会让第一根 K 线就"收不过去"平仓，
+    等于给每笔单加一个假的立即出场。
+    """
+    ts = sig["entry_ts"]
+    px = sig["entry"]
+    if sig["side"] == S.LONG:
+        v = line_at(lines["up"], ts)
+        return v if v and v > px else None
+    v = line_at(lines["dn"], ts)
+    return v if v and v < px else None
+
+
+def settle_one(sig: Dict[str, Any], bars5: Sequence[Any], tss: Sequence[int],
+               lines: Dict[str, Any], mode: str = "A",
+               max_hold: int = MAX_HOLD_BARS) -> Dict[str, Any]:
+    """单笔结算。返回 gross_r / exit_reason / bars_held。
+
+    永不触发的样本返回 exit_reason="open"，由调用方剔除而不是当成 0。
+    """
+    entry = sig["entry"]
+    stop = sig["stop"]
+    risk = abs(entry - stop)
+    if risk <= 0:
+        return dict(gross_r=0.0, exit_reason="bad_risk",
+                    bars_held=0, half_r=None)
+    up = sig["side"] == S.LONG
+    sign = 1.0 if up else -1.0
+
+    target_a = entry + sign * risk                 # +1R 触及成交
+    target_c = entry + sign * 2.5 * risk           # C 的第一目标
+    target_line = _opposite_line(lines, sig) if mode in ("B", "C") else None
+
+    # ★ 口径 2：从入场那根**收盘之后**的第一根 5m 开始，按时间戳定位
+    start = bisect.bisect_left(tss, int(sig["entry_ts"]) + IV5)
+    idx = start
+    end = min(len(bars5), start + max_hold)
+
+    half_closed = False        # C 的前半段是否已平
+    moved_stop = None          # C 保本后的止损
+    first_r = 0.0
+
+    while idx < end:
+        b = bars5[idx]
+        held = idx - start + 1
+
+        # ---- 止损（触及）----
+        cur_stop = moved_stop if moved_stop is not None else stop
+        hit_stop = (b.l <= cur_stop) if up else (b.h >= cur_stop)
+        if hit_stop:
+            if half_closed:
+                # 后半段在保本位被扫掉 = 这半段 0R
+                return dict(gross_r=first_r, exit_reason="be_after_half",
+                            bars_held=held, half_r=0.0)
+            return dict(gross_r=-1.0, exit_reason="stop",
+                        bars_held=held, half_r=None)
+
+        # ---- C 的第一目标：+2.5R 平一半（触及成交）----
+        if mode == "C" and not half_closed:
+            hit_c = (b.h >= target_c) if up else (b.l <= target_c)
+            if hit_c:
+                half_closed = True
+                first_r = 0.5 * 2.5
+                moved_stop = entry            # 剩余止损移到保本
+                idx += 1                      # 这根已经用掉了
+                continue
+
+        # ---- A：+1R 触及成交 ----
+        if mode == "A":
+            hit_a = (b.h >= target_a) if up else (b.l <= target_a)
+            if hit_a:
+                return dict(gross_r=1.0, exit_reason="target_1R",
+                            bars_held=held, half_r=None)
+        # ---- B/C：收盘收不过去（收盘确认）----
+        elif target_line is not None:
+            reached = (b.h >= target_line) if up else (b.l <= target_line)
+            failed = (b.c < target_line) if up else (b.c > target_line)
+            if reached and failed:
+                r_here = sign * (b.c - entry) / risk
+                if half_closed:
+                    return dict(gross_r=first_r + 0.5 * r_here,
+                                exit_reason="line_fail_after_half",
+                                bars_held=held, half_r=r_here)
+                return dict(gross_r=r_here, exit_reason="line_fail",
+                            bars_held=held, half_r=None)
+
+        idx += 1
+
+    if idx >= len(bars5):
+        return dict(gross_r=0.0, exit_reason="open",
+                    bars_held=idx - start, half_r=None)
+    last = bars5[min(idx, len(bars5)) - 1]
+    r_end = sign * (last.c - entry) / risk
+    if half_closed:
+        return dict(gross_r=first_r + 0.5 * r_end, exit_reason="timeout",
+                    bars_held=idx - start, half_r=r_end)
+    return dict(gross_r=r_end, exit_reason="timeout",
+                bars_held=idx - start, half_r=None)
+
+
+def settle(sigs: Sequence[Dict[str, Any]], bars5: Sequence[Any],
+           lines: Dict[str, Any], mode: str = "A") -> List[Dict[str, Any]]:
+    """把信号列表结算成成交列表。**不做参数选择**，只报数。
+
+    ★ B 有一半的单会"退化为 A"：入场时 1h 软区间线不在正确方向上
+      （做多时上线已在入场价下方，说明那个位早被穿过去了）。
+      这种样本按 A 的 +1R 结算，但单独标 `degraded=True`，
+      报告里要看这个比例 —— 退化太多就说明 B 实际上没被测到。
+    """
+    tss = [b.ts for b in bars5]
+    out = []
+    for sig in sigs:
+        r = settle_one(sig, bars5, tss, lines, mode=mode)
+        if r["exit_reason"] in ("open", "bad_risk"):
+            continue
+        degraded = False
+        if mode in ("B", "C") and _opposite_line(lines, sig) is None:
+            degraded = True
+            # 规格 R8「找不到则退化为 A」
+            if mode == "B":
+                r = settle_one(sig, bars5, tss, lines, mode="A")
+        fee = float(sig.get("fee_over_r") or 0.0)
+        out.append({
+            "setup": sig["setup"], "side": sig["side"],
+            "entry": sig["entry"], "risk_pct": sig["risk_pct"],
+            "fee_r": fee,
+            "gross_r": r["gross_r"],
+            "net_r": r["gross_r"] - fee,
+            "exit_reason": r["exit_reason"],
+            "bars_held": r["bars_held"],
+            "entry_ts": sig["entry_ts"],
+            "degraded": degraded,
+        })
+    return out
+
+
+def summarize(trades: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """一笔不漏地报：笔数 / 胜率 / 毛 R / 费 R / 净 R / 费占毛的比。"""
+    n = len(trades)
+    if not n:
+        return dict(n=0, win=0.0, gross=0.0, fee=0.0, net=0.0, per=0.0,
+                    fee_ratio=0.0, reasons={}, degraded=0)
+    wins = sum(1 for t in trades if t["net_r"] > 0)
+    gross = sum(t["gross_r"] for t in trades)
+    fee = sum(t["fee_r"] for t in trades)
+    net = sum(t["net_r"] for t in trades)
+    reasons: Dict[str, int] = {}
+    for t in trades:
+        reasons[t["exit_reason"]] = reasons.get(t["exit_reason"], 0) + 1
+    return dict(n=n, win=100.0 * wins / n,
+                gross=gross, fee=fee, net=net, per=net / n,
+                gross_per=gross / n,
+                fee_ratio=(fee / abs(gross)) if gross else float("inf"),
+                reasons=reasons,
+                degraded=sum(1 for t in trades if t.get("degraded")))
+
+
+def net_ci(trades: Sequence[Dict[str, Any]],
+           z: float = 1.96) -> Dict[str, Any]:
+    """净 R/笔 的 95% 置信区间，以及"这个样本最多能检出多大的边缘"。
+
+    ★ 为什么必须报这个（规格 §6 的 P5 就是卡这一条）：
+      212 笔、净/笔 −0.017R 看起来"接近零"，但单笔 R 的标准差约 1R，
+      SE = 1/√212 ≈ 0.069R，95% CI ≈ [−0.15, +0.12] —— **跨 0**。
+      也就是说这 205 天既不能证明有正期望，也不能证明是负期望。
+      只报"净/笔 −0.017"会让人误以为"知道了，接近零"，其实**不知道**。
+    """
+    n = len(trades)
+    if n < 2:
+        return dict(n=n, mean=0.0, sd=0.0, se=0.0, lo=0.0, hi=0.0,
+                    mde=None)
+    vals = [t["net_r"] for t in trades]
+    mean = sum(vals) / n
+    sd = (sum((v - mean) ** 2 for v in vals) / (n - 1)) ** 0.5
+    se = sd / (n ** 0.5)
+    return dict(n=n, mean=mean, sd=sd, se=se,
+                lo=mean - z * se, hi=mean + z * se,
+                #: 当前样本在 95% 水平上能检出的最小边缘
+                mde=z * se)
+
+
+def need_n_for(edge: float, sd: float, z: float = 1.96,
+               power_z: float = 0.84) -> float:
+    """检出 `edge` 需要多少笔（双尾 95% + 80% 功效）。"""
+    return ((z + power_z) * sd / abs(edge)) ** 2 if edge else float("inf")
+
+
+def print_ci(label: str, trades: Sequence[Dict[str, Any]],
+             fee_per: Optional[float] = None) -> None:
+    st = net_ci(trades)
+    if st["n"] < 2:
+        print("  %s: 样本不足（n=%d）" % (label, st["n"]))
+        return
+    verdict = ("跨 0 → 只能写「未被证伪」" if st["lo"] <= 0 <= st["hi"]
+               else ("区间全正 → 可写有正期望" if st["lo"] > 0
+                     else "区间全负 → 可写为负"))
+    print("  %-22s n=%-4d 净/笔 %+.3fR  95%%CI [%+.3f, %+.3f]  %s"
+          % (label, st["n"], st["mean"], st["lo"], st["hi"], verdict))
+    print("  %-22s 该样本能检出的最小边缘 %.3fR；单笔标准差 %.2fR"
+          % ("", st["mde"], st["sd"]))
+    if fee_per:
+        need = need_n_for(fee_per, st["sd"])
+        print("  %-22s 要检出「费 %.3fR」这么大的边缘，需 %.0f 笔"
+              % ("", fee_per, need))
+
+
+def _subset(trades: Sequence[Dict[str, Any]],
+            lo: int, hi: int) -> List[Dict[str, Any]]:
+    return [t for t in trades if lo <= t["entry_ts"] < hi]
+
+
+def _fmt(x: float, nd: int = 2) -> str:
+    return ("%.*f" % (nd, x)) if x == x else "—"
+
+
+#: 规格 §4 自己推导出来的**可用止损窗口**：0.67% ~ 1.618%。
+#:
+#: 下界 0.67%：市价往返 0.10%，`费/1R = 0.0010 / stop_pct`，要 ≤0.15R
+#:             就必须 stop_pct ≥ 0.67%。低于它的止损**开仓先欠三分之一 R**，
+#:             算术上就赢不了 —— 这不是"保守"，是成本决定的。
+#: 上界 1.618%：22x 杠杆爆仓距 = (1/22 − 0.005)×100 = 4.045%，
+#:             安全倍数 2.5 把止损上限压到 1.618%。超过它就是"先爆后止"。
+#:
+#: ★ 为什么必须应用：
+#:   本样本里有止损距 **0.009%** 的信号（约 6.7 个点），比 BTC 的 5m 噪声
+#:   还小，开仓即被扫。这类样本的费/1R 高达几十 R，会把均值抬成一个既
+#:   不代表任何真实交易、又足以让结论反转的数。
+MIN_RISK_PCT = 0.67
+MAX_RISK_PCT = 1.618
+
+
+def filter_by_stop_window(sigs: Sequence[Dict[str, Any]],
+                          lo: float = MIN_RISK_PCT,
+                          hi: float = MAX_RISK_PCT,
+                          ) -> List[Dict[str, Any]]:
+    """只留止损落在规格 §4 可用窗口内的信号。
+
+    这不是"调参"—— 窗口是从成本（0.10% 往返）和杠杆（22x 爆仓距）
+    两项硬约束推出来的，换任何策略都是同一个窗口。
+    """
+    out = []
+    for s in sigs:
+        rp = float(s.get("risk_pct") or 0.0)
+        if lo <= rp <= hi:
+            out.append(s)
+    return out
+
+
+def print_split(label: str, trades: Sequence[Dict[str, Any]],
+                split_ts: int, md: bool = False) -> None:
+    """前段/后段分开报（规格 §5「前后半段各自一份」）。"""
+    first = _subset(trades, 0, split_ts)
+    second = _subset(trades, split_ts, 1 << 62)
+    for name, tr in (("前段(选参)", first), ("后段(验证)", second)):
+        st = summarize(tr)
+        line = ("%-26s n=%-5d 胜率 %5.1f%%  毛 %8s  费 %6s  净 %8s  净/笔 %s"
+                % ("%s %s" % (label, name), st["n"], st["win"],
+                   _fmt(st["gross"]), _fmt(st["fee"]), _fmt(st["net"]),
+                   _fmt(st["per"], 3)))
+        print(line if not md else line.replace(" ", " "))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="SnR 吞没位 S1 频次扫描")
     ap.add_argument("--db", default=os.path.join(ROOT, "data/kbar.db"))
@@ -348,6 +686,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--pivot-n", type=int, default=8,
                     help="R2b 尖顶强度（0=关闭）；默认 8 = §9.1 的推荐")
     ap.add_argument("--k", type=float, default=3.0)
+    ap.add_argument("--stage", default="s1", choices=("s1", "s2", "s3"),
+                    help="s1=频次 / s2=k 曲线 / s3=止盈三候选")
     ap.add_argument("--funnel-only", action="store_true")
     ap.add_argument("--md", action="store_true", help="输出 markdown")
     args = ap.parse_args(list(argv) if argv is not None else None)
@@ -361,6 +701,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not bars15 or not bars5:
         raise SystemExit("重叠区间内没有 K 线")
     days = (hi - lo) / 86400_000.0
+
+    # ★ 量纲对账：pct 模式下 0.1 意味着「空档 10%」，BTC 上不可能有样本。
+    # 这种错会让结论变成「0 笔 = 不可测」，与真结论无法区分，所以直接拦死。
+    if args.gap_mode == "pct" and args.gap_value >= 0.1:
+        raise SystemExit(
+            "--gap-value=%r 在 pct 模式下是 %.0f%% 的空档。"
+            "参数是**分数**（0.001 = 0.1%%），不是百分数。"
+            % (args.gap_value, args.gap_value * 100.0))
+
+    # S2/S3 走各自的分支（归一化只做一次，见 _norm_all 快路径说明）
+    norm15, norm5 = S._norm_all(bars15), S._norm_all(bars5)
+    if args.stage == "s2":
+        print("=" * 70)
+        print("SnR 吞没位 · S2 宽度扫描（k 曲线，出场 = A）")
+        print("=" * 70)
+        return run_s2(args, norm15, norm5, days)
+    if args.stage == "s3":
+        print("=" * 70)
+        print("SnR 吞没位 · S3 止盈三候选（A / B / C）")
+        print("=" * 70)
+        return run_s3(args, norm15, norm5, days)
 
     print("=" * 70)
     print("SnR 吞没位 · S1 频次扫描（只数笔数，不测盈亏）")
@@ -417,6 +778,125 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("      不许拿均 R 说事 —— 十几笔的均值是噪声。")
             print("      下一步：先按上面①②③定位最狠的那道闸，再谈放宽。")
         print("=" * 70)
+        print("下一步：先按上面①②③定位最狠的那道闸，再谈放宽。"
+              if not passed else "")
+        print("=" * 70)
+    return 0
+
+
+def run_s2(args, bars15, bars5, days) -> int:
+    """S2：净 R 随 k 的曲线。**看平台不看峰值**（规格 §5）。"""
+    lines = load_lines(args.db)
+    lo = min(b.ts for b in bars15)
+    hi = max(b.ts for b in bars5)
+    split_ts = lo + int(round(days / 2.0)) * 86400_000
+
+    #: 从 S1 的 24 组里挑 ≤3 个配置。**按空档语义的合理性挑，不按笔数**：
+    #: 笔数最多的那组等于 gap=0（关掉空档），而空档是 Q4/Q5 的真实语义。
+    configs = [
+        {"mode": "pct", "value": 0.001, "hold_n": 2, "pivot_n": 8},
+        {"mode": "pct", "value": 0.002, "hold_n": 2, "pivot_n": 8},
+        {"mode": "atr", "value": 0.25, "hold_n": 2, "pivot_n": 8},
+    ]
+    k_values = [3.0, 4.0, 5.0, 6.0, 8.0]
+
+    print("样本: %.1f 天，切分点 %s（前段选参 / 后段只验证一次）"
+          % (days, _day(split_ts)))
+    print("配置: %d 个 × k=%s" % (len(configs), k_values))
+    print("出场: A（+1R 全平，触及成交）—— S2 只测宽度，不换止盈口径")
+    print()
+
+    rows = []
+    for cfg in configs:
+        label = "%s %s" % (cfg["mode"], cfg["value"])
+        for k in k_values:
+            p = S.ScanParams(gap_mode=cfg["mode"], gap_value=cfg["value"],
+                             hold_n=cfg["hold_n"], k=k, window5=12,
+                             fee_rt=0.0010, max_wait_bars=480,
+                             pivot_n=cfg["pivot_n"])
+            sigs = S.scan(bars15, bars5, p)
+            kept = filter_by_stop_window(sigs)
+            trades = settle(kept, bars5, lines, mode="A")
+            st = summarize(trades)
+            rows.append(dict(label=label, cfg=cfg, k=k, n=len(kept),
+                             n_raw=len(sigs), trades=trades, stat=st))
+            print("%-16s k=%-4g 信号 %-5d 窗口内 %-4d 净R/笔 %7s  "
+                  "费/毛 %5s 胜率 %5.1f%%"
+                  % (label, k, len(sigs), len(kept), _fmt(st["per"], 3),
+                     ("%.0f%%" % (100 * st["fee_ratio"]))
+                     if st["fee_ratio"] != float("inf") else "—",
+                     st["win"]))
+    print()
+    print("--- k 曲线（净 R/笔；小 k 两档是对照：费吃掉一切）---")
+    for cfg in configs:
+        label = "%s %s" % (cfg["mode"], cfg["value"])
+        line = "%-16s" % label
+        for k in k_values:
+            r = next(x for x in rows
+                     if x["label"] == label and x["k"] == k)
+            line += " k=%g:%-7s" % (k, _fmt(r["stat"]["per"], 3))
+        print(line)
+    print()
+    print("--- 统计判定（规格 §6 P5：均 R 的 95% CI 不跨 0 才可称有正期望）---")
+    best = max(rows, key=lambda r: r["stat"]["per"])
+    print("  [净/笔最高的配置] %s k=%g" % (best["label"], best["k"]))
+    print_ci("全样本", best["trades"])
+    print_ci("前段(选参)", _subset(best["trades"], 0, split_ts))
+    print_ci("后段(验证)", _subset(best["trades"], split_ts, 1 << 62))
+    print()
+    print("--- 前后半段分开（规格不可协商）---")
+    for r in rows:
+        print_split("%s k=%g" % (r["label"], r["k"]), r["trades"], split_ts)
+        print()
+    return 0
+
+
+def run_s3(args, bars15, bars5, days) -> int:
+    """S3：A / B / C 并排（同一信号集，只变出场口径）。"""
+    lines = load_lines(args.db)
+    lo = min(b.ts for b in bars15)
+    hi = max(b.ts for b in bars5)
+    split_ts = lo + int(round(days / 2.0)) * 86400_000
+
+    cfg = {"mode": args.gap_mode, "value": args.gap_value,
+           "hold_n": 2, "pivot_n": args.pivot_n}
+    k = args.k
+    p = S.ScanParams(gap_mode=cfg["mode"], gap_value=cfg["value"],
+                     hold_n=cfg["hold_n"], k=k, window5=12,
+                     fee_rt=0.0010, max_wait_bars=480,
+                     pivot_n=cfg["pivot_n"])
+    sigs_raw = S.scan(bars15, bars5, p)
+    sigs = filter_by_stop_window(sigs_raw)
+    print("配置: %s %.3f%% / hold_n=2 / pivot_n=%d / k=%g"
+          % (cfg["mode"], cfg["value"] * 100.0, cfg["pivot_n"], k))
+    print("信号 %d 条 → 止损在 §4 可用窗口 [%.3f%%, %.3f%%] 内 %d 条"
+          % (len(sigs_raw), MIN_RISK_PCT, MAX_RISK_PCT, len(sigs)))
+    print()
+    print("出场口径对比（★ A 是触及成交，B/C 是收盘确认 —— 口径不同，"
+          "不混成一张表比）")
+    # 对照：不加止损窗口（含 0.009% 那种噪声止损），只看差多少
+    for mode in ("A",):
+        st0 = summarize(settle(sigs_raw, bars5, lines, mode=mode))
+        print("  [对照·不加窗口] %s n=%d 净/笔 %.3fR（仅用于说明窗口的必要性）"
+              % (mode, st0["n"], st0["per"]))
+    for mode in ("A", "B", "C"):
+        trades = settle(sigs, bars5, lines, mode=mode)
+        st = summarize(trades)
+        print()
+        print("[%s] n=%d 胜率 %.1f%% 毛 %.2fR 费 %.2fR 净 %.2fR 净/笔 %.3fR"
+              % (mode, st["n"], st["win"], st["gross"], st["fee"],
+                 st["net"], st["per"]))
+        print("     出场原因: %s" % st["reasons"])
+        if mode in ("B", "C"):
+            print("     退化为A的样本: %d（%.1f%%）"
+                  % (st["degraded"],
+                     100.0 * st["degraded"] / st["n"] if st["n"] else 0.0))
+        print_split(mode, trades, split_ts)
+        print_ci(mode + " 全样本", trades,
+                 fee_per=st["fee"] / st["n"] if st["n"] else None)
+        print_ci(mode + " 前段", _subset(trades, 0, split_ts))
+        print_ci(mode + " 后段", _subset(trades, split_ts, 1 << 62))
+        print()
     return 0
 
 

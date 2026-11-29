@@ -96,6 +96,68 @@ def test_子集判断用key元组():
     assert C.subset_of(a, b) is False
 
 
+# ---------------------------------------------------------------- ② 的「多次」
+
+class _W(object):
+    """最小窗口桩：只需要 start_ms / direction。"""
+
+    def __init__(self, start_ms, direction):
+        self.start_ms, self.direction = start_ms, direction
+
+
+H = 3_600_000
+
+
+def _win_starts(n, direction="down", step=2 * H, base=0):
+    return [_W(base + i * step, direction) for i in range(n)]
+
+
+def test_连续次数按同向累加():
+    wins = _win_starts(3, "down")
+    assert C.streak_of(wins, "down", 3 * 2 * H + 1) == 3
+
+
+def test_遇反向立刻断掉():
+    """用户说的是「**顺向**连续突破」。中间插一次反向，连续性就断了。"""
+    wins = [_W(0, "down"), _W(2 * H, "up"), _W(4 * H, "down"), _W(6 * H, "down")]
+    n = C.streak_of(wins, "down", 7 * H)
+    assert n == 2, "只该数最近两条 down，不能把 up 之前那条也数进来"
+
+
+def test_反向窗口之后的一条也不数():
+    wins = [_W(0, "down"), _W(2 * H, "up")]
+    assert C.streak_of(wins, "down", 3 * H) == 0
+
+
+def test_未来的窗口不计():
+    wins = _win_starts(3, "down")
+    assert C.streak_of(wins, "down", 0) == 0
+    # 同一根（start == decision）也不算「之前」
+    assert C.streak_of(wins, "down", 0) == 0
+
+
+def test_回看窗口截断():
+    """太久之前的突破不属于「这一次情绪趋势」。"""
+    wins = _win_starts(3, "down", step=48 * H)      # 0 / 48h / 96h
+    # 决策在 200h：最近的窗口也是 104h 前，超出 72h 回看 → 一条都不算
+    assert C.streak_of(wins, "down", 200 * H, lookback_ms=72 * H) == 0
+    # 决策在 97h：96h 和 48h 两条都在 72h 内，0h 那条被截断
+    assert C.streak_of(wins, "down", 97 * H, lookback_ms=72 * H) == 2
+    # 不限回看 → 3 条
+    assert C.streak_of(wins, "down", 97 * H, lookback_ms=0) == 3
+
+
+def test_没有窗口就是0():
+    assert C.streak_of([], "down", 100 * H) == 0
+
+
+def test_分层折档():
+    assert C.stratum_of(0) == "0"
+    assert C.stratum_of(2) == "2"
+    assert C.stratum_of(3) == "3+"
+    assert C.stratum_of(9) == "3+"
+
+
 # ---------------------------------------------------------------- 复用而非重写
 
 def test_结算与统计必须复用bt_zero_decomp():

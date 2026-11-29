@@ -54,6 +54,10 @@ LABEL = "三引线"
 #: ③ 的候选阈值（%，按 |close − ema20| / close 计）。**测量参数，未部署。**
 DIST_THRESHOLDS = (0.5, 1.0, 2.0)
 
+#: ② 的「多次」往回数多久内的连续同向带量突破。0 = 不限（数到反向为止）。
+#: 72 小时 = 3 天，是「情绪趋势」这种短周期现象的量级；**测量参数，未部署**。
+STREAK_LOOKBACKS = (72 * 3_600_000, 0)
+
 
 # ---------------------------------------------------------------- 距离（③）
 
@@ -109,6 +113,58 @@ def filter_by_distance(rows, min_pct):
 def subset_of(sub, sup):
     """`sub` 的 key 是否全部落在 `sup` 里（闸门只许收缩，不许新增）。"""
     return set(sub) <= set(sup)
+
+
+# ---------------------------------------------------------------- ② 的「多次」
+
+def streak_of(windows, bg, decision_ts, lookback_ms=0):
+    """从决策时刻往回数：**连续多少个同向带量突破窗口**。
+
+    用户 2026-11-29 的口径：
+
+        首先要有带量突破，其次要有**多次顺向区间的连续突破**，
+        也就是情绪趋势顺向非常强，比如连续向下大跌或上涨，
+        带量突破了好几次顺向新区间。
+
+    ★ 为什么不能用 `WINDOW_VOL_NEAR`：那个参数是「突破根**前后各几小时**内
+      出现过合格放量」，说的是**一次**突破附近的量能，不是「突破了几次」。
+      两者长得像但问的不是一件事。`build_open_windows` 每个窗口 = 一次
+      「带量突破 + 随后 forming 段」，所以**窗口个数就是突破次数**。
+
+    ★ 为什么「遇反向即断」：用户说的是「**顺向**连续突破」。中间插一次
+      反向突破，说明多空换手过，那一段「情绪趋势」就不是连续的。
+      数总数会把两段不同趋势拼成一个数，正是这次要避免的错。
+
+    Args:
+        windows: `List[OpenWindow]`（需 .start_ms / .direction）
+        bg: 本形态的背景方向（`'down'` = 下跌背景做多，`'up'` 反之）
+        decision_ts: 决策时刻（毫秒）
+        lookback_ms: 只数这个时间窗内的；0 = 不限（一直往回数到反向为止）
+
+    Returns: 同向连续窗口个数（int，>=0）。
+    """
+    if not windows:
+        return 0
+    count = 0
+    for w in sorted(windows, key=lambda x: int(x.start_ms), reverse=True):
+        st = int(w.start_ms)
+        if st >= int(decision_ts):
+            continue                      # 未来/同一根，不算「之前」
+        if lookback_ms and int(decision_ts) - st > int(lookback_ms):
+            break                         # 太久了，不算同一次情绪趋势
+        if str(w.direction).lower() != str(bg).lower():
+            break                         # ★ 反向突破 → 连续性断了
+        count += 1
+    return count
+
+
+def stratum_of(n):
+    """把连续突破次数折成可读分层：0 / 1 / 2 / 3+。"""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return "?"
+    return "3+" if n >= 3 else str(n)
 
 
 # ---------------------------------------------------------------- 主流程
@@ -246,6 +302,8 @@ def main(argv=None) -> int:
 
     # ---- 结算全集（只结算一次），再按闸取子集
     print("结算 %d 条基线计划（生产状态机，起点 bisect）……" % len(base))
+    vmap = ZD.variant_map([KIND])
+    win_set = set(win_keys)
     settled, skipped = {}, 0
     for pl in base:
         g, f, why = ZD.settle_production(pl, bars15, bars5, book, params, ts15)
@@ -254,10 +312,16 @@ def main(argv=None) -> int:
             continue
         cm = int(pl.effective_claim_ts) + P._space_ms("5m")
         lp, _lk = guard_line(book, cm)
+        #: 背景方向（基准版做多=下跌背景，镜像版做空=上涨背景）
+        _base, _dir = vmap.get(pl.kind, (KIND, str(pl.direction)))
+        bg = P.background_of(KIND, _dir)
         settled[_key(pl)] = dict(
             gross_r=g, fee_r=f, net_r=g - f,
             ts=int(pl.effective_claim_ts),
             side=str(pl.direction),
+            in_window=_key(pl) in win_set,
+            streak={lb: streak_of(wins, bg, int(pl.effective_claim_ts), lb)
+                    for lb in STREAK_LOOKBACKS},
             dist_pct=distance_pct(close5.get(int(pl.bar_ts)), lp))
     print("  结算成功 %d，未结算 %d" % (len(settled), skipped))
     print()
@@ -311,6 +375,53 @@ def main(argv=None) -> int:
                   % (name, d, st["n"], st["gross_per"], st["fee_per"],
                      st["net_per"], st["lo"], st["hi"]))
 
+    print()
+    print("=" * 80)
+    print("② 的「多次」：按连续顺向带量突破次数分层")
+    print("=" * 80)
+    print("用户的机制假设：顺向力量使了三次劲儿、每次都带量 → 反转概率大。")
+    print("可证伪的推论：**同向连续突破次数越多，三引线的反转期望越好**（应单调上升）。")
+    print("（若各层都在 0 附近或无规律，则该机制在这批数据上不成立）")
+    print()
+    streak_rows_by_lb = {}
+    for lb in STREAK_LOOKBACKS:
+        title = ("往回 %d 小时" % (lb // 3_600_000)) if lb else "不限（数到反向为止）"
+        print("── 连续同向带量突破次数（%s）" % title)
+        print("%-10s %5s %8s %8s %8s  %-20s %s"
+              % ("连续次数", "n", "毛/笔", "费/笔", "净/笔", "净 95%CI", "判定"))
+        print("-" * 80)
+        strata, gross_by = {}, {}
+        for r in base_rows:
+            strata.setdefault(stratum_of(r["streak"][lb]), []).append(r)
+        for key in ("0", "1", "2", "3+"):
+            rows = strata.get(key, [])
+            st = ZD.core_stats(rows)
+            if not st.get("n"):
+                print("%-10s %5d  %s" % (key, 0, "无样本"))
+                continue
+            gross_by[key] = st["gross_per"]
+            if ZD.have_cross_ci(st):
+                verdict = "跨0·无法判定"
+            elif st["lo"] > 0:
+                verdict = "可确认正"
+            else:
+                verdict = "可确认负"
+            print("%-10s %5d %+8.3f %8.3f %+8.3f  [%+.3f, %+.3f]     %s"
+                  % (key, st["n"], st["gross_per"], st["fee_per"],
+                     st["net_per"], st["lo"], st["hi"], verdict))
+        streak_rows_by_lb[lb] = (strata, gross_by)
+        # ★ 单调性：用户假设的核心是「越多次越好」。只在样本够的两档上比。
+        seq = [gross_by[k] for k in ("0", "1", "2", "3+") if k in gross_by]
+        if len(seq) >= 2:
+            mono = all(seq[i + 1] >= seq[i] for i in range(len(seq) - 1))
+            print("  毛/笔 随次数变化：%s → %s"
+                  % ("  ".join("%+.3f" % v for v in seq),
+                     "✅ 单调上升（与用户机制一致）" if mono
+                     else "❌ 不单调（与用户机制不符）"))
+        print()
+    print("★ 连续次数与回看窗口都是**测量参数，未部署**。")
+    print("★ 生产里 `WINDOW_VOL_NEAR=2` 说的是「突破根前后各 2 小时有放量」，")
+    print("  **不是**「突破了几次」—— 这两个概念长得很像但问的不是一件事。")
     print()
     print("★ 距离阈值是**测量参数，未部署到生产**。生产里 `guard_preconditions`")
     print("  只判「在哪一侧」，没有距离阈值 —— 本表是「如果加上会怎样」的实验。")

@@ -138,7 +138,7 @@ def run(bars, direction):
                         #   规则只吃 (side, entry, stop, 入场之后的收盘序列)，
                         #   所以必须回**成交发生在哪一根**，不能用信号根 i ——
                         #   用信号根会把入场前的行情算进持仓期，等于前视偏差。
-                        "entry": entry, "stop": stop,
+                        "entry": entry, "stop": stop, "target": target,
                         "entry_ts": int(bars[min(i + bars_held, len(bars) - 1)].ts),
                         "side": "long" if direction == "UP" else "short"})
     return out

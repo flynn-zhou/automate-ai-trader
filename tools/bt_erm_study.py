@@ -150,6 +150,8 @@ def load_trades(db: str, limit: int = 0) -> List[dict]:
         out.append({"id": pick(r, "id", default=len(out)), "kind": "real",
                     "symbol": str(pick(r, "symbol", default="") or ""),
                     "side": side, "entry": entry, "stop": stop,
+                    "target": float(pick(r, "target_price", "target",
+                                         default=0.0) or 0.0),
                     "entry_ts": ts,
                     "exit_ts": int(pick(r, "exit_ts", "close_ts", default=0) or 0),
                     "r": real_r})
@@ -433,6 +435,7 @@ def load_backtest_trades(days: int = 0, which: str = "both",
                             "side": side,
                             "entry": float(plan.order_price),
                             "stop": float(plan.stop_price),
+                            "target": float(plan.target_price),
                             "entry_ts": int(bars[j].ts),
                             "exit_ts": 0, "r": float(r)})
             print("  三引线 %s：%d 笔" % (side, len(out) - n0))
@@ -452,6 +455,7 @@ def load_backtest_trades(days: int = 0, which: str = "both",
                                 "side": row["side"],
                                 "entry": float(row["entry"]),
                                 "stop": float(row["stop"]),
+                                "target": float(row.get("target") or 0.0),
                                 "entry_ts": int(row["entry_ts"]),
                                 "exit_ts": 0, "r": float(row["r_net"])})
                 print("  反包K %s：%d 笔" % (side, len(out) - n0))

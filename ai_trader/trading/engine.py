@@ -58,6 +58,16 @@ AI_CLIENT_PREFIX = "AI-"
 #: 和「挂单策略的单」，而且挂单还多一条撤单路径，前缀必须可识别。
 PENDING_CLIENT_PREFIX = "AI-pend-"
 
+#: 「还没初始化过」的哨兵。用它而不是 `None`：
+#: 飞书通知器在没配 webhook 时**本身就是 None**，用 None 当哨兵会把
+#: 「没配 webhook」和「还没试过建通知器」混成一件事 —— 于是每 5 分钟重试一次。
+_UNSET_INV = object()
+
+#: 不变量自检的节流间隔。放模块级而不是类上：它是「多久查一次」这个
+#: 全局策略，不属于任何一个实例；挂在类上还会让测试替身读不到它，
+#: 从而把一个配置问题伪装成 AttributeError。
+INVARIANT_EVERY_MS = 300_000
+
 #: 挂单策略**自己开的**仓的 `open_reason`。
 #:
 #: 它与 `trade_db.ADOPT_REASON`（`实盘对账接管`，用户手工仓）互斥，
@@ -2753,6 +2763,10 @@ class DecisionEngine:
             except Exception as e:                      # noqa: BLE001
                 logger.error("[地板] 撤遗留地板单失败：%s", e)
 
+        # ★ 不变量自检（2026-11-30）：放在所有挂单/撤单/出场判断**之后**，
+        #   这样它看到的是本 tick 执行完的真实状态。只报不修。
+        self._check_invariants(price, now_ms)
+
         if self._is_chan():
             await self._step_trend(bars_by_iv, price, equity, now_ms)
             return
@@ -3932,6 +3946,112 @@ class DecisionEngine:
     def _log_pending_note(self, text: str) -> None:
         """自检留痕。风控表由 selfcheck 自己写，这里只保证日志里看得见。"""
         logger.warning("%s", text)
+
+    # ------------------------------------------------ 不变量自检（11-30）
+
+    def _invariant_snapshot(self, price: float):
+        """把引擎状态压成一份只读快照交给 `invariants.check()`。
+
+        ★ 为什么中间要这一层：`invariants` 是纯函数模块，不认识引擎的
+          内部字段名。如果它直接读 `self.adopted_pos`，那么哪天字段改名，
+          自检会**静默失效** —— 那正是我们正在防的那类 bug（检查器自己
+          悄悄停止工作，而没人知道）。
+          所以这里是唯一的适配点，改名会在这里报 AttributeError，
+          由外层的 try 兜住并写成一条可见的 `invariant_check_error`。
+        """
+        from . import invariants as _INV
+
+        adopted = None
+        try:
+            slot = self._adopted_slot()[0]
+            if slot:
+                adopted = dict(slot)
+        except Exception:                                # noqa: BLE001
+            adopted = None
+
+        own_stops = []
+        try:
+            for o in (self.db.working_orders(active_only=True, limit=50) or ()):
+                if str(o.get("purpose") or "") != "stop":
+                    continue
+                own_stops.append((str(o.get("client_order_id") or ""),
+                                  float(o.get("stop_price") or 0.0)))
+        except Exception:                                # noqa: BLE001
+            own_stops = []
+
+        return _INV.Snapshot(
+            adopted=adopted,
+            pos=dict(self.pos) if self.pos else None,
+            price=float(price or 0.0),
+            guard_cfg=self._guard_config_for_observe(),
+            own_stop_orders=tuple(own_stops),
+            equity=float(getattr(self, "_last_equity", 0.0) or 0.0),
+        )
+
+    def _check_invariants(self, price: float, now_ms: int) -> None:
+        """五条不变量自检。**只报不修** —— 它一旦开始修复，自己就成了新的真相源。
+
+        设计上刻意把它做成"最坏也不会影响交易"：
+          · 节流 5 分钟，纯内存比较；
+          · 整体 try 包住，自检自身出错只写一条风控事件；
+          · 只有在「致命且内容变了」时才推飞书（否则会变成新的噪声源）。
+        """
+        if now_ms - getattr(self, "_inv_ts", 0) < INVARIANT_EVERY_MS:
+            return
+        self._inv_ts = now_ms
+        from . import invariants as _INV
+
+        try:
+            snap = self._invariant_snapshot(price)
+            violations = _INV.check(snap)
+        except Exception as e:                           # noqa: BLE001
+            logger.error("[不变量] 自检本身异常（不影响交易）：%s", e,
+                         exc_info=True)
+            try:
+                self.db.log_risk("invariant_check_error", str(e)[:200])
+            except Exception:                            # noqa: BLE001
+                pass
+            return
+
+        if not violations:
+            if getattr(self, "_inv_sig", ""):
+                logger.info("[不变量] 已恢复正常：%s", _INV.summary(violations))
+                self._inv_sig = ""
+            return
+
+        sig = "|".join(sorted("%s:%s" % (v.code, v.detail[:80])
+                              for v in violations))
+        for v in violations:
+            if v.severity == _INV.FATAL:
+                logger.error("%s", v.line())
+            else:
+                logger.warning("%s", v.line())
+        # 内容没变就不重复记账/推飞书：5 分钟一条同样的话会淹掉真信号
+        if sig == getattr(self, "_inv_sig", ""):
+            return
+        self._inv_sig = sig
+
+        try:
+            self.db.log_risk("invariant_violated", _INV.summary(violations)
+                             + "｜" + "；".join(v.detail[:120]
+                                               for v in violations)[:400])
+        except Exception:                                # noqa: BLE001
+            pass
+
+        fatal = [v for v in violations if v.severity == _INV.FATAL]
+        if not fatal:
+            return
+        try:
+            notify = getattr(self, "_inv_notify", _UNSET_INV)
+            if notify is _UNSET_INV:
+                from ..guard import feishu_notifier
+                notify = feishu_notifier(os.environ.get("AI_FEISHU_WEBHOOK", ""))
+                self._inv_notify = notify
+            if notify:
+                notify("【不变量告警】%d 条致命" % len(fatal),
+                       "\n".join(v.line() for v in fatal))
+        except Exception as e:                           # noqa: BLE001
+            logger.warning("[不变量] 飞书推送失败：%s", e)
 
     @staticmethod
     def _pending_plan_key(plan) -> str:

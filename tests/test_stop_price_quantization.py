@@ -146,55 +146,60 @@ async def test_round_price_给出交易所会承认的那个值(env):
 # ---------------------------------------------------------------- 接管仓
 
 @pytest.mark.asyncio
-async def test_接管止损_重启后认回同一张单而不是重挂(env):
-    """★ 核心回归：重启一次不许在交易所多出一张止损单。
+async def test_接管止损_重启后不挂单也不认回旧单(env):
+    """★ 裁决 C（2026-11-30）之后：接管仓的止损归用户，系统**一张都不挂**。
 
-    旧行为：量化后的 62848.8 与意图价 62848.81 判为不等 →
-    撤旧挂新 → `adopted_stop_ordered` 多一条、交易所侧白折腾一次
-    （且那几百毫秒里仓是没有交易所侧保护的）。
+    ★ 这条原来断言的是相反的东西（11-25 设计）：
+      「重启后必须认回同一张单，不许在交易所多挂一张」——
+      那是在"系统该挂接管止损"的前提下，防的是重复挂单/撤旧挂新白折腾。
+
+      前提被用户裁决推翻了：系统根本不挂。所以"多不多挂一张"这个命题
+      退化成"一张都没有"；重启前后都不许出现任何系统接管止损单，
+      也**不许认回旧单** —— 认回就等于默认由系统继续维护它。
+
+    ★ 看到这里断言 `open_orders() == []` 不要当成 bug，那是裁决本身。
     """
     eng, ex = env["eng"], env["ex"]
     pos = _short_pos()
 
     await eng._sync_adopted_stop_order(pos, NOW)
-    first = await ex.open_orders()
-    assert len(first) == 1, "首次没挂上：%r" % (first,)
-    assert _risk_count(env["path"], "adopted_stop_ordered") == 1
+    assert await ex.open_orders() == [], "裁决 C 下不许挂接管止损单"
+    assert pos["stop"] == 0.0, "系统侧止损必须被清零"
+    assert _risk_count(env["path"], "adopted_no_stop") == 1, (
+        "清零必须留一条 adopted_no_stop，否则等于静默失去保护")
+    assert _risk_count(env["path"], "adopted_stop_ordered") == 0, (
+        "裁决 C 下不该再出现任何下单记录")
 
-    # ★ 模拟重启：内存状态清空，交易所那张单还在。
+    # ★ 模拟重启：内存状态清空。
     eng._adopted_stop = {}
 
     await eng._sync_adopted_stop_order(pos, NOW)
-
-    again = await ex.open_orders()
-    assert len(again) == 1, (
-        "重启后重挂了，交易所现在有 %d 张止损单：%r"
-        % (len(again), [(o.client_id, o.order_id) for o in again]))
-    assert again[0].order_id == first[0].order_id, (
-        "重启后换了一张单（旧 %s → 新 %s），说明没认回而是撤旧挂新"
-        % (first[0].order_id, again[0].order_id))
-    assert _risk_count(env["path"], "adopted_stop_ordered") == 1, (
-        "重启后多写了一条 adopted_stop_ordered → 又挂了一次")
+    assert await ex.open_orders() == [], (
+        "重启后又挂/认回了接管止损单，裁决 C 被推翻")
+    assert pos["stop"] == 0.0, "重启后 stop 又被写成非 0"
 
 
 @pytest.mark.asyncio
-async def test_接管止损_止损价真的变了才撤旧挂新(env):
-    """反例：止损价确实变了时必须换单 —— 不能为了"不重挂"把新止损丢掉。
+async def test_接管止损_止损价变了也不换单只清零(env):
+    """裁决 C：止损价怎么变都不换单 —— 系统不再维护这张单。
 
-    这条防的是"把比较放宽到永远相等"那种错误修法。
+    ★ 这条原来是一个反例测试：止损价确实变了必须撤旧挂新，
+      用来防"把比较放宽到永远相等"那种错误修法。
+      但这个场景本身随裁决 C 消失了：系统不挂单，也就没有"换单"可言。
+
+    新不变量：无论 `pos["stop"]` 被写成多少（外部桥接、旧快照、棘轮），
+    同步后恒为 0.0，交易所侧恒无单 —— 而且不许因为"价格变了"就去挂一张。
     """
     eng, ex = env["eng"], env["ex"]
     pos = _short_pos()
     await eng._sync_adopted_stop_order(pos, NOW)
-    old_id = (await ex.open_orders())[0].order_id
+    assert await ex.open_orders() == []
 
     pos2 = dict(pos, stop=63400.0)
     await eng._sync_adopted_stop_order(pos2, NOW)
 
-    now = await ex.open_orders()
-    assert len(now) == 1, "换单时应先撤旧，实际 %d 张" % len(now)
-    assert now[0].order_id != old_id, "止损价变了却没换单"
-    assert now[0].stop_price == pytest.approx(63400.0)
+    assert pos2["stop"] == 0.0, "止损价被外部改动后必须清零而不是拿来挂单"
+    assert await ex.open_orders() == [], "止损价变了也不许换单（裁决 C）"
 
 
 # ---------------------------------------------------------------- 策略仓地板单

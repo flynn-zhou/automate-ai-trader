@@ -470,3 +470,53 @@ def test_减仓只允许一次():
 def test_减仓政策的字面值():
     """REDUCE 的字符串就是引擎里那个 `plan.action == "REDUCE"`，不许悄悄改。"""
     assert REDUCE == "REDUCE"
+
+
+# -------------------------------- 减仓预算用完后必须让路（11-30 事故第二层）
+def _squeezed(stop=98.8, liq=99.0, avg=100.0):
+    """结构性缓冲 0.833 < 2.5（P0-b 会想减仓），但 liq_buffer 0.833 ≥ 0.5
+    （不会先撞上 P0-a 紧急离场）。"""
+    return GuardPosition(symbol="BTCUSDT", direction="long", avg_entry=avg,
+                         qty=5.0 / abs(avg - stop), stop_price=stop,
+                         liq_price=liq, initial_risk=5.0)
+
+
+def test_没有减仓额度时P0仍然减仓():
+    """修复不许改变原有的放行：第一次仍要给 REDUCE。"""
+    assert decide(_squeezed(), 100.0, CFG).action == REDUCE
+
+
+def test_额度用完后不许再给REDUCE而且要往下判():
+    d = decide(_squeezed(), 100.0, CFG, reduce_used=True)
+    assert d.action != REDUCE
+    assert d.action == HOLD, "没有别的条件成立时应落到 P5 继续持有"
+
+
+def test_额度用完后P2抢购高潮终于能被判到():
+    """★ 用户问的就是这个：我早有抢购高潮策略，为啥没生效。
+
+    P2 在 `decide()` 里排在 P0 之后，而 P0-b 在 69× 下每轮都 return ——
+    所以 P2 一次都没被执行过。额度用完后必须继续往下判。
+    """
+    d = decide(_squeezed(), 100.0, CFG,
+               kline=FakeKline(intent="exhaustion"), reduce_used=True)
+    assert d.action == EXIT_STRUCTURE
+    assert "衰竭" in d.reason
+
+
+def test_额度用完后保本棘轮终于能被判到():
+    """浮盈 1R 时棘轮要把止损抬到保本 —— 以前被 P0 短路，一次都没执行。"""
+    p = _squeezed()
+    px = 100.0 + 1.0 * (p.initial_risk / p.qty)      # 恰好 1R
+    assert decide(p, px, CFG).action == REDUCE        # 没额度：P0 抢先
+    d = decide(p, px, CFG, reduce_used=True)
+    assert d.action == MOVE_STOP
+    assert d.new_stop > p.avg_entry                   # 抬到保本（含手续费）
+
+
+def test_额度用完后分批止盈终于能被判到():
+    p = _squeezed()
+    px = 100.0 + 2.0 * (p.initial_risk / p.qty)      # 2R，达 target_1_R
+    d = decide(p, px, CFG, reduce_used=True)
+    assert d.action == PARTIAL_TP
+    assert d.close_qty == pytest.approx(p.qty / 2.0)

@@ -4011,11 +4011,9 @@ class DecisionEngine:
         from .exit_executor import HOLD as _EX_HOLD
         from .exit_executor import describe as _ex_describe
         from .exit_executor import plan_exit as _plan_exit
-        from .position_guard import GuardDecision as _PGDecision
         from .position_guard import HOLD as _PG_HOLD
         from .position_guard import REDUCE as _PG_REDUCE
         from .position_guard import decide as _pg_decide
-        from .position_guard import should_skip_reduce as _pg_should_skip_reduce
         from .position_guard import trail_tp as _pg_trail_tp
 
         # ---- 只取「接管之后」的已收盘 15m K 线 ----
@@ -4060,7 +4058,12 @@ class DecisionEngine:
             kline = None
 
         cfg = self._guard_config_for_observe()
-        decision = _pg_decide(gp, float(price), cfg, kline=kline)
+        # ★ 11-30：把「减仓预算」交给守卫，而不是在判完之后把 REDUCE 改写成 HOLD。
+        #   改写成 HOLD 会让 P1/P2/P3/棘轮/P4 永远不可达（P0 在它们前面 return），
+        #   用户说的「抢购高潮/分批止盈/保本棘轮为啥没生效」正是这个原因。
+        #   传 reduce_used=True 之后守卫会**跳过 P0-b 继续往下判**。
+        decision = _pg_decide(gp, float(price), cfg, kline=kline,
+                              reduce_used=_reduce_done)
 
         # ---- 11-30 事故修复 ①：动手之前必须看**新鲜**的爆仓价 ----
         #   事故现场：一笔 0.060 BTC 的手工单，19 秒内被判 4 次「缓冲 0.64 倍
@@ -4073,27 +4076,16 @@ class DecisionEngine:
                 pos, price, force_liq=True)
             if _gp_fresh is not None:
                 gp = _gp_fresh
-                decision = _pg_decide(gp, float(price), cfg, kline=kline)
-
-        # ---- 11-30 事故修复 ②：一次接管只减一次 ----
-        #   减仓改的是「持仓数量」，改不了「入场到爆仓的距离」：
-        #   交易所按比例同步释放逐仓保证金，爆仓价跟着按比例走，比值不动
-        #   （`_reduce_fraction_for_buffer` 的推导前提因此不成立，见该函数）。
-        #   所以第二次减仓注定算出同一个比例 —— 那不是修复，是重复扣款。
-        if _pg_should_skip_reduce(decision.action, _reduce_done):
+                decision = _pg_decide(gp, float(price), cfg, kline=kline,
+                                      reduce_used=_reduce_done)
             if _reduce_key not in self._adopted_reduce_logged:
                 self._adopted_reduce_logged.add(_reduce_key)
                 logger.warning(
-                    "[接管] 拒绝重复减仓（本仓已减过一次，减仓不改爆仓距离）：%s",
+                    "[接管] 保命减仓（本仓仅此一次，之后不再减仓）：%s",
                     decision.reason)
                 self.db.log_risk(
-                    "adopted_reduce_skipped",
-                    "接管仓已减仓一次，拒绝重复减仓：%s" % decision.reason)
-            decision = _PGDecision(
-                _PG_HOLD,
-                "本仓已减仓一次且结构性缓冲未因减仓改善（减仓只改数量、"
-                "不改爆仓距离），拒绝重复减仓；原判：%s" % decision.reason,
-                decision.metrics)
+                    "adopted_reduce_used",
+                    "接管仓动用唯一一次减仓额度：%s" % decision.reason)
 
         # ---- 11-30 事故修复 ③：接管仓的 MFE 回撤止盈 ----
         #   `_guard_position_for_adopted()` 把 `target_price` 设成 None

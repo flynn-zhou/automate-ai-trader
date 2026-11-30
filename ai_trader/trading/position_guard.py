@@ -340,8 +340,24 @@ def trail_tp(pos: GuardPosition, price: float, peak_price: float,
 
 # --------------------------------------------------------------------- 决策主体
 def decide(pos: GuardPosition, price: float, cfg: GuardConfig,
-           kline: Optional[Any] = None) -> GuardDecision:
-    """对当前持仓做出一个决定。优先级 P0 -> P5，命中即返回。"""
+           kline: Optional[Any] = None,
+           reduce_used: bool = False) -> GuardDecision:
+    """对当前持仓做出一个决定。优先级 P0 -> P5，命中即返回。
+
+    Args:
+        reduce_used: 本仓是否已经用掉「保命减仓」的额度（一次接管只许减一次）。
+
+    ★★ `reduce_used` 不是"减仓开关"，是**让路开关**（2026-11-30 事故）。
+
+       事故现场：账户实际杠杆 69×，爆仓距离约 1.03%，而接管止损放在 1.6182%
+       —— 止损位在爆仓价外面，`structural_buffer()` 恒为 0.64 < 2.50。
+       于是 P0-b 在**每一轮**都命中并 `return`，而 P1/P2/P3/棘轮/P4 全在它
+       后面 —— 用户说「我早就有抢购高潮、分批止盈、保本棘轮这些策略，
+       为啥没生效」，答案是**它们一次都没被执行过**，被 P0 短路了。
+
+       所以预算用完之后必须**继续往下判**，而不是"拒绝减仓然后什么都不做"：
+       把 P0-b 跳过，让 P2（衰竭/派发）、P3（分批止盈）、棘轮、P4 重新可达。
+    """
     m = _metrics(pos, price)
 
     if pos.state in (ST_FLAT, ST_CLOSING):
@@ -361,7 +377,10 @@ def decide(pos: GuardPosition, price: float, cfg: GuardConfig,
             "P0 紧急：距爆仓仅 %.2f 个止损宽度 -> 立即全部离场" % buffer_now, m)
 
     # P0-b 结构性缓冲被压薄（加仓过多 / 保证金被抽走）-> 减仓修复
-    if not past_stop and pos.structural_buffer() < cfg.safety_multiple:
+    #   ★ 额度用完后**跳过这一条继续往下判**（见 decide 的 docstring）：
+    #     不许变成"拒绝减仓 → 返回 HOLD"，那等于用一次拒绝换掉后面所有规则。
+    if (not past_stop and not should_skip_reduce(REDUCE, reduce_used)
+            and pos.structural_buffer() < cfg.safety_multiple):
         f = _reduce_fraction_for_buffer(pos, cfg.safety_multiple)
         if f >= 1.0:
             return GuardDecision(

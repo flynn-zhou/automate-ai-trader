@@ -80,6 +80,11 @@ from .policy import (  # noqa: E402  （放在常量区，与上面的说明成�
     SAFETY_MULTIPLE as POLICY_SAFETY_MULTIPLE,
 )
 
+#: `policy` 模块本身（用于启动时打一行当前口径）。
+#: 用模块名而不是逐个 import：`describe()` 是整体描述，
+#: 将来加口径不必回来改 import 列表（少一处要记得改的地方）。
+from . import policy as _POLICY  # noqa: E402
+
 #: 挂单策略**自己开的**仓的 `open_reason`。
 #:
 #: 它与 `trade_db.ADOPT_REASON`（`实盘对账接管`，用户手工仓）互斥，
@@ -571,6 +576,17 @@ class DecisionEngine:
                  pending_dry_run=None, pending_kbar=None,
                  pending_source=None):
         self.cfg = cfg
+        # ★ 2026-11-30（INV-2）：把当前生效的**信号口径**打一行到日志。
+        #
+        #   为什么必须打：这些值（尖峰 600 点 / 爆仓缓冲 2.5 倍 / 分批 0 次）
+        #   以前散落在三个文件里各有一份定义，事后看日志**判断不出**跑的是
+        #   哪一套 —— 而「配置改了、行为没变」这类静默正是靠这一行才可查。
+        #
+        #   ★ 注意这不是「写了个 describe() 就算完」：
+        #     `policy.describe()` 若没人调用，就是又一个「写好但零调用」的
+        #     死代码 —— 正是本模块要消灭的那类缺陷。所以接在这里，
+        #     每进程启动一次，`grep 信号口径` 就能看到当前口径。
+        logger.info("[引擎] %s", _POLICY.describe())
         # 4 个仓位参数（本金/风险%/杠杆/保证金上限）的唯一来源是 Web 配置库。
         # 不传就当没有：宁可按"参数缺失"拒绝开仓，也不按硬编码默认值下单。
         self.settings = settings

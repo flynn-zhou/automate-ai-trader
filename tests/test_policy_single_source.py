@@ -258,6 +258,31 @@ def test_启动描述里带上关键口径():
     assert "600" in text and "2.5" in text and "34%" in text
 
 
+def test_引擎启动时必须真的打出这一行():
+    """★ 反证：`describe()` 存在但没人调用 = 又一个「写好但零调用」的死代码。
+
+    这正是本模块要消灭的那类缺陷（本项目已有先例：`_guard_r_known`
+    只赋值从不输出，文档却说"日志里能看出这是占位"）。
+    所以断言的不是「describe 能返回字符串」，而是「引擎构造时会把它打出来」。
+    """
+    import inspect
+
+    import ai_trader.trading.engine as E
+
+    src = inspect.getsource(E.DecisionEngine.__init__)
+    assert "describe()" in src, (
+        "引擎启动时没有输出当前口径 —— 事后无法判断跑的是哪一套")
+    assert "_POLICY" in src, "启动日志没有引用 policy 模块"
+
+
+def test_口径描述覆盖每个口径值():
+    """`describe()` 漏了某一项，那一项在日志里就是隐形的。"""
+    text = policy.describe()
+    assert "%.0f" % policy.SURGE_AMPLITUDE_PTS in text
+    assert "%.1f" % policy.SAFETY_MULTIPLE in text
+    assert "%.0f%%" % (policy.TRAIL_GIVEBACK * 100) in text
+
+
 # ------------------------------------------------- 派发形态的爆炸半径
 def test_分段止盈关闭会连带关闭派发形态减半():
     """★ 这是一个**当前生产就存在**的口径撞车，钉住它以免重复排查。

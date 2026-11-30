@@ -88,6 +88,23 @@ MUTATIONS = [
         "I1 不再报「系统侧止损被写回」→ 裁决 C 被推翻时无人知晓",
         "tests/test_invariant_incident_replay.py",
     ),
+    (
+        "下游_sanitize_失效",
+        "ai_trader/trading/engine.py",
+        "        d = _sanitize_nonfinite(d)\n",
+        "        pass\n",
+        "决策入库前不再洗非有限浮点 → inf 被 json.dumps 写成 Infinity，"
+        "前端 JSON.parse 抛异常、看板白屏（服务端测试看不见）",
+        "tests/test_no_stop_sentinel.py",
+    ),
+    (
+        "启动_不打印口径",
+        "ai_trader/trading/engine.py",
+        '        logger.info("[引擎] %s", _POLICY.describe())\n',
+        "        pass\n",
+        "启动不再打出当前口径 → 「配置改了、行为没变」这类静默事后无法追查",
+        "tests/test_policy_single_source.py",
+    ),
 ]
 
 

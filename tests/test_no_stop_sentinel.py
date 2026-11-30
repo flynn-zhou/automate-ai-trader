@@ -203,3 +203,69 @@ def test_做空方向同样成立():
     with pytest.raises(NoStopError):
         short.d_stop()
     assert short.structural_buffer() == float("inf")
+
+
+# ------------------------------- 下游：inf 不许流进「决策入库」的 JSON
+def test_sanitize把非有限浮点换成None():
+    """`json.dumps(float('inf'))` 产出 `Infinity` —— **不是合法 JSON**。
+
+    Python 自己读得回来，所以服务端测试看不见这个缺陷；
+    但 JS 的 `JSON.parse` 会直接抛，前端看板读到那一行就白屏。
+    """
+    import json
+
+    from ai_trader.trading.engine import _sanitize_nonfinite
+
+    dirty = {"a": float("inf"), "b": float("-inf"), "c": float("nan"),
+             "d": 1.5, "e": {"f": float("inf")},
+             "g": [float("inf"), 2]}
+    clean = _sanitize_nonfinite(dirty)
+    text = json.dumps(clean)
+    assert "Infinity" not in text and "NaN" not in text
+    assert clean == {"a": None, "b": None, "c": None, "d": 1.5,
+                     "e": {"f": None}, "g": [None, 2]}
+    # 不许修改调用方的对象（否则调用方看到的是被悄悄洗过的数据）
+    assert dirty["a"] == float("inf")
+
+
+def test_无止损仓的缓冲值确实会被洗干净():
+    """★ 真实可达路径：无止损的接管仓用轨迹止盈离场时，
+    `risk_info={"buffer": gp.structural_buffer()}` 拿到 inf。"""
+    import json
+
+    from ai_trader.trading.engine import _sanitize_nonfinite
+
+    pos = _no_stop()
+    payload = {"qty": pos.qty, "entry": pos.avg_entry,
+               "stop": pos.stop_price, "liq": pos.liq_price,
+               "buffer": pos.structural_buffer()}
+    assert payload["buffer"] == float("inf")     # 前提：确实是 inf
+    text = json.dumps(_sanitize_nonfinite(payload))
+    assert "Infinity" not in text
+    assert json.loads(text)["buffer"] is None
+
+
+def test_sanitize对自引用结构不炸():
+    """防御性：脏数据可能有环，宁可不洗也不能把主循环带走。"""
+    from ai_trader.trading.engine import _sanitize_nonfinite
+
+    a = {"x": float("inf")}
+    a["self"] = a
+    got = _sanitize_nonfinite(a)          # 不抛即通过
+    assert isinstance(got, dict)
+
+
+def test_sanitize确实接在决策入库口上():
+    """★ 只测「helper 正确」不证明它被调用 —— 那正是本项目的老坑
+    （函数写好了、零调用，而测试全绿）。
+
+    所以这里断言的是**接线**：`_log_decision` 里必须真的调用了它。
+    变异体 `下游_sanitize_失效` 把这一行改成 pass，本条会红。
+    """
+    import inspect
+
+    import ai_trader.trading.engine as E
+
+    src = inspect.getsource(E.DecisionEngine._log_decision)
+    assert "_sanitize_nonfinite(d)" in src, (
+        "决策入库前没有洗非有限浮点 —— inf 会变成非法 JSON 的 Infinity")

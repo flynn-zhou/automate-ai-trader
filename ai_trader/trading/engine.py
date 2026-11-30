@@ -85,6 +85,41 @@ from .policy import (  # noqa: E402  （放在常量区，与上面的说明成�
 #: 将来加口径不必回来改 import 列表（少一处要记得改的地方）。
 from . import policy as _POLICY  # noqa: E402
 
+
+def _sanitize_nonfinite(obj, _depth: int = 0):
+    """把 dict/list 里的 `inf` / `-inf` / `NaN` 换成 None（只读，返回新结构）。
+
+    ★ 为什么需要它（2026-11-30 下游核查）：
+
+      `trade_db.log_decision()` 用 `json.dumps` 落库。Python 的 json 默认
+      把 `float("inf")` 写成 `Infinity`、`float("nan")` 写成 `NaN` ——
+      两者都**不是合法 JSON**。Python 自己读得回来（`json.loads` 接受它们），
+      所以这个缺陷在服务端测试里**看不见**；但 JS 的 `JSON.parse` 会直接抛，
+      前端看板读到那一行就白屏。
+
+      触发路径是真实存在的：无止损的接管仓用轨迹止盈离场时，
+      `structural_buffer()` 返回 `inf`（没有分母）。
+
+    ★ 为什么在入库口做，而不是在每个赋值点做：
+      几何量可能从任何一处溢出，逐个调用点加 sanitize 就是又一次
+      「每处都记得改」——那正是本项目反复出现的缺陷形状。
+      入库口是唯一收口处。
+
+    Args:
+        obj: 任意可 JSON 化的结构。函数不改原对象（避免调用方看到被改的数据）。
+    """
+    if _depth > 12:                       # 防自引用：宁可不洗，也不炸
+        return obj
+    if isinstance(obj, float):
+        if obj != obj or obj in (float("inf"), float("-inf")):
+            return None
+        return obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_nonfinite(v, _depth + 1) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_nonfinite(v, _depth + 1) for v in obj]
+    return obj
+
 #: 挂单策略**自己开的**仓的 `open_reason`。
 #:
 #: 它与 `trade_db.ADOPT_REASON`（`实盘对账接管`，用户手工仓）互斥，
@@ -9174,6 +9209,20 @@ class DecisionEngine:
              "action": action, "reason": (signal_reason + " | " if signal_reason else "") + reason,
              "gates": gates, "features": features, "risk": risk_info,
              "equity": round(equity, 4)}
+        # ★★ 2026-11-30（INV-2 下游核查）：入库前把**非有限浮点**换成 None。
+        #
+        #   起因是一次真实的可达路径：无止损的接管仓用轨迹止盈离场时，
+        #   `risk_info={"buffer": gp.structural_buffer()}` 现在返回 `inf`
+        #   （「距爆仓还有几个止损宽度」在没有止损时没有分母）——
+        #   而 `trade_db` 用 `json.dumps` 落库，Python 会把它写成
+        #   `Infinity`：**不是合法 JSON**，JS 的 `JSON.parse` 直接抛异常，
+        #   前端看板读这一行就会白屏。
+        #
+        #   为什么修在这里而不是修 L4493 那一行：`inf` / `NaN` 可能从
+        #   任何一处几何量冒出来，逐个调用点加 sanitize 就是又一次
+        #   「每处都记得改」——那正是本项目反复出现的缺陷形状。
+        #   入库口是**唯一**的收口处，在这里拦一次就够。
+        d = _sanitize_nonfinite(d)
         self.last_decision = d
         self.db.log_decision(d)
         if action.startswith("open") or action in ("close", "reduce"):

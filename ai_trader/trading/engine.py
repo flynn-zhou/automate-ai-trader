@@ -4221,7 +4221,13 @@ class DecisionEngine:
         #   两边同时想动手必然漂移。
         if decision.action == _PG_HOLD:
             _peak = float(pos.get("best") or 0.0)
-            _tp_hit, _tp_why = _pg_trail_tp(gp, float(price), _peak)
+            # ★ 2026-11-30 用户裁决：轨迹止盈与「5m 单根 600 点尖峰」同一把尺子。
+            #   以前用固定 0.4%（≈238 点）启用，会在 600 点之前就把仓平掉 ——
+            #   用户定的口径被一个内部常数覆盖（实测峰值 305 点即被平）。
+            #   现在门槛取配置里的尖峰点数，改一次两边都跟着变。
+            _tp_hit, _tp_why = _pg_trail_tp(
+                gp, float(price), _peak,
+                activate_pts=getattr(self.tcfg, "surge_amplitude_pts", None))
             if _tp_hit:
                 logger.info("[接管] %s", _tp_why)
                 await self._adopted_close(qty, side, entry, _tp_why)

@@ -404,6 +404,41 @@ def test_回撤止盈未到启用阈值不动作():
     assert hit is False and why == ""
 
 
+def test_回撤止盈启用门槛改用点数后不再抢跑600点():
+    """★ 2026-11-30 用户裁决：轨迹止盈必须与「5m 单根 600 点尖峰」同一把尺子。
+
+    事故形状（实盘 20:53 那笔）：轨迹用固定 0.4%（≈238 点）启用，
+    峰值只到 305 点、回吐 34% 就平掉了仓 —— 而用户定的 600 点规则
+    需要峰值到 600 点，**根本没机会生效**。用户的口径被一个内部常数覆盖。
+
+    钉住三件事：
+      · 峰值 305 点、回吐 40% → **不动作**（以前会平）；
+      · 峰值 650 点、回吐 40% → 平（过了门槛就该保护利润）；
+      · 峰值 650 点、回吐 10% → 不动作（回吐不够）。
+    """
+    p = long_pos()                                   # 入场 100
+    # 峰值 +305 点（按 100 入场即 +3.05 点 → 这里用点数换算成价格）
+    peak = 100.0 + 305.0 / 60000.0 * 100        # 以「点」为 600 的同一标尺
+    # 直接用一个贴近实盘的场景：入场 59587、峰值 +305 点、回吐 40%
+    q = GuardPosition(symbol="BTCUSDT", direction="long", avg_entry=59587.0,
+                      qty=0.001, stop_price=0.0, liq_price=54000.0,
+                      initial_risk=1.0)
+    hit_low, _ = trail_tp(q, 59587.0 + 305 * 0.6, 59587.0 + 305,
+                          activate_pts=600.0)
+    assert hit_low is False, (
+        "峰值只有 305 点就被轨迹止盈平掉了 —— 抢在了用户定的 600 点前面")
+    hit_hi, why = trail_tp(q, 59587.0 + 650 * 0.6, 59587.0 + 650,
+                           activate_pts=600.0)
+    assert hit_hi is True and "回撤止盈" in why
+    hit_hold, _ = trail_tp(q, 59587.0 + 650 * 0.9, 59587.0 + 650,
+                           activate_pts=600.0)
+    assert hit_hold is False, "回吐只有 10%，不该平"
+    # 点口径优先于百分比口径（避免两个口径同时生效导致漂移）
+    hit_pct_ignored, _ = trail_tp(q, 59587.0 + 305 * 0.6, 59587.0 + 305,
+                                  activate_pct=0.4, activate_pts=600.0)
+    assert hit_pct_ignored is False, "传了 activate_pts 就不许再按百分比启用"
+
+
 def test_回撤止盈回吐够多就平():
     p = long_pos()
     # 峰值 +2%，现价 +1.3% → 回吐 (2−1.3)/2 = 35% ≥ 34%

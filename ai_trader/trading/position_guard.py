@@ -385,20 +385,27 @@ TRAIL_GIVEBACK = 0.34       # 从峰值回吐掉峰值的这个比例就平（1/
 
 
 def trail_tp(pos: GuardPosition, price: float, peak_price: float,
-             activate_pct: float = TRAIL_ACTIVATE_PCT,
-             giveback: float = TRAIL_GIVEBACK):
+             activate_pct: float = None,
+             giveback: float = TRAIL_GIVEBACK,
+             activate_pts: float = None):
     """MFE 回撤止盈（接管仓专用，不依赖 R）。返回 ``(should_exit, reason)``。
 
     Args:
         pos: 守卫眼里的持仓（只用 `avg_entry` / `sign`）。
         price: 当前价。
         peak_price: 持仓期间的最有利价（引擎侧 `pos["best"]`）。
-        activate_pct: 峰值浮盈达到入场价的百分之几才启用。
+        activate_pct: 峰值浮盈达到入场价的百分之几才启用（显式百分比口径）。
         giveback: 从峰值回吐掉峰值的比例，达到即平。
+        activate_pts: 峰值浮盈达到多少**点**才启用。
+            ★ 2026-11-30 用户裁决：轨迹止盈必须与「5m 单根 600 点尖峰」
+              **同一把尺子**，否则它会抢在用户定下的 600 点前面。
+              实测事故：轨迹用 0.4%（≈238 点）启用，峰值只到 305 点就平仓，
+              600 点的规则根本没机会生效 —— 用户定的口径被一个内部常数覆盖了。
+              传了这个参数就用它（点），否则退回 `activate_pct`。
 
     ★ 三条判据写死，都是为了不让它去管不该管的事：
       1. 峰值必须**已经有浮盈**（≤0 直接弃权）—— 否则回吐判据没有分母；
-      2. 峰值浮盈没到 `activate_pct` 不启用 —— 不把入场后的正常抖动当止盈；
+      2. 峰值浮盈没到启用门槛不启用 —— 不把入场后的正常抖动当止盈；
       3. 只判「回吐已经赚到的部分」，绝不碰入场价以下的亏损侧 ——
          亏损侧归止损 / 守卫 P1，两边互相接管必然出现「止盈单当成止损用」。
     """
@@ -410,15 +417,25 @@ def trail_tp(pos: GuardPosition, price: float, peak_price: float,
     peak_fav = sign * (float(peak_price) - pos.avg_entry)
     if peak_fav <= 0:
         return False, ""
-    peak_pct = peak_fav / pos.avg_entry * 100.0
-    if peak_pct < float(activate_pct):
-        return False, ""
+    if activate_pts is not None and float(activate_pts) > 0:
+        # 点口径：与尖峰止盈同一把尺子（用户裁决 2026-11-30）
+        if peak_fav < float(activate_pts):
+            return False, ""
+    else:
+        # 没给点口径就退回百分比口径；`activate_pct=None` 时用模块默认值
+        _ap = (TRAIL_ACTIVATE_PCT if activate_pct is None
+               else float(activate_pct))
+        peak_pct = peak_fav / pos.avg_entry * 100.0
+        if peak_pct < _ap:
+            return False, ""
     giveback = min(1.0, max(0.0, float(giveback)))
     if giveback <= 0:
         return False, ""
     cur_fav = sign * (float(price) - pos.avg_entry)
     given_back = (peak_fav - cur_fav) / peak_fav
     if given_back >= giveback:
+        # 峰值百分比只用于描述（点口径时它没有被赋值，必须在这里现算）
+        peak_pct = peak_fav / pos.avg_entry * 100.0
         return True, (
             "MFE 回撤止盈：峰值浮盈 %.3f%%（%.2f）已回吐 %.1f%%，"
             "剩 %.3f%%，达阈值 %.0f%% → 平掉"

@@ -1,0 +1,215 @@
+# -*- coding: utf-8 -*-
+"""变异测试门禁：证明「删掉这行，测试还能全绿」的地方不存在。
+
+## 为什么必须做这一步
+
+「测试全绿」本身**不证明测试有用**。本项目已经踩过一次并且写进了记忆：
+反包形态用严格不等号判定实体包含，「今开 == 前收」这种最常见的形态永远
+匹配不上，而测试全绿。变异测试是唯一能发现「这行代码/这条断言其实是空转」
+的手段 —— 把实现故意改坏，看测试会不会红。
+
+## 纪律（沿用本仓库 mut_* 的历史口径，每一条都有事故背书）
+
+1. **rc=1 且看得到断言失败行（`E   ` 开头）才算抓住。**
+   退出码非 0 本身不算证据 —— 桩的 `AttributeError`、`ImportError`
+   都会让 pytest 返回 1，但那是测试自己崩了，不是它抓住了 bug。
+2. **rc=2/3/4 无效**（收集失败/语法错误/内部错误）—— 测试根本没跑起来。
+3. **每轮必须清 `__pycache__`**：本仓库踩过「源码写 A、字节码跑 B」，
+   缓存陈旧时「变异存活」的结论是假的。
+4. **变异必须打在关键的那一行**，不许打无关紧要的格式改动（那种存活是应该的）。
+
+## 用法
+
+    python tools/diag_mutation_gate.py                  # 跑默认目标
+    python tools/diag_mutation_gate.py --target <测试文件>
+    python tools/diag_mutation_gate.py -v               # 打印每个变异的输出尾
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+#: 一个变异 = (名字, 文件, 原文, 替换为, 说明)
+#:
+#: ★ 全部针对 2026-11-30 修掉的那批缺陷。每一条都是「删掉它测试仍然全绿」
+#:   就会被判定为存活 —— 也就是那行代码其实没人守。
+MUTATIONS = [
+    (
+        "裁决C_清零_删除",
+        "ai_trader/trading/engine.py",
+        '        if stop > 0:\n            pos["stop"] = 0.0\n',
+        '        if False:\n            pos["stop"] = 0.0\n',
+        "`_sync_adopted_stop_order` 不再清零接管仓的系统侧止损 → "
+        "重启恢复的旧 stop 会被重新采纳，裁决 C 静默失效",
+        "tests/test_adopted_stop_order.py",
+    ),
+    (
+        "桥接_不写user_stop",
+        "ai_trader/trading/engine.py",
+        '                    slot["user_stop"] = real\n',
+        '                    pass\n',
+        "止损桥接不再登记用户真实止损 → 1R 退回爆仓预算，止盈判定失真",
+        "tests/test_adopted_stop_order.py",
+    ),
+    (
+        "守卫_回撤止盈_门槛失效",
+        "ai_trader/trading/position_guard.py",
+        "        if peak_fav < float(activate_pts):\n            return False, \"\"\n",
+        "        if False:\n            return False, \"\"\n",
+        "轨迹止盈的 600 点启用门槛被绕过 → 又会抢在用户口径前面平仓",
+        "tests/test_position_guard.py",
+    ),
+    (
+        "哨兵_d_stop_不抛",
+        "ai_trader/trading/position_guard.py",
+        "        if not self.has_stop:\n            raise NoStopError(\n",
+        "        if False:\n            raise NoStopError(\n",
+        "无止损时 d_stop 不再抛异常 → 「没有止损」又被算成入场价，P1 会强平",
+        "tests/test_no_stop_sentinel.py",
+    ),
+    (
+        "哨兵_metrics_不降级",
+        "ai_trader/trading/position_guard.py",
+        "    if not pos.has_stop:\n        return {\n            \"price\": price,",
+        "    if False:\n        return {\n            \"price\": price,",
+        "_metrics 在无止损时不再降级 → 每个 tick 崩一次，止盈链整体失效",
+        "tests/test_no_stop_sentinel.py",
+    ),
+    (
+        "不变量_I1_失效",
+        "ai_trader/trading/invariants.py",
+        "    if stop <= 0:\n        return []\n    return [Violation(\n        \"I1\"",
+        "    if stop <= 0:\n        return []\n    return [] and [Violation(\n        \"I1\"",
+        "I1 不再报「系统侧止损被写回」→ 裁决 C 被推翻时无人知晓",
+        "tests/test_invariant_incident_replay.py",
+    ),
+]
+
+
+def _purge_pycache():
+    """★ 必须清：源码写 A、字节码跑 B 会让「存活」的结论是假的。"""
+    for dirpath, dirnames, _ in os.walk(ROOT):
+        if os.path.basename(dirpath) in (".git", "node_modules", ".venv"):
+            dirnames[:] = []
+            continue
+        for d in list(dirnames):
+            if d == "__pycache__":
+                shutil.rmtree(os.path.join(dirpath, d), ignore_errors=True)
+                dirnames.remove(d)
+
+
+def _run_test(test_file: str):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [ROOT, env.get("PYTHONPATH", "")])
+    p = subprocess.run(
+        [sys.executable, "-m", "pytest", test_file,
+         "-q", "-p", "no:cacheprovider", "--tb=short", "-x"],
+        cwd=ROOT, env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace")
+    out = (p.stdout or "") + (p.stderr or "")
+    return p.returncode, out
+
+
+def _verdict(rc: int, out: str):
+    """按纪律判定：抓住 / 存活 / 无效。"""
+    if rc in (2, 3, 4):
+        return "无效", "pytest 自己没跑起来（rc=%d）" % rc
+    has_assert_line = any(
+        ln.startswith("E   ") or ln.startswith("E  ") or "AssertionError" in ln
+        for ln in out.splitlines())
+    if rc == 1 and has_assert_line:
+        return "抓住", "断言失败"
+    if rc == 1 and not has_assert_line:
+        return "无效", "rc=1 但没有断言失败行（多半是替身 AttributeError）"
+    if rc == 0:
+        return "存活", "测试仍然全绿 —— 这行代码没有测试在守"
+    return "无效", "未知 rc=%d" % rc
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", default="", help="只为这个测试文件跑全部变异")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+
+    # 先确认基线是绿的：基线不绿时所有「抓住」结论都不可信
+    print("=" * 78)
+    print("变异测试门禁")
+    print("=" * 78)
+    _purge_pycache()
+    targets = sorted({m[5] for m in MUTATIONS})
+    for t in targets:
+        rc, out = _run_test(t)
+        kind, why = _verdict(rc, out)
+        status = "✅ 基线绿" if rc == 0 else "❌ 基线不绿"
+        print("%-46s %s  (%s)" % (t, status, why if rc else "全部通过"))
+        if rc != 0:
+            print("    ⚠ 基线不绿时，「抓住」的结论不可信 —— 先修基线")
+            if args.verbose:
+                print(out[-1500:])
+            return 1
+
+    results = []
+    for name, path, old, new, why, test_file in MUTATIONS:
+        if args.target and args.target != test_file:
+            continue
+        full = os.path.join(ROOT, path)
+        with open(full, encoding="utf-8") as f:
+            src = f.read()
+        if old not in src:
+            results.append((name, "无效", "变异点找不到（代码已变），需更新本工具"))
+            print("%-34s %s  %s" % (name, "⚠ 无效", "变异点找不到"))
+            continue
+        if src.count(old) > 1:
+            results.append((name, "无效", "变异点出现 %d 次，无法唯一定位"
+                            % src.count(old)))
+            print("%-34s %s  %s" % (name, "⚠ 无效", "变异点不唯一"))
+            continue
+
+        backup = src
+        try:
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(src.replace(old, new, 1))
+            _purge_pycache()
+            rc, out = _run_test(test_file)
+            kind, detail = _verdict(rc, out)
+        finally:
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(backup)
+            _purge_pycache()
+
+        results.append((name, kind, detail))
+        mark = {"抓住": "✅ 抓住", "存活": "❌ 存活", "无效": "⚠ 无效"}[kind]
+        print("%-34s %s  %s" % (name, mark, detail))
+        print("%-34s    %s" % ("", why))
+        if args.verbose:
+            print("\n".join(out.splitlines()[-12:]))
+
+    print("-" * 78)
+    caught = [r for r in results if r[1] == "抓住"]
+    alive = [r for r in results if r[1] == "存活"]
+    invalid = [r for r in results if r[1] == "无效"]
+    print("抓住 %d / 存活 %d / 无效 %d（共 %d）"
+          % (len(caught), len(alive), len(invalid), len(results)))
+    if alive:
+        print("❌ 存活 = 这些代码没有测试在守：")
+        for name, _, detail in alive:
+            print("   · %s：%s" % (name, detail))
+        return 1
+    if invalid:
+        print("⚠ 无效结果不算通过：")
+        for name, _, detail in invalid:
+            print("   · %s：%s" % (name, detail))
+        return 1
+    print("✅ 全部变异都被抓住：删掉任一行，对应的测试立刻变红")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

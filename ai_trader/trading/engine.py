@@ -68,6 +68,18 @@ _UNSET_INV = object()
 #: 从而把一个配置问题伪装成 AttributeError。
 INVARIANT_EVERY_MS = 300_000
 
+#: ★ 2026-11-30（INV-2 口径单一载体）：引擎传给守卫的**部署裁决值**
+#: 全部来自 `policy.py`。以前它们是写在这里的字面量（0 / 0 / 2.5），
+#: 与 `GuardConfig` 默认值、`sizing.DEFAULT_SAFETY_MULTIPLE` 各成一份 ——
+#: 改任一份都会被另一份静默覆盖：配置改了、行为没变、不报错。
+#: 用别名而不是直接 `from .policy import MAX_ADDS as ...`：
+#: 让「这里用的是什么」在引擎里可搜可读（搜 POLICY_ 就能看全）。
+from .policy import (  # noqa: E402  （放在常量区，与上面的说明成组）
+    MAX_ADDS as POLICY_MAX_ADDS,
+    MAX_PARTIALS as POLICY_MAX_PARTIALS,
+    SAFETY_MULTIPLE as POLICY_SAFETY_MULTIPLE,
+)
+
 #: 挂单策略**自己开的**仓的 `open_reason`。
 #:
 #: 它与 `trade_db.ADOPT_REASON`（`实盘对账接管`，用户手工仓）互斥，
@@ -7677,9 +7689,14 @@ class DecisionEngine:
             self._guard_r_known = True
 
         return GuardConfig(risk_per_trade=risk_u,
-                           max_adds=0,          # 用户裁决：不加仓
-                           max_partials=0,      # 用户裁决：不分批止盈
-                           safety_multiple=2.5,
+                           # ★ 2026-11-30（INV-2 口径单一载体）：这三个值
+                           #   过去是写死在这里的字面量（0/0/2.5），
+                           #   而 `GuardConfig` 与 `sizing` 里各有一份默认值 ——
+                           #   改默认值会被这里的字面量静默覆盖。
+                           #   现在全部来自 `policy.py` 的唯一载体。
+                           max_adds=POLICY_MAX_ADDS,
+                           max_partials=POLICY_MAX_PARTIALS,
+                           safety_multiple=POLICY_SAFETY_MULTIPLE,
                            allow_new_risk=True)
 
     def _resolve_liq(self, side: str, entry: float):

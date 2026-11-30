@@ -22,6 +22,14 @@ import math
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
+from .policy import (
+    SAFETY_MULTIPLE,
+    SURGE_AMPLITUDE_PTS,
+    TARGET_1_R,
+    TRAIL_ACTIVATE_PCT,
+    TRAIL_GIVEBACK,
+)
+
 # 决策动作
 HOLD = "HOLD"
 REDUCE = "REDUCE"              # P0 保命减仓
@@ -37,15 +45,42 @@ ST_OPEN = "OPEN"
 ST_CLOSING = "CLOSING"
 
 
+class NoStopError(ValueError):
+    """本仓没有系统侧止损价，几何量无定义。
+
+    ★ 单独一个类型而不是 `ValueError`：调用方需要能**精确地**区分
+      「没有止损」与「参数非法」。前者是合法状态（裁决 C 之后人工仓就是
+      这样），只是不发问几何问题；后者是真 bug。
+      混成一个异常类型，就只能靠字符串匹配来决定要不要吞掉。
+    """
+
+
 @dataclass(frozen=True)
 class GuardConfig:
-    """守卫参数。前四项来自 Web 配置（§2），其余是行为常数。"""
+    """守卫参数。前四项来自 Web 配置（§2），其余是行为常数。
+
+    ★ 2026-11-30（INV-2 口径单一载体）：**风险类**默认值一律取自 `policy.py`。
+      以前 `safety_multiple` 的 2.5 在本文件、`sizing.DEFAULT_SAFETY_MULTIPLE`、
+      引擎 `_guard_config_for_observe()` 里各有**一份**定义，
+      改任一份都会被另一份静默覆盖 —— 配置改了、行为没变、不报错。
+
+    ★ 但 `max_adds` / `max_partials` 的默认值**故意不同步 policy**：
+      `policy.MAX_ADDS = 0 / MAX_PARTIALS = 0` 是**部署裁决**
+      （用户 11-24「不加仓、不分批止盈」），由引擎显式传入；
+      它不是这个 dataclass 的语义。反证过两个理由：
+        ① I5 的可达性探针用 `GuardConfig()` 验证 P3 存在 ——
+           若库默认值也是 0，探针永远打不到 PARTIAL_TP，
+           等于把「止盈分支可达」这条断言自己弄成恒假；
+        ② 回测/研究脚本常常不传这几个字段，库默认值归零会让它们
+           **静默失去**分批止盈 —— 又是一次「配置没变、行为变了」。
+      「部署裁决」与「库默认值」是两种东西，混成一个就会出现这类静默。
+    """
 
     risk_per_trade: float = 5.0        # R（U），来自 sizing.derive()
-    max_adds: int = 1                  # 加仓次数上限，0 = 禁止加仓
-    max_partials: int = 2              # 分批止盈次数上限（防同一仓位被连续密集切半）
-    safety_multiple: float = 2.5       # 爆仓缓冲要求：liq_buffer >= 此值
-    target_1_R: float = 2.0            # 第一目标（R 倍数），达到后分批止盈
+    max_adds: int = 1                  # 库默认：允许加仓 1 次（部署裁决由引擎传 0）
+    max_partials: int = 2              # 库默认：允许分批 2 次（部署裁决由引擎传 0）
+    safety_multiple: float = SAFETY_MULTIPLE   # 爆仓缓冲要求：liq_buffer >= 此值
+    target_1_R: float = TARGET_1_R      # 第一目标（R 倍数），达到后分批止盈
     fee_bps: float = 5.0               # 单边手续费（基点），用于算保本价
     allow_new_risk: bool = True        # 是否允许增加风险（时段闸门 + 非交易日）
 
@@ -84,9 +119,52 @@ class GuardPosition:
     def sign(self) -> int:
         return 1 if self.direction == "long" else -1
 
+    @property
+    def has_stop(self) -> bool:
+        """本仓是否有**系统侧**止损价。
+
+        ★ 2026-11-30（INV-2 哨兵值类型化）：这是「没有止损」的**唯一**判据。
+          在它出现之前，`stop_price == 0` 同时承担了两个互相矛盾的含义：
+
+            · 「没有止损」（裁决 C 之后人工仓的正常状态）
+            · 「止损价恰好是 0」（几何上不可能，但类型上合法）
+
+          于是 `d_stop() = sign*(avg_entry - 0) = 入场价`，
+          `remaining_to_stop() = 入场价 - 不利移动` 立刻 <= 0，
+          「没有止损」被读成「已经越过止损」→ P1 当场全场强平。
+          实测（入场 59587、真实爆仓 1.03%）：返回 EXIT_STOP、减仓 99.59%。
+
+          现在所有几何计算都必须先问 `has_stop`，不许再靠 `stop_price == 0`
+          这个隐式约定 —— 见 `d_stop()` 会直接抛 `NoStopError`。
+        """
+        return float(self.stop_price or 0.0) > 0
+
     # ---- 几何量（全部用 sign 归一化，做多做空共用一套公式）----
     def d_stop(self) -> float:
-        """入场到止损的距离（正数）。"""
+        """入场到止损的距离（正数）。
+
+        Raises:
+            NoStopError: 本仓没有系统侧止损价。
+
+        ★★ 为什么抛异常而不是返回「入场价」：
+
+          2026-11-30 那起事故里，`stop_price = 0` 让这里返回 `avg_entry`
+          （59587）—— 一个**看起来很正常的正数**。它一路流进
+          `remaining_to_stop()`、`structural_buffer()`、`initial_risk`，
+          每一处都算得出结果，没有一处报错，最后表现为
+          「系统把没有止损读成已经跌破止损，平掉了 99.6% 的仓」。
+
+          治本的办法不是让每个调用方自己记得判断 `stop_price > 0`
+          （那正是漏掉的地方），而是让**错误的值根本产生不出来**。
+          想拿几何量，就必须先证明自己有止损；没有就炸在这里。
+
+          描述性输出（`_metrics()`）例外：它捕获这个异常并写成 None，
+          因为「打一行日志」不该被「没有止损」阻止。
+        """
+        if not self.has_stop:
+            raise NoStopError(
+                "本仓没有系统侧止损价（stop_price=%r），d_stop 无定义"
+                % (self.stop_price,))
         return self.sign * (self.avg_entry - self.stop_price)
 
     def d_liq(self) -> float:
@@ -107,7 +185,15 @@ class GuardPosition:
         为什么不用「距爆仓 / 距止损」作分母：那个量在价格逼近止损时会虚高
         （分母趋零 -> 比值无穷大），越接近止损反而显示越安全，且在越过止损后
         直接失去定义。用固定的止损宽度做单位，含义稳定、可跨时刻比较。
+
+        ★ 没有止损时返回 inf（或 0）：这是**定义**而不是兜底 ——
+          「距爆仓还有几个止损宽度」在没有止损的世界里没有分母。
+          裁决 C 之下，无止损的人工仓本来就不该有 P0 保命动作
+          （没有风险线要守，止损由用户自己在交易所侧管理）。
         """
+        if not self.has_stop:
+            dist_liq = max(0.0, self.sign * (price - self.liq_price))
+            return float("inf") if dist_liq > 0 else 0.0
         d = self.d_stop()
         dist_liq = max(0.0, self.sign * (price - self.liq_price))
         if d <= 0:
@@ -120,7 +206,14 @@ class GuardPosition:
 
         这是真正的不变量。只有「加仓」或「保证金被抽走」会让它恶化，
         价格移动不会——价格移动到止损时，止损本来就会先触发。
+
+        ★ 没有止损时返回 inf：本仓不存在「止损先于爆仓触发」这条关系
+          （根本没有止损），所以「缓冲够不够」这个问题不成立。
+          返回 inf 让 P0-b 自然不命中 —— 与裁决 C「系统不管人工仓止损」
+          一致，而不是靠调用方记得先判断。
         """
+        if not self.has_stop:
+            return float("inf")
         d = self.d_stop()
         if d <= 0:
             # 止损在盈利侧：本仓已无亏损风险，爆仓无从谈起
@@ -200,6 +293,35 @@ def _scale_liq_for_qty(pos: GuardPosition, new_qty: float) -> float:
 
 
 def _metrics(pos: GuardPosition, price: float) -> dict:
+    """一份用于日志/决策记录的量。
+
+    ★ 2026-11-30（哨兵值类型化）：没有止损时，止损相关的量写 **None**，
+      而不是让 `d_stop()` 抛出把整条决策链带崩。
+
+      为什么描述必须降级而不是大声失败：`_metrics()` 在**每一次**
+      `decide()` 返回时都会被调用（包括 HOLD）。若它抛异常，
+      无止损的人工仓每个 tick 都会在 `_step_adopted_exit` 里炸一次，
+      被引擎的 try 兜住写成 error 日志 —— 于是「止盈判断」整条链失效。
+      该大声失败的是**计算**（`d_stop()`），不是**记录**。
+    """
+    if not pos.has_stop:
+        return {
+            "price": price,
+            "avg_entry": pos.avg_entry,
+            "qty": pos.qty,
+            "stop_price": pos.stop_price,
+            "liq_price": pos.liq_price,
+            # 无止损：几何量无定义，写 None 而不是编一个数
+            "d_stop": None,
+            "remaining_to_stop": None,
+            "risk_consumed_ratio": None,
+            "d_liq": round(pos.d_liq(), 6),
+            "liq_buffer": _finite_round(pos.liq_buffer(price)),
+            "structural_buffer": _finite_round(pos.structural_buffer()),
+            "profit_R": round(pos.profit_R(price), 4),
+            "profit_u": round(pos.profit_u(price), 4),
+            "state": pos.state,
+        }
     return {
         "price": price,
         "avg_entry": pos.avg_entry,
@@ -250,6 +372,10 @@ def _reduce_fraction_for_buffer(pos: GuardPosition, target: float) -> float:
        减仓两条都做不到。保留本函数只因为它仍是那个式子的正确解，
        调用方必须自己限制「只能减一次」。
     """
+    if not pos.has_stop:
+        # 没有止损就没有「缓冲不足」这回事，也就不存在「减多少能修复」
+        # （`reduce` 修的是 d_liq/target/d_stop 这个比值，分母不存在）
+        return 0.0
     d_stop = pos.d_stop()
     if d_stop <= 0:
         return 1.0
@@ -279,7 +405,11 @@ def should_skip_reduce(action: str, reduce_done: bool) -> bool:
 
 
 #: 5m 单根顺向振幅止盈的默认阈值（点）。用户 2026-11-30 口径。
-SURGE_AMPLITUDE_PTS = 600.0
+#:
+#: ★ 2026-11-30（INV-2）：值本身只在 `policy.SURGE_AMPLITUDE_PTS` 定义一次，
+#:   这里保留模块级别名只是为了不打断既有的
+#:   `from ai_trader.trading.position_guard import SURGE_AMPLITUDE_PTS`。
+#:   **不许在这里写数值** —— 两份定义就是两条真相（本轮修的就是这个）。
 
 
 def amplitude_tp(direction: str, bar_open: float, bar_high: float,
@@ -380,8 +510,9 @@ def surge_tp(feed: Any, direction: str, entry: float,
 #:   过早离场、在小行情里则永远不触发。
 #:
 #: ★ 这两个值是**默认值，尚未回测标定**。改它们等于改策略，必须配回测。
-TRAIL_ACTIVATE_PCT = 0.4    # 峰值浮盈 ≥ 入场价的这个百分比才启用（滤噪）
-TRAIL_GIVEBACK = 0.34       # 从峰值回吐掉峰值的这个比例就平（1/3）
+#: ★ 2026-11-30（INV-2）：数值只在 `policy.py` 定义一次，这里是别名。
+#:   生产路径的启用门槛**不是** `TRAIL_ACTIVATE_PCT`，而是与尖峰同源的
+#:   `SURGE_AMPLITUDE_PTS`（引擎显式传 `activate_pts`）—— 见 `trail_tp`。
 
 
 def trail_tp(pos: GuardPosition, price: float, peak_price: float,
@@ -488,7 +619,12 @@ def decide(pos: GuardPosition, price: float, cfg: GuardConfig,
     #   所以：没有止损价 → P0-a / P0-b / P1 / 棘轮 全部不参与，
     #         只跑止盈侧（P2 结构离场、P3 分批止盈）。棘轮也要关：
     #         MOVE_STOP 会把 stop 重新设成正数，等于系统又把止损管回去了。
-    _no_stop = float(getattr(pos, "stop_price", 0.0) or 0.0) <= 0
+    #
+    #   ★ 2026-11-30（哨兵值类型化）：判据改成 `pos.has_stop`。
+    #     以前这里自己写了一遍 `stop_price <= 0`，与 `_guard_position_for_adopted`
+    #     里的判断、与 `d_stop()` 的隐式语义各自为政 —— 三处判「有没有止损」，
+    #     改一处漏两处就又是那个老形状。现在只有 `has_stop` 一个判据。
+    _no_stop = not pos.has_stop
 
     buffer_now = pos.liq_buffer(price)
     past_stop = (not _no_stop) and pos.remaining_to_stop(price) <= 0
@@ -640,6 +776,10 @@ def _maybe_add(pos: GuardPosition, price: float, cfg: GuardConfig,
     """P4 加仓：浮盈 >= 0.5R + K线带量延续 + 还有次数 + 允许增加风险 + 加后总风险不变。"""
     if cfg.max_adds <= 0:
         return None
+    if not pos.has_stop:
+        # 加仓的整套推导（「加完总风险仍 <= R」）以「入场到止损的距离」为基础，
+        # 没有止损就没有基准，也不该往一个没有风险线的仓上加码。
+        return None
     if pos.adds_done >= cfg.max_adds:
         return None
     if not cfg.allow_new_risk:
@@ -686,7 +826,10 @@ def check_invariants(pos: GuardPosition, cfg: GuardConfig,
                    % (pos.stop_price, pos.liq_price))
     # 以下只在止损仍在亏损侧（d_stop>0）时有意义。
     # 止损抬到盈利侧是正常的止盈锁仓，不是错误。
-    if pos.d_stop() > 0:
+    # ★ 没有止损时这些断言都不成立（没有「止损相对爆仓」这条关系可查），
+    #   直接跳过 —— 但要注意这意味着**没有止损的仓在这里不受检查**，
+    #   那件事由 `invariants.py` 的 I1/I2 负责（它们专门盯裁决 C）。
+    if pos.has_stop and pos.d_stop() > 0:
         if pos.d_liq() < cfg.safety_multiple * pos.d_stop():
             bad.append("爆仓距离 %.6g < %.2f 倍止损距离 %.6g"
                        % (pos.d_liq(), cfg.safety_multiple, pos.d_stop()))

@@ -54,13 +54,20 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
+from .policy import SAFETY_MULTIPLE
+
 # 用户口径时区：北京时间 UTC+8（固定偏移，无夏令时，故不用 zoneinfo 依赖）
 BEIJING = timezone(timedelta(hours=8), "Asia/Shanghai")
 
 # 维持保证金率近似（BTC/ETH 小仓位一档）。生产应改为按交易所档位表读取。
 DEFAULT_MAINTENANCE_MARGIN_RATE = 0.005
 # 安全倍数：爆仓距离必须是止损距离的这么多倍，保证「止损永远先于爆仓触发」
-DEFAULT_SAFETY_MULTIPLE = 2.5
+#
+# ★ 2026-11-30（INV-2 口径单一载体）：改为引用 `policy.SAFETY_MULTIPLE`。
+#   改之前这个值有**三份**独立定义（这里、`GuardConfig.safety_multiple` 默认值、
+#   引擎 `_guard_config_for_observe()` 里的字面量 2.5）——
+#   改任意一份都会被另一份静默覆盖：配置改了、行为没变、不报错。
+DEFAULT_SAFETY_MULTIPLE = SAFETY_MULTIPLE
 
 #: 手数兜底：**每 100U 本金**对应的最小挂单手数（BTC）。
 #:

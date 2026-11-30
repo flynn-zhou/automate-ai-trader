@@ -9,6 +9,8 @@ from typing import List
 
 import yaml
 
+from .trading.policy import SURGE_AMPLITUDE_PTS, SURPRISE_PTS
+
 logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,10 +39,17 @@ class MarketCfg:
 
 
 #: ★ 惊喜K线阈值的字面量（点）。只能定义在这一处，其他地方引用它。
-DEFAULT_SURPRISE_PTS = 500.0
+#:
+#: ★ 2026-11-30（INV-2 口径单一载体）：真正的定义搬到了
+#:   `ai_trader/trading/policy.py`，这里只是**别名**。
+#:   理由：这两个值都是「用户裁决的口径」，而口径必须只有一份定义 ——
+#:   以前 500/600 在本文件、`position_guard`、`engine` 各有副本，
+#:   改一处不改另一处就出现「配置写了 600、实际按 500 判」的静默分歧。
+#:   保留别名是为了不打断既有的 `from ai_trader.config import DEFAULT_*` 调用方。
+DEFAULT_SURPRISE_PTS = SURPRISE_PTS
 #: 5m 单根顺向**振幅**止盈阈值（点）。用户 2026-11-30 定 600，
 #: 语义见 `TradingCfg.surge_amplitude_pts` 的注释（与 surprise_pts 不同判据）。
-DEFAULT_SURGE_AMPLITUDE_PTS = 600.0
+DEFAULT_SURGE_AMPLITUDE_PTS = SURGE_AMPLITUDE_PTS
 
 
 @dataclass

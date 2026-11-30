@@ -333,6 +333,25 @@ def test_代理透传其余方法(tmp_path):
     assert ge.inner is ex
 
 
+def test_代理不许改掉执行器身份(tmp_path):
+    """★★ 代理模式的经典陷阱：`isinstance(proxy, LiveExecutor)` 返回 False，
+    依赖它的功能被**静默关掉**（不是报错，是不生效）。
+
+    本仓库目前没有对执行器的 isinstance 判断（唯一一处出现在
+    `exchange/base.py` 的注释里），实际依赖的是 `ex.name`：
+    `engine.py` 里有 8 处 `self.ex.name` 决定 paper / live / spot 分支。
+    所以这里钉住「身份必须原样透传」——哪天有人加了 isinstance 判断，
+    这条至少能提醒他这里已经是代理了。
+    """
+    ex = _Ex()
+    ge = BoundaryExecutor(ex, _boundary(tmp_path))
+    assert ge.name == "fake", "代理改掉了执行器名 → paper/live 分支会走错"
+    assert ge.inner is ex
+    assert type(ge).__name__ == "BoundaryExecutor"
+    # 反向：代理**不是**原类型，所以新代码不许用 isinstance 判执行器
+    assert not isinstance(ge, _Ex)
+
+
 def test_未配置上限时引擎完全不包装执行器():
     """★ 默认不动生产行为：没配上限时 `self.ex` 就是原执行器本身。
 

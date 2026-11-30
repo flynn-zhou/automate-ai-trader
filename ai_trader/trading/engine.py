@@ -632,7 +632,41 @@ def _make_boundary_executor(executor, boundary, engine):
 
     from .boundary import BoundaryExecutor
 
-    return BoundaryExecutor(executor, boundary, log=_log, on_block=_on_block)
+    def _facts():
+        """把账户事实交给边界。**只读引擎已经算好的值，不另算一套。**
+
+        ★★ 当日基准权益必须与 `guard.py` **同源**（`guard_state.day_start_equity`）。
+           那张表已经做了重启恢复 —— `trade_db.py` 里有注释记录过这个教训：
+           「day_start_equity 为空时第一次 update() 会把当日基准设成当时权益，
+           于是『今天已经亏了 55%』重启后变成『今天亏 0%』」。
+           如果这里自己再记一个「今天从多少开始」，就是同一个口径两处计算 ——
+           正是 INV-2 修掉的形状。
+
+        ★ 名义金额用「持仓手数 × 当前价」而不是计划量：
+          上限要防的是**真实敞口**，不是「我以为要下多少」。
+        """
+        eq = float(getattr(engine, "_last_equity", 0.0) or 0.0)
+        day_start = 0.0
+        try:
+            st = getattr(getattr(engine, "guard", None), "st", None)
+            day_start = float(getattr(st, "day_start_equity", 0.0) or 0.0)
+        except Exception:
+            day_start = 0.0
+        notional = 0.0
+        try:
+            pos = getattr(engine, "pos", None) or {}
+            qty = abs(float(pos.get("qty") or 0.0))
+            px = float(getattr(engine, "_last_price", 0.0) or 0.0)
+            if px <= 0:
+                px = float(pos.get("entry") or 0.0)
+            notional = qty * px
+        except Exception:
+            notional = 0.0
+        return {"equity": eq, "day_start_equity": day_start,
+                "day_pnl": 0.0, "notional": notional}
+
+    return BoundaryExecutor(executor, boundary, log=_log, on_block=_on_block,
+                            facts=_facts)
 
 
 class DecisionEngine:

@@ -159,7 +159,15 @@ class Guard:
 
         self.feed_down_grace_ms = 30000
         self.stall_grace_ms = 30000
-        self.daily_loss_halt_pct = 50.0
+        # 当日亏损上限（%）。★ 2026-11-30（INV-3）改为引用 `policy.py` 的
+        # 唯一载体 —— 这个数以前在这里写死 50.0，而新的生产边界
+        # （`trading/boundary.py`）又要一个上限，同一个概念两处定义
+        # 正是 INV-2 修掉的缺陷形状。
+        #
+        # 用户 2026-11-30 口径：「单日亏损最大 60%」。
+        # ⚠ 这是一次**放宽**（50% -> 60%），不是收紧 —— 已写进提交说明。
+        from .trading.policy import MAX_DAILY_LOSS_PCT
+        self.daily_loss_halt_pct = MAX_DAILY_LOSS_PCT * 100.0
         # 峰值必须从库里恢复，不能只活在内存里。
         #
         # 这里曾经只在 update() 里累加，进程一重启峰值就归零，

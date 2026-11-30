@@ -148,6 +148,51 @@ MUTATIONS = [
         "名义金额上限不再生效 → 硬上限这条兜底形同虚设",
         "tests/test_boundary.py",
     ),
+    # ------------------------- 生产口径（用户裁决 50× / 60%）
+    (
+        "边界_百分比亏损失效",
+        "ai_trader/trading/boundary.py",
+        "                if loss_pct >= cap:\n",
+        "                if False:\n",
+        "当日亏损 60% 的判据失效 → 用户 11-30 裁决里最要紧的那条不再生效",
+        "tests/test_boundary_wiring.py",
+    ),
+    (
+        "边界_基准未知静默",
+        "ai_trader/trading/boundary.py",
+        "                if day_start_equity is None or float(day_start_equity) <= 0:\n",
+        "                if False:\n",
+        "当日基准未知时不再产出 daily_basis_unknown → "
+        "「亏损保护没在算」与「在算且没到线」在日志上无法区分（静默放行）",
+        "tests/test_boundary.py",
+    ),
+    (
+        "边界_名义不累加持仓",
+        "ai_trader/trading/boundary.py",
+        "            notional=held + this,\n",
+        "            notional=this,\n",
+        "名义上限只看本笔、不算已有敞口 → 已有 49× 时再加 6× 也能过 50×",
+        "tests/test_boundary_wiring.py",
+    ),
+    (
+        "边界_facts不接线",
+        "ai_trader/trading/engine.py",
+        "    return BoundaryExecutor(executor, boundary, log=_log, on_block=_on_block,\n"
+        "                            facts=_facts)\n",
+        "    return BoundaryExecutor(executor, boundary, log=_log, on_block=_on_block)\n",
+        "引擎不再把账户事实交给边界 → 当日基准恒为「未知」，"
+        "60% 亏损闸永远判不了（又一个「写好零调用」）",
+        "tests/test_boundary_wiring.py",
+    ),
+    (
+        "守卫_当日亏损不引用policy",
+        "ai_trader/guard.py",
+        "        self.daily_loss_halt_pct = MAX_DAILY_LOSS_PCT * 100.0\n",
+        "        self.daily_loss_halt_pct = 50.0\n",
+        "guard 又写死 50% → 同一个当日亏损口径又变成两份（50 软闸 / 60 硬闸），"
+        "两边都不知道对方存在",
+        "tests/test_guard.py",
+    ),
 ]
 
 

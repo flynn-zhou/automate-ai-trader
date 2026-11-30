@@ -38,6 +38,40 @@ from ai_trader.config import AppCfg
 from ai_trader.guard import Guard
 from ai_trader.trade_db import TradeDB
 
+from ai_trader.trading.policy import MAX_DAILY_LOSS_PCT
+#: 当日基准权益。
+BASE_EQ = 100.0
+#: **越线的**当日权益：比「当日亏损上限」再低一个百分点。
+#:
+#: ★ 为什么不用魔数（原来是 45 / 48，隐含「亏 55% / 52%」）：
+#:   阈值是 policy.MAX_DAILY_LOSS_PCT，用户在 2026-11-30 裁决为 60%。
+#:   写死「亏 55%」的样本在阈值为 50% 时看着对，改成 60% 后这些测试
+#:   会**假通过** —— 它们守的本来是「越线就停」，会退化成「这个数就停」。
+LOSS_EQ = BASE_EQ * (1.0 - MAX_DAILY_LOSS_PCT) - 1.0
+
+
+def isolate_daily_gate(g):
+    """把「回撤硬停」抬高，隔离出被测的「当日亏损闸」。
+
+    ★★ 为什么必须隔离（2026-11-30 发现的结构冲突）：
+      guard.max_drawdown_pct = 60.0（回撤硬停，需人工复位）
+      guard.daily_loss_halt_pct = 60.0（当日亏损闸，次日自动解除）
+
+      峰值权益 **必然 >= 当日基准权益**，所以「当日亏 60%」必然意味着
+      「从峰值回撤 >= 60%」—— 两条闸的阈值相同，回撤硬停总是先触发，
+      当日亏损闸在库默认配置下**根本轮不到**。
+
+      ★ 注意生产里没有这个问题：main.py 显式设
+        guard.equity_halts_block = False（用户 2026-11-28 裁决），
+        回撤硬停降级为只告警，于是当日亏损闸是真正生效的那条。
+        这个冲突只存在于测试用的**库默认值**配置里。
+
+      所以这里不改阈值（阈值是用户裁决），而是把被测闸单独隔离出来测。
+    """
+    g.max_drawdown_pct = 95.0
+    return g
+
+
 DAY = 86400000
 T0 = 1600000000000          # 2020-09-13 12:26:40 UTC
 
@@ -123,16 +157,29 @@ def test_an_old_database_gets_the_new_guard_columns():
 
 
 def test_the_daily_loss_gate_survives_a_restart():
-    """★ 当日亏损 55% 锁上之后，重启不能把它解开。
+    """★ 当日亏损越线锁上之后，重启不能把它解开。
 
-    60% 硬停线比 55% 高，所以这里【只会】触发日亏损闸，
-    这样测的就是这一条闸，不会被硬停掩盖。
+    ★ 2026-11-30 更正（INV-3）：这段原来写的是
+      「60% 硬停线比 55% 高，所以这里【只会】触发日亏损闸」——
+      现在**这句话是假的**：用户把当日亏损上限裁定为 60%，
+      与 `max_drawdown_pct = 60.0`（回撤硬停）恰好同值。
+      而峰值权益必然 >= 当日基准权益，所以「当日亏 60%」必然意味着
+      「从峰值回撤 >= 60%」—— 硬停总是先触发，会把这个测试想测的闸掩盖掉。
+
+      所以现在改成用 `isolate_daily_gate()` 把回撤硬停抬到 95% 来隔离被测闸，
+      而不是继续依赖「两个阈值刚好不撞」这个巧合。
+
+      ⚠ 生产里不存在这个冲突：`main.py` 显式设
+        `guard.equity_halts_block = False`（用户 2026-11-28 裁决），
+        回撤硬停降级为只告警，当日亏损闸是真正生效的那条。
+        冲突只出现在测试使用的**库默认值**配置里。
     """
     tdb, path = _db()
     try:
         g = _guard(tdb)
-        g.update(100.0, "WS", T0)
-        g.update(45.0, "WS", T0 + 60000)      # 当日 -55%
+        isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+        g.update(BASE_EQ, "WS", T0)
+        g.update(LOSS_EQ, "WS", T0 + 60000)      # 当日越线
         assert g.st.halted_hard is False, u"前提不成立：意外触发了硬停"
         ok, why = g.can_open(T0 + 61000)
         assert ok is False, u"前提不成立：日亏损闸没生效"
@@ -143,7 +190,7 @@ def test_the_daily_loss_gate_survives_a_restart():
 
         g2 = _guard(tdb)
         # 重启后的第一次 update：此时还没有任何当日基准
-        g2.update(45.0, "WS", T0 + 120000)
+        g2.update(LOSS_EQ, "WS", T0 + 120000)
         ok2, why2 = g2.can_open(T0 + 121000)
         assert ok2 is False, (
             u"日亏损闸被重启解开了。重启前：%r；重启后：%r\n"
@@ -156,7 +203,7 @@ def test_the_daily_latch_survives_a_restart_even_after_a_bounce():
     """★ 闸是【当天】的锁，不是"当前亏损超 55%"。
 
     这一条是我写完前一条之后自己发现漏的：
-    前一条里重启后权益仍是 45（还是 -55%），所以 update() 会【重新触发】一次，
+    前一条里重启后权益仍是 45（仍然是越线），所以 update() 会【重新触发】一次，
     测试就绿了——但那测的是"重新触发"，不是"latch 扛过重启"。
 
     真实情形是：亏到 -55% 锁上 -> 行情反弹 -> 权益回到 80（当日 -20%）
@@ -169,8 +216,9 @@ def test_the_daily_latch_survives_a_restart_even_after_a_bounce():
     tdb, path = _db()
     try:
         g = _guard(tdb)
-        g.update(100.0, "WS", T0)
-        g.update(45.0, "WS", T0 + 60000)
+        isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+        g.update(BASE_EQ, "WS", T0)
+        g.update(LOSS_EQ, "WS", T0 + 60000)
         assert g.can_open(T0 + 61000)[0] is False
 
         import time
@@ -196,13 +244,14 @@ def test_the_next_day_does_release_the_daily_loss_gate():
     tdb, path = _db()
     try:
         g = _guard(tdb)
-        g.update(100.0, "WS", T0)
-        g.update(45.0, "WS", T0 + 60000)
+        isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+        g.update(BASE_EQ, "WS", T0)
+        g.update(LOSS_EQ, "WS", T0 + 60000)
         assert g.can_open(T0 + 61000)[0] is False
 
         # 重启 + 第二天
         g2 = _guard(tdb)
-        g2.update(45.0, "WS", T0 + DAY + 60000)
+        g2.update(LOSS_EQ, "WS", T0 + DAY + 60000)
         ok, why = g2.can_open(T0 + DAY + 61000)
         assert ok is True, (
             u"到了第二天日亏损闸仍然锁着（%r）——这条闸会变成永久停摆" % (why,))
@@ -224,8 +273,9 @@ def test_the_day_baseline_is_restored_not_rebuilt():
     tdb, path = _db()
     try:
         g = _guard(tdb)
-        g.update(100.0, "WS", T0)
-        g.update(45.0, "WS", T0 + 60000)
+        isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+        g.update(BASE_EQ, "WS", T0)
+        g.update(LOSS_EQ, "WS", T0 + 60000)
         assert g.st.day_start_equity == 100.0
 
         import time
@@ -255,13 +305,14 @@ def test_the_daily_gate_releases_across_days_without_a_restart():
     tdb, path = _db()
     try:
         g = _guard(tdb)
-        g.update(100.0, "WS", T0)
-        g.update(45.0, "WS", T0 + 60000)
+        isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+        g.update(BASE_EQ, "WS", T0)
+        g.update(LOSS_EQ, "WS", T0 + 60000)
         assert g.can_open(T0 + 61000)[0] is False
         assert g.st.daily_halt_day
 
         # 同一个实例跨日（不重启）
-        g.update(45.0, "WS", T0 + DAY + 60000)
+        g.update(LOSS_EQ, "WS", T0 + DAY + 60000)
         ok, why = g.can_open(T0 + DAY + 61000)
         assert ok is True, (
             u"跨日之后日亏损闸仍然锁着（%r）——这条闸会变成单程票" % (why,))
@@ -279,7 +330,8 @@ def test_the_close_fail_gate_survives_a_restart():
     tdb, path = _db()
     try:
         g = _guard(tdb)
-        g.update(100.0, "WS", T0)
+        isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+        g.update(BASE_EQ, "WS", T0)
         g.close_fail_streak_changed(6)
         assert g.can_open(T0 + 1000)[0] is False, u"前提不成立：闸没锁上"
 
@@ -287,7 +339,7 @@ def test_the_close_fail_gate_survives_a_restart():
         time.sleep(0.6)
 
         g2 = _guard(tdb)
-        g2.update(100.0, "WS", T0 + 120000)
+        g2.update(BASE_EQ, "WS", T0 + 120000)
         ok, why = g2.can_open(T0 + 121000)
         assert ok is False, (
             u"平仓连续失败 6 次的闸被重启解开了：%r" % (why,))
@@ -300,12 +352,13 @@ def test_a_recovered_close_channel_still_releases_after_a_restart():
     tdb, path = _db()
     try:
         g = _guard(tdb)
-        g.update(100.0, "WS", T0)
+        isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+        g.update(BASE_EQ, "WS", T0)
         g.close_fail_streak_changed(6)
         assert g.can_open(T0 + 1000)[0] is False
 
         g2 = _guard(tdb)
-        g2.update(100.0, "WS", T0 + 120000)
+        g2.update(BASE_EQ, "WS", T0 + 120000)
         g2.close_fail_streak_changed(0)
         ok, why = g2.can_open(T0 + 121000)
         assert ok is True, (

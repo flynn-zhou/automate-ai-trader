@@ -22,6 +22,7 @@ import pytest
 
 from ai_trader.trading.boundary import (
     ACCOUNT_UNKNOWN,
+    DAILY_BASIS_UNKNOWN,
     DAILY_LOSS_CAP,
     KILL_SWITCH,
     NOTIONAL_CAP,
@@ -194,13 +195,133 @@ def test_名义金额未超上限放行(tmp_path):
     assert ex.calls
 
 
-def test_当日亏损上限生效(tmp_path):
-    ex = _Ex(equity=100.0, day_pnl=-50.0)
-    b = _boundary(tmp_path, max_daily_loss_u=30.0, shadow=False)
-    order, err = _run(BoundaryExecutor(ex, b).place_order(
-        "BUY", 0.001, price=60000.0))
-    assert order is None and "daily_loss_cap" in err
-    assert not ex.calls
+def test_当日亏损百分比上限生效(tmp_path):
+    """★ 用户 2026-11-30 裁决：单日亏损最大 60%（按当日基准权益）。
+
+    基准 100U，现权益 39U → 亏 61% ≥ 60% → 拦。
+    """
+    b = _boundary(tmp_path, max_daily_loss_pct=0.60, shadow=False)
+    v = b.check_increase(notional=10.0, equity=39.0, day_start_equity=100.0)
+    assert v.allowed is False
+    assert v.code == DAILY_LOSS_CAP
+    assert "61.0%" in v.detail
+
+
+def test_当日亏损百分比之下放行(tmp_path):
+    b = _boundary(tmp_path, max_daily_loss_pct=0.60, shadow=False)
+    v = b.check_increase(notional=10.0, equity=41.0, day_start_equity=100.0)
+    assert v.allowed is True
+
+
+def test_当日亏损百分比恰好等于线也算拦(tmp_path):
+    """`>=` 而不是 `>`：正好 60% 就是「已达上限」。
+
+    ★ 边界值的比较方向是最容易写反、也最难在测试里被发现的地方 ——
+      用 39.0/100.0 这种「明显越线」的样本，`>` 和 `>=` 都能过。
+      必须专门喂一个恰好等于线的样本。
+    """
+    b = _boundary(tmp_path, max_daily_loss_pct=0.60, shadow=False)
+    v = b.check_increase(notional=10.0, equity=40.0, day_start_equity=100.0)
+    assert v.allowed is False, "恰好 60% 没有被判为越线"
+
+
+def test_当日盈利时百分比亏损闸不影响(tmp_path):
+    b = _boundary(tmp_path, max_daily_loss_pct=0.60, shadow=False)
+    v = b.check_increase(notional=10.0, equity=120.0, day_start_equity=100.0)
+    assert v.allowed is True
+
+
+def test_当日基准未知时给可观测的code(tmp_path):
+    """★★ 基准缺失 → 判不了，但**不许静默**。
+
+    静默放行意味着「亏损保护没在算」与「在算且没到线」在日志上完全一样。
+    所以这里产出 `daily_basis_unknown`：不拦（与 guard.py 同口径，
+    它也在 day_start_equity<=0 时跳过判定），但留下痕迹供影子期统计。
+    """
+    b = _boundary(tmp_path, max_daily_loss_pct=0.60, shadow=False)
+    v = b.check_increase(notional=10.0, equity=39.0, day_start_equity=0.0)
+    assert v.allowed is True, "基准未知不该拦死交易"
+    assert v.code == DAILY_BASIS_UNKNOWN, (
+        "基准未知被当成「正常通过」，事后无法区分保护是否在算")
+
+
+def test_基准未知也要进影子统计(tmp_path):
+    """影子期的用途就是观察「哪些判定会发生」——
+    基准缺失这件事必须能被观察到，否则影子期看不出这个问题。"""
+    ex = _Ex(equity=39.0)
+    b = _boundary(tmp_path, max_daily_loss_pct=0.60, shadow=True)
+    ge = BoundaryExecutor(ex, b, facts=lambda: {
+        "equity": 39.0, "day_start_equity": 0.0, "day_pnl": 0.0,
+        "notional": 0.0})
+    _run(ge.place_order("BUY", 0.001, price=60000.0))
+    assert ge.shadow_hits.get(DAILY_BASIS_UNKNOWN) == 1, ge.shadow_hits
+
+
+def test_两个亏损口径取更严的那个先命中(tmp_path):
+    """同时配 pct 和 U 时，哪个先越线就按哪个拦。"""
+    b = _boundary(tmp_path, max_daily_loss_pct=0.60, max_daily_loss_u=5.0,
+                  shadow=False)
+    # 亏 10U 但只占 10% → 只有 U 口径越线
+    v = b.check_increase(notional=10.0, equity=90.0, day_start_equity=100.0,
+                         day_pnl=-10.0)
+    assert v.allowed is False and "10.00U" in v.detail
+    # 亏 61% 但只有 6U → 只有 pct 口径越线
+    v2 = b.check_increase(notional=10.0, equity=39.0, day_start_equity=100.0,
+                          day_pnl=-6.0)
+    assert v2.allowed is False and "61.0%" in v2.detail
+
+
+def test_facts提供者被打到时才用(tmp_path):
+    """账户事实来自 `facts`（引擎给），不是执行器上的字段。
+
+    ★ 这条钉住的是**数据来源**：当日基准在 `guard_state` 表里（guard 持有），
+      执行器没有这个概念。如果代理自己去执行器上读，就会另算一套
+      「今天亏多少」—— 同一个口径两处计算。
+    """
+    ex = _Ex(equity=999.0, day_pnl=0.0)   # 执行器上的值故意「很好看」
+    b = _boundary(tmp_path, max_daily_loss_pct=0.60, shadow=False)
+    ge = BoundaryExecutor(ex, b, facts=lambda: {
+        "equity": 39.0, "day_start_equity": 100.0, "day_pnl": 0.0,
+        "notional": 0.0})
+    order, err = _run(ge.place_order("BUY", 0.001, price=60000.0))
+    assert order is None and "daily_loss_cap" in err, (
+        "代理读的是执行器上的权益（999U）而不是引擎给的（39U）")
+
+
+def test_没有facts时退化为执行器字段且基准未知(tmp_path):
+    """没接 facts 时也要能工作（不至于 AttributeError），
+    但当日基准必须老实报「未知」，而不是假装 0% 亏损。"""
+    ex = _Ex(equity=39.0)
+    b = _boundary(tmp_path, max_daily_loss_pct=0.60, shadow=True)
+    ge = BoundaryExecutor(ex, b)
+    _run(ge.place_order("BUY", 0.001, price=60000.0))
+    assert ge.shadow_hits.get(DAILY_BASIS_UNKNOWN) == 1, ge.shadow_hits
+
+
+def test_名义上限会把已有持仓算进去(tmp_path):
+    """★★ 上限的分母和分子必须指同一件事。
+
+    `max_notional_ratio` 是对**总名义金额**的上限。只看本笔的话，
+    一笔 0.01 永远过得了检查，而真正的敞口是「已有 40× + 再加一笔」。
+    本项目曾因为「止损宽度按目标杠杆算、实盘是另一个杠杆」出过事。
+    """
+    ex = _Ex(equity=100.0)
+    b = _boundary(tmp_path, max_notional_ratio=50.0, shadow=False)
+    ge = BoundaryExecutor(ex, b, facts=lambda: {
+        "equity": 100.0, "day_start_equity": 100.0, "day_pnl": 0.0,
+        "notional": 4900.0})          # 已有 49×
+    order, err = _run(ge.place_order("BUY", 0.01, price=60000.0))  # +600U
+    assert order is None, "已有 49× 再加 6× 竟然过了 50×"
+    assert "notional_cap" in err
+
+
+def test_kill开关优先于上限判定(tmp_path):
+    """kill switch 在最前面判：已经停手了就不必再算别的。"""
+    (tmp_path / "KILL").write_text("x", encoding="utf-8")
+    b = _boundary(tmp_path, max_notional_ratio=1.0,
+                  max_daily_loss_pct=0.1, shadow=False)
+    v = b.check_increase(notional=999.0, equity=1.0, day_start_equity=100.0)
+    assert v.code == KILL_SWITCH
 
 
 def test_当日盈利时亏损闸不影响(tmp_path):

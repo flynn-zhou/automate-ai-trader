@@ -94,12 +94,22 @@ class _Ex:
                           order_id="FID", status="filled")
 
 
-def _engine(tmp_path, *, boundary=None, ex=None):
+def _engine(tmp_path, *, boundary=None, ex=None, equity=100.0,
+            day_start=None, pos=None, price=60000.0):
     cfg = AppCfg()
     cfg.trading.strategy = "pending"
-    feed = _Feed()
-    ex = ex or _Ex()
+    feed = _Feed(price)
+    ex = ex or _Ex(equity=equity)
     eng = DecisionEngine(cfg, feed, ex, _DB(), boundary=boundary)
+    # ★ 边界的账户事实来自**引擎**，不是执行器（当日基准在 guard 里）。
+    #   所以测试必须喂引擎的字段 —— 这也正好验证了「事实确实从引擎来」。
+    eng._last_equity = equity
+    eng._last_price = price
+    if day_start is not None:
+        eng.guard = type("_G", (), {"st": type(
+            "_S", (), {"day_start_equity": day_start})()})()
+    if pos is not None:
+        eng.pos = pos
     return eng, ex
 
 
@@ -209,7 +219,7 @@ async def test_拦截会写boundary_blocked风险事件(tmp_path):
 async def test_影子模式下真实下单照常发生(tmp_path):
     """影子期绝不能改变任何真实行为 —— 唯一的产物是记录。"""
     eng, ex = _engine(
-        tmp_path,
+        tmp_path, equity=100.0,
         boundary=Boundary(BoundaryCfg(kill_path=str(tmp_path / "KILL"),
                                       max_notional_ratio=2.0, shadow=True)))
     order, err = await eng.ex.place_order("BUY", 0.01, price=60000.0)
@@ -217,6 +227,112 @@ async def test_影子模式下真实下单照常发生(tmp_path):
     assert ex.placed, "影子模式下单没有真的发出去"
     assert eng.ex.shadow_hits.get("notional_cap") == 1, (
         "影子模式没有留痕：%r" % (eng.ex.shadow_hits,))
+
+
+# ============================== 生产口径：50× 权益 / 当日亏 60%
+@pytest.mark.asyncio
+async def test_生产口径_50倍权益上限会拦住(tmp_path):
+    """★ 用户 2026-11-30 裁决：名义上限 50× 权益。
+
+    权益 100U → 上限 5000U 名义。持仓 0.05 BTC @60000 = 3000U，
+    再加 0.05 就 6000U > 5000U → 必须拦。
+    """
+    from ai_trader.trading.policy import MAX_NOTIONAL_MULTIPLE
+    eng, ex = _engine(
+        tmp_path, equity=100.0, price=60000.0,
+        pos={"qty": 0.05, "entry": 60000.0},
+        boundary=Boundary(BoundaryCfg(kill_path=str(tmp_path / "KILL"),
+                                      max_notional_ratio=MAX_NOTIONAL_MULTIPLE,
+                                      shadow=False)))
+    order, err = await eng.ex.place_order("BUY", 0.05, price=60000.0)
+    assert order is None, "已有 30× + 再加 30× 竟然过了 50× 上限"
+    assert "notional_cap" in err
+    assert not ex.placed
+
+
+@pytest.mark.asyncio
+async def test_生产口径_上限内放行(tmp_path):
+    """反向：没到 50× 必须放行（否则就是「恒拦截」伪装成保护）。"""
+    from ai_trader.trading.policy import MAX_NOTIONAL_MULTIPLE
+    eng, ex = _engine(
+        tmp_path, equity=100.0, price=60000.0,
+        pos={"qty": 0.05, "entry": 60000.0},
+        boundary=Boundary(BoundaryCfg(kill_path=str(tmp_path / "KILL"),
+                                      max_notional_ratio=MAX_NOTIONAL_MULTIPLE,
+                                      shadow=False)))
+    # 0.05+0.01 = 3600U < 5000U
+    order, err = await eng.ex.place_order("BUY", 0.01, price=60000.0)
+    assert order == "OID", "上限内被拦了：%s" % (err,)
+
+
+@pytest.mark.asyncio
+async def test_生产口径_当日亏六成会拦住(tmp_path):
+    """★ 用户 2026-11-30 裁决：单日亏损上限 60%。
+
+    当日基准 100U，现权益 39U → 亏 61% > 60% → 拦。
+    """
+    from ai_trader.trading.policy import MAX_DAILY_LOSS_PCT
+    eng, ex = _engine(
+        tmp_path, equity=39.0, day_start=100.0,
+        boundary=Boundary(BoundaryCfg(kill_path=str(tmp_path / "KILL"),
+                                      max_daily_loss_pct=MAX_DAILY_LOSS_PCT,
+                                      shadow=False)))
+    order, err = await eng.ex.place_order("BUY", 0.001, price=60000.0)
+    assert order is None, "当日亏 61% 竟然还能开新仓"
+    assert "daily_loss_cap" in err
+    assert not ex.placed
+
+
+@pytest.mark.asyncio
+async def test_生产口径_当日亏六成之下放行(tmp_path):
+    from ai_trader.trading.policy import MAX_DAILY_LOSS_PCT
+    eng, ex = _engine(
+        tmp_path, equity=41.0, day_start=100.0,
+        boundary=Boundary(BoundaryCfg(kill_path=str(tmp_path / "KILL"),
+                                      max_daily_loss_pct=MAX_DAILY_LOSS_PCT,
+                                      shadow=False)))
+    order, err = await eng.ex.place_order("BUY", 0.001, price=60000.0)
+    assert order == "OID", "当日亏 59% 就被拦了（阈值偏严）：%s" % (err,)
+
+
+@pytest.mark.asyncio
+async def test_当日基准未知时给出可观测的code而不是静默放行(tmp_path):
+    """★★ 没有当日基准 → 百分比亏损上限**判不了**。
+
+    这里必须**留下可观测的痕迹**：静默放行的话，
+    「亏损保护没在算」与「在算且没到线」在日志上完全一样 ——
+    这正是本模块要消灭的那类静默。
+    （与 `guard.py` 同口径：它在 day_start_equity<=0 时同样跳过判定，
+      所以这里是「不拦但记 code」，不是「拦死」。）
+    """
+    from ai_trader.trading.policy import MAX_DAILY_LOSS_PCT
+    eng, ex = _engine(
+        tmp_path, equity=50.0,             # 故意不设 day_start
+        boundary=Boundary(BoundaryCfg(kill_path=str(tmp_path / "KILL"),
+                                      max_daily_loss_pct=MAX_DAILY_LOSS_PCT,
+                                      shadow=True)))
+    order, err = await eng.ex.place_order("BUY", 0.001, price=60000.0)
+    assert order == "OID"
+    assert eng.ex.shadow_hits.get("daily_basis_unknown") == 1, (
+        "当日基准未知却没有任何痕迹：%r" % (eng.ex.shadow_hits,))
+
+
+@pytest.mark.asyncio
+async def test_亏损闸绝不拦平仓(tmp_path):
+    """★★ 当日亏到上限之后，平仓必须照样能发。
+
+    否则「停手」等于「锁死仓位」—— 亏 60% 的时候正需要减仓。
+    """
+    from ai_trader.trading.policy import MAX_DAILY_LOSS_PCT
+    eng, ex = _engine(
+        tmp_path, equity=20.0, day_start=100.0,
+        boundary=Boundary(BoundaryCfg(kill_path=str(tmp_path / "KILL"),
+                                      max_daily_loss_pct=MAX_DAILY_LOSS_PCT,
+                                      shadow=False)))
+    fill = await eng.ex.market_order("SELL", 0.01, reason="减仓",
+                                     reduce_only=True)
+    assert fill.ok is True, "当日亏 80% 时连减仓都拦了"
+    assert ex.marketed
 
 
 # ==================================== 覆盖面：执行器只有这些出站口

@@ -52,6 +52,10 @@ KILL_SWITCH = "kill_switch"
 NOTIONAL_CAP = "notional_cap"
 DAILY_LOSS_CAP = "daily_loss_cap"
 ACCOUNT_UNKNOWN = "account_unknown"
+#: 当日基准权益未知 → 百分比亏损上限判不了。
+#: 单独一个 code 而不是悄悄放行：那样「亏损保护没在算」与「在算且没到线」
+#: 在日志上完全一样，而这正是本模块要消灭的那类静默。
+DAILY_BASIS_UNKNOWN = "daily_basis_unknown"
 
 #: 默认 kill switch 路径（相对仓库根）。生产用绝对路径注入，见 `default_kill_path()`。
 KILL_FILE_NAME = "KILL"
@@ -94,14 +98,18 @@ class BoundaryCfg:
       就等于让一个没人同意的限制去拦真实订单 —— 那比不拦更糟。
 
     Attributes:
-        max_notional_ratio: 总名义金额 / 权益 的上限。
-        max_daily_loss_u: 当日亏损达到这么多 U 就拒新仓（正数表示亏损额度）。
+        max_notional_ratio: 总名义金额 / 权益 的上限（50.0 = 50 倍权益）。
+        max_daily_loss_pct: 当日亏损上限，按**当日基准权益**的比例
+            （0.60 = 亏到 60% 就拒新仓）。
+        max_daily_loss_u: 当日亏损上限的绝对金额版本（U）。
+            与 `max_daily_loss_pct` **任一命中即拦**；通常只配一个。
         shadow: True = 只记录不拦（影子模式）。**上线第一步必须用它**，
             否则第一次生效就是一次没有观察期的强制。
         kill_path: kill switch 文件路径。
     """
 
     max_notional_ratio: Optional[float] = None
+    max_daily_loss_pct: Optional[float] = None
     max_daily_loss_u: Optional[float] = None
     shadow: bool = True
     kill_path: str = ""
@@ -112,15 +120,12 @@ class BoundaryCfg:
         ★ kill switch 单独算「值得」：它不需要任何数字裁决
           （文件存在=停手，不存在=正常），配了路径就应当立即生效。
           这是唯一一条可以零参数上线的保护，没理由等。
-
-        ★ 而两个上限需要**用户定数字**（名义几倍、单日亏多少 U）。
-          没定的时候 `active()` 为 False 也不该包装吗？——
-          这里刻意让它仍然包装：kill switch 已经在里面了。
         """
         return bool(self.kill_path) or self._caps_set()
 
     def _caps_set(self) -> bool:
         return (self.max_notional_ratio is not None
+                or self.max_daily_loss_pct is not None
                 or self.max_daily_loss_u is not None)
 
 
@@ -227,14 +232,22 @@ class Boundary:
 
     # ---------------------------------------------------------- 硬上限
     def check_increase(self, *, notional: float, equity: float,
-                       day_pnl: float, label: str = "") -> Verdict:
+                       day_pnl: float = 0.0, day_start_equity: float = 0.0,
+                       label: str = "") -> Verdict:
         """判定一笔「会增加风险」的单能不能发。
 
         Args:
             notional: 这笔单的**名义金额**（含本笔，调用方负责累加持仓）。
             equity: 当前权益（U）。<=0 视为账户未知。
-            day_pnl: 当日已实现盈亏（U，亏损为负）。
+            day_pnl: 当日已实现盈亏（U，亏损为负）。用于绝对金额上限。
+            day_start_equity: 当日基准权益（U）。用于百分比上限。
+                ★ 必须与 `guard.py` 的当日基准**同源**（`guard_state` 表），
+                  否则「今天亏多少」会有两个算法 —— 那正是本模块要消灭的形状。
             label: 日志用的说明（下单原因）。
+
+        ★ 两个亏损口径（百分比 / 绝对金额）**任一命中即拦**。
+          百分比是用户 11-30 的口径（60%），绝对金额留给「就是不想亏超过 X U」
+          这种场景。同时配两个也安全（取更严的那个先命中）。
 
         ★ 为什么用「权益<=0」当未知而不是放行：
           权益拿不到时，名义金额上限这个判据**失去分母**，
@@ -254,6 +267,28 @@ class Boundary:
 
         cfg = self.cfg
         # --- 当日亏损上限（先判它：亏到线了就没什么可算的了）
+        if cfg.max_daily_loss_pct is not None:
+            cap = abs(float(cfg.max_daily_loss_pct))
+            if cap > 0:
+                if day_start_equity is None or float(day_start_equity) <= 0:
+                    # ★ 基准未知时**不静默放行**：那等于「亏损保护消失」而
+                    #   日志上看不出来。但也不拦死 —— 与 `guard.py` 同口径
+                    #   （它在 day_start_equity<=0 时同样跳过判定）。
+                    #   所以这里记一个可观测的 code，让影子期/日志能看见。
+                    v = Verdict(True, DAILY_BASIS_UNKNOWN,
+                                "当日基准权益未知（%r），百分比亏损上限无法判定｜%s"
+                                % (day_start_equity, label))
+                    return self._maybe_shadow(v, label) if not v.allowed else v
+                loss_pct = (float(day_start_equity) - float(equity)) / float(
+                    day_start_equity)
+                if loss_pct >= cap:
+                    return self._maybe_shadow(
+                        Verdict(False, DAILY_LOSS_CAP,
+                                "当日亏损 %.1f%% 触及上限 %.1f%%"
+                                "（基准 %.2fU → 现 %.2fU）｜%s"
+                                % (loss_pct * 100.0, cap * 100.0,
+                                   day_start_equity, equity, label)), label)
+
         if cfg.max_daily_loss_u is not None:
             limit = abs(float(cfg.max_daily_loss_u))
             if limit > 0 and float(day_pnl) <= -limit:
@@ -318,9 +353,13 @@ class Boundary:
         parts.append("名义上限 %s"
                      % ("未启用" if cfg.max_notional_ratio is None
                         else "%.2f×权益" % cfg.max_notional_ratio))
-        parts.append("当日亏损上限 %s"
-                     % ("未启用" if cfg.max_daily_loss_u is None
-                        else "%.2fU" % abs(cfg.max_daily_loss_u)))
+        if cfg.max_daily_loss_pct is not None:
+            parts.append("当日亏损上限 %.1f%%（按当日基准权益）"
+                         % (abs(cfg.max_daily_loss_pct) * 100.0))
+        elif cfg.max_daily_loss_u is not None:
+            parts.append("当日亏损上限 %.2fU" % abs(cfg.max_daily_loss_u))
+        else:
+            parts.append("当日亏损上限 未启用")
         parts.append("模式 %s" % ("影子（只记录不拦）" if cfg.shadow else "强制"))
         return "生产边界：" + "｜".join(parts)
 
@@ -345,11 +384,21 @@ class BoundaryExecutor:
     """
 
     def __init__(self, inner: Any, boundary: Boundary,
-                 *, log=None, on_block=None):
+                 *, log=None, on_block=None, facts=None):
         self._inner = inner
         self._boundary = boundary
         self._log = log
         self._on_block = on_block
+        #: 账户事实提供者：`() -> {"equity", "day_start_equity",
+        #: "day_pnl", "notional"}`。
+        #:
+        #: ★ 为什么不由代理自己去执行器上读：执行器**没有**当日基准权益
+        #:   这个概念（它只认余额和仓位）。当日基准在 `guard_state` 表里，
+        #:   由 `guard.py` 持有并做了重启恢复。
+        #:   ★★ 这很重要：如果代理自己另算一个「今天亏了多少」，
+        #:      就又是「同一个口径两处计算」——正是 INV-2 修掉的形状。
+        #:      所以代理**只消费**引擎给的数，不自创。
+        self._facts = facts
         #: 影子期统计：(code -> 次数)。**只读**，供诊断。
         self.shadow_hits: dict = {}
 
@@ -363,19 +412,31 @@ class BoundaryExecutor:
         return self._inner
 
     # ---------------------------------------------------------- 判定
-    def _equity_and_day_pnl(self) -> Tuple[float, float]:
+    def _account(self) -> dict:
         """取账户事实。刻意只读缓存字段，**不在这里发起网络请求**。
 
         理由：这是下单路径，多一次网络往返就多一次「下单时账户已变」的窗口；
         而且 `equity()` 失败会把「能不能下单」变成「网络好不好」。
-        引擎每轮都会刷新这两个值，直接用。
-        """
-        eq = float(getattr(self._inner, "last_equity", 0.0) or 0.0)
-        pnl = float(getattr(self._inner, "day_realized_pnl", 0.0) or 0.0)
-        return eq, pnl
+        引擎每轮都会刷新这些值，直接用。
 
-    def _current_notional(self) -> float:
-        return float(getattr(self._inner, "last_notional", 0.0) or 0.0)
+        ★ `_facts` 拿不到时**退化**为「只从执行器读得出的那几项」，
+          并且 `day_start_equity` 明确为 0（= 未知）——
+          于是百分比亏损上限会产出 `daily_basis_unknown` 这个可观测的 code，
+          而不是静默跳过判定。
+        """
+        if self._facts is not None:
+            try:
+                got = self._facts() or {}
+                if isinstance(got, dict):
+                    return got
+            except Exception:
+                pass
+        return {
+            "equity": float(getattr(self._inner, "last_equity", 0.0) or 0.0),
+            "day_start_equity": 0.0,
+            "day_pnl": float(getattr(self._inner, "day_realized_pnl", 0.0) or 0.0),
+            "notional": float(getattr(self._inner, "last_notional", 0.0) or 0.0),
+        }
 
     def _estimate_notional(self, qty: float, price: Optional[float]) -> float:
         """本笔名义金额 = 手数 × 参考价。没有价就返回 0（上限判不了，不硬拦）。"""
@@ -394,6 +455,28 @@ class BoundaryExecutor:
                 if p > 0:
                     break
         return q * p if q > 0 and p > 0 else 0.0
+
+    def _check(self, qty: float, price: Optional[float], label: str) -> Verdict:
+        """把「本笔 + 现有持仓」的名义金额一起交给边界判定。
+
+        ★ 必须累加现有持仓：`max_notional_ratio` 是对**总名义金额**的上限
+          （50× 权益）。只看本笔的话，一笔 0.01 永远过得了 50× 监察，
+          而真正的敞口是「已有 40× + 再加 0.01」。
+          这是「判据的分母与分子必须指同一件事」——
+          本项目曾因为「止损宽度用目标杠杆算、实盘是另一个杠杆」出过事。
+        """
+        acct = self._account()
+        try:
+            held = float(acct.get("notional") or 0.0)
+        except Exception:
+            held = 0.0
+        this = self._estimate_notional(qty, price)
+        return self._boundary.check_increase(
+            notional=held + this,
+            equity=float(acct.get("equity") or 0.0),
+            day_start_equity=float(acct.get("day_start_equity") or 0.0),
+            day_pnl=float(acct.get("day_pnl") or 0.0),
+            label=label)
 
     def _record(self, verdict: Verdict, what: str) -> None:
         if verdict.code != OK:
@@ -415,11 +498,8 @@ class BoundaryExecutor:
         """挂单。`reduce_only=True` 的挂单是**减少**风险，放行。"""
         if kw.get("reduce_only"):
             return await self._inner.place_order(side, qty, **kw)
-        eq, pnl = self._equity_and_day_pnl()
-        v = self._boundary.check_increase(
-            notional=self._estimate_notional(qty, kw.get("price")),
-            equity=eq, day_pnl=pnl,
-            label="挂单 %s %s" % (side, qty))
+        v = self._check(qty, kw.get("price"),
+                        "挂单 %s %s" % (side, qty))
         # ★ 无条件记录：影子模式下 `allowed` 恒为 True，
         #   若只在「真拦」时记录，影子期就**一条都观察不到** ——
         #   与「这一层根本没接」在日志上完全一样。
@@ -436,11 +516,8 @@ class BoundaryExecutor:
         """市价单。`reduce_only=True` 放行（平仓永远可达）。"""
         if kw.get("reduce_only"):
             return await self._inner.market_order(side, qty, **kw)
-        eq, pnl = self._equity_and_day_pnl()
-        v = self._boundary.check_increase(
-            notional=self._estimate_notional(qty, None),
-            equity=eq, day_pnl=pnl,
-            label="市价 %s %s %s" % (side, qty, kw.get("reason", "")))
+        v = self._check(qty, None,
+                        "市价 %s %s %s" % (side, qty, kw.get("reason", "")))
         self._record(v, "market_order")     # 同上：影子模式也必须留痕
         if not v.allowed:
             return _rejected_fill("被生产边界拦截：%s" % v.line())

@@ -8,8 +8,8 @@
 
   实测：它没有解除路径。
 
-      g.update(100.0, 'WS', T0)              # 当日基准 100
-      g.update(48.0,  'WS', T0+3000)         # 当日 -52%
+      g.update(BASE_EQ, 'WS', T0)              # 当日基准 100
+      g.update(LOSS_EQ,  'WS', T0+3000)         # 当日越线
       -> (False, '当日亏损 -52.0% 已达上限')
 
       然后按生产节奏（每 3 秒一拍）一路推到第二天：
@@ -44,6 +44,40 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ai_trader.guard import Guard
+
+from ai_trader.trading.policy import MAX_DAILY_LOSS_PCT
+#: 当日基准权益。
+BASE_EQ = 100.0
+#: **越线的**当日权益：比「当日亏损上限」再低一个百分点。
+#:
+#: ★ 为什么不用魔数（原来是 45 / 48，隐含「亏 55% / 52%」）：
+#:   阈值是 policy.MAX_DAILY_LOSS_PCT，用户在 2026-11-30 裁决为 60%。
+#:   写死「亏 55%」的样本在阈值为 50% 时看着对，改成 60% 后这些测试
+#:   会**假通过** —— 它们守的本来是「越线就停」，会退化成「这个数就停」。
+LOSS_EQ = BASE_EQ * (1.0 - MAX_DAILY_LOSS_PCT) - 1.0
+
+
+def isolate_daily_gate(g):
+    """把「回撤硬停」抬高，隔离出被测的「当日亏损闸」。
+
+    ★★ 为什么必须隔离（2026-11-30 发现的结构冲突）：
+      guard.max_drawdown_pct = 60.0（回撤硬停，需人工复位）
+      guard.daily_loss_halt_pct = 60.0（当日亏损闸，次日自动解除）
+
+      峰值权益 **必然 >= 当日基准权益**，所以「当日亏 60%」必然意味着
+      「从峰值回撤 >= 60%」—— 两条闸的阈值相同，回撤硬停总是先触发，
+      当日亏损闸在库默认配置下**根本轮不到**。
+
+      ★ 注意生产里没有这个问题：main.py 显式设
+        guard.equity_halts_block = False（用户 2026-11-28 裁决），
+        回撤硬停降级为只告警，于是当日亏损闸是真正生效的那条。
+        这个冲突只存在于测试用的**库默认值**配置里。
+
+      所以这里不改阈值（阈值是用户裁决），而是把被测闸单独隔离出来测。
+    """
+    g.max_drawdown_pct = 95.0
+    return g
+
 
 DAY = 86400000
 # 2026-01-01 01:00 UTC。挑一个确定的日内时刻，跨过它才算「第二天」。
@@ -83,32 +117,35 @@ def _advance(g, start_ms, end_ms, equity, src="WS", step_ms=3000):
 def test_daily_loss_block_clears_on_the_next_day():
     """★ 文档承诺「次日自动解除」。修之前：永久停摆。"""
     g = _g()
-    g.update(100.0, "WS", T0)
-    g.update(48.0, "WS", T0 + 3000)
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
+    g.update(LOSS_EQ, "WS", T0 + 3000)
     ok, why = g.can_open(now_ms=T0 + 3000)
     assert not ok and "当日亏损" in why, u"构造前提：应先被日亏损拦住，实际 %r" % (why,)
 
-    t = _advance(g, T0 + 3000, T0 + DAY + 6000, 48.0)
+    t = _advance(g, T0 + 3000, T0 + DAY + 6000, LOSS_EQ)
     ok, why = g.can_open(now_ms=t)
     assert ok, (u"跨日之后仍然停在「%s」——它没有任何解除路径，"
-                u"实际效果是「亏到 50%% 就永久停摆，等人工复位」" % (why,))
+                u"实际效果是「亏到当日上限（%.0f%%）就永久停摆，等人工复位」"
+                % (MAX_DAILY_LOSS_PCT * 100.0, why,))
 
 
 def test_daily_loss_block_persists_for_the_whole_day():
-    """反面：当天即使在 -50% 附近反弹，也不能当天接着赌。
+    """反面：当天即使反弹到线下，也不能当天接着赌。
 
-    文档写的是「当日停开仓」，不是「当前亏损超过 50% 时停」。
+    文档写的是「当日停开仓」，不是「当前亏损超过上限时停」。
     这两条必须一起测——只测「次日解除」的话，
     一个「永远不拦」的实现也能过。
     """
     g = _g()
-    g.update(100.0, "WS", T0)
-    g.update(48.0, "WS", T0 + 3000)
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
+    g.update(LOSS_EQ, "WS", T0 + 3000)
     assert not g.can_open(now_ms=T0 + 3000)[0]
-    # 当天晚些时候权益回到 60（当日 -40%，已经不到 50% 了）
+    # 当天晚些时候权益反弹回 60（已回到线下，当日亏损不再是上限）
     t = _advance(g, T0 + 3000, T0 + 12 * 3600000, 60.0)
     ok, why = g.can_open(now_ms=t)
-    assert not ok, u"当天反弹到 -40%% 就放行了，但文档写的是「当日停开仓」：%r" % (why,)
+    assert not ok, u"当天反弹到线下就放行了，但文档写的是「当日停开仓」：%r" % (why,)
     assert "当日亏损" in why
 
 
@@ -118,10 +155,11 @@ def test_a_recovered_feed_does_not_clear_the_daily_halt():
     temp_block 是【一个字符串】三条闸共用，清错就会静默放行。
     """
     g = _g()
-    g.update(100.0, "WS", T0)
-    g.update(48.0, "WS", T0 + 3000)
-    _advance(g, T0 + 3000, T0 + 40000, 48.0, src="DOWN")   # 数据源也 DOWN 一段
-    t = _advance(g, T0 + 40000, T0 + 46000, 48.0, src="WS")  # 数据源恢复
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
+    g.update(LOSS_EQ, "WS", T0 + 3000)
+    _advance(g, T0 + 3000, T0 + 40000, LOSS_EQ, src="DOWN")   # 数据源也 DOWN 一段
+    t = _advance(g, T0 + 40000, T0 + 46000, LOSS_EQ, src="WS")  # 数据源恢复
     ok, why = g.can_open(now_ms=t)
     assert not ok and "当日亏损" in why, (
         u"数据源恢复把日亏损那条也清掉了，实际 %r" % (why,))
@@ -133,10 +171,11 @@ def test_clearing_the_daily_halt_is_announced():
     """
     j = _Journal()
     g = Guard(_Cfg(), journal=j)
-    g.update(100.0, "WS", T0)
-    g.update(48.0, "WS", T0 + 3000)
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
+    g.update(LOSS_EQ, "WS", T0 + 3000)
     events_blocked = len(g.st.history)
-    t = _advance(g, T0 + 3000, T0 + DAY + 6000, 48.0)
+    t = _advance(g, T0 + 3000, T0 + DAY + 6000, LOSS_EQ)
     ok, why = g.can_open(now_ms=t)
     assert ok, u"构造前提：这一拍应当已经解除（%r）" % (why,)
     assert len(g.st.history) > events_blocked or j.rows, (

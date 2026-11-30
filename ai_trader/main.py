@@ -447,12 +447,18 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
         #   且**第一步应当先开 shadow=True 跑观察期**（见 boundary.py）。
         try:
             from .trading.boundary import Boundary, BoundaryCfg, default_kill_path
+            from .trading.policy import (
+                MAX_DAILY_LOSS_PCT as _DAILY_PCT,
+                MAX_NOTIONAL_MULTIPLE as _NOTIONAL_X,
+            )
             boundary = Boundary(BoundaryCfg(
-                #: 用户裁决后填数字 —— 例如 3.0 表示「总名义不超过 3 倍权益」
-                max_notional_ratio=None,
-                #: 用户裁决后填数字 —— 例如 30.0 表示「当日亏 30U 就停新仓」
-                max_daily_loss_u=None,
+                # 用户 2026-11-30 裁决：「上限倍数 50X」
+                max_notional_ratio=_NOTIONAL_X,
+                # 用户 2026-11-30 裁决：「单日亏损最大 60%」
+                # ★ 与 guard.py 的当日亏损闸取同一个数（policy 是唯一载体）
+                max_daily_loss_pct=_DAILY_PCT,
                 #: ★ 上限生效前必须先跑影子期：只记录不拦。
+                #:   观察 shadow_hits 合理后再改 False 强制生效。
                 shadow=True,
                 kill_path=default_kill_path(),
             ))

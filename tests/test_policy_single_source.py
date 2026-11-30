@@ -37,8 +37,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 #: 只收「决策链上」的模块：一次性研究脚本（tools/ 下大量脚本）不在链上，
 #: 收进来只会淹没信号 —— 这条取舍与 `docs/CONVENTION-回测口径自检.md`
 #: 的 C1~C4 完全同源。
+#:
+#: ★ 2026-11-30：把 `ai_trader/guard.py` 加进来。
+#:   加之前它**逃过了**门禁 —— 而它里面正好藏着一个 `daily_loss_halt_pct = 50.0`
+#:   （当日亏损闸），与新的生产边界上限是同一个概念。
+#:   一条门禁的覆盖面就是它的价值边界：漏一个文件，那个文件里的口径就是法外之地。
 SCOPE = [
     "ai_trader/config.py",
+    "ai_trader/guard.py",
     "ai_trader/trading/*.py",
 ]
 
@@ -49,6 +55,8 @@ POLICY_VALUES = {
     "safety_multiple": policy.SAFETY_MULTIPLE,
     "target_1_R": policy.TARGET_1_R,
     "trail_giveback": policy.TRAIL_GIVEBACK,
+    "max_daily_loss_pct": policy.MAX_DAILY_LOSS_PCT,
+    "max_notional_multiple": policy.MAX_NOTIONAL_MULTIPLE,
 }
 
 #: 这些参数名一旦在**非 policy.py** 里被赋予数值字面量，就是「第二份定义」。
@@ -63,6 +71,10 @@ GATED_NAMES = {
     "safety_multiple", "max_adds", "max_partials", "target_1_R",
     "surge_amplitude_pts", "surprise_pts", "trail_giveback",
     "trail_activate_pct", "risk_per_trade", "fee_bps",
+    "max_daily_loss_pct", "max_daily_loss_u", "max_notional_multiple",
+    "max_notional_ratio",
+    # guard.py 里的名字（百分数口径，与 policy 的 0.60 是同一个概念）
+    "daily_loss_halt_pct",
 }
 
 #: 允许出现这些定义的唯一载体。

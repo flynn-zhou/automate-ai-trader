@@ -51,6 +51,40 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ai_trader.guard import Guard
 
+from ai_trader.trading.policy import MAX_DAILY_LOSS_PCT
+#: 当日基准权益。
+BASE_EQ = 100.0
+#: **越线的**当日权益：比「当日亏损上限」再低一个百分点。
+#:
+#: ★ 为什么不用魔数（原来是 45 / 48，隐含「亏 55% / 52%」）：
+#:   阈值是 policy.MAX_DAILY_LOSS_PCT，用户在 2026-11-30 裁决为 60%。
+#:   写死「亏 55%」的样本在阈值为 50% 时看着对，改成 60% 后这些测试
+#:   会**假通过** —— 它们守的本来是「越线就停」，会退化成「这个数就停」。
+LOSS_EQ = BASE_EQ * (1.0 - MAX_DAILY_LOSS_PCT) - 1.0
+
+
+def isolate_daily_gate(g):
+    """把「回撤硬停」抬高，隔离出被测的「当日亏损闸」。
+
+    ★★ 为什么必须隔离（2026-11-30 发现的结构冲突）：
+      guard.max_drawdown_pct = 60.0（回撤硬停，需人工复位）
+      guard.daily_loss_halt_pct = 60.0（当日亏损闸，次日自动解除）
+
+      峰值权益 **必然 >= 当日基准权益**，所以「当日亏 60%」必然意味着
+      「从峰值回撤 >= 60%」—— 两条闸的阈值相同，回撤硬停总是先触发，
+      当日亏损闸在库默认配置下**根本轮不到**。
+
+      ★ 注意生产里没有这个问题：main.py 显式设
+        guard.equity_halts_block = False（用户 2026-11-28 裁决），
+        回撤硬停降级为只告警，于是当日亏损闸是真正生效的那条。
+        这个冲突只存在于测试用的**库默认值**配置里。
+
+      所以这里不改阈值（阈值是用户裁决），而是把被测闸单独隔离出来测。
+    """
+    g.max_drawdown_pct = 95.0
+    return g
+
+
 T0 = 1767225600000 + 3600000   # 2026-01-01 01:00 UTC
 DAY = 86400000
 
@@ -80,7 +114,8 @@ def test_a_feed_blip_does_not_erase_the_broken_stop_gate():
         数据源 DOWN 33 秒 + 恢复      -> (True, '')，而计数还是 6
     """
     g = _g()
-    g.update(100.0, "WS", T0)
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
     g.close_fail_streak_changed(6)
     assert not g.can_open(now_ms=T0)[0], "构造前提：止损失效应先拦住"
 
@@ -101,7 +136,8 @@ def test_both_gates_are_remembered_at_the_same_time():
     否则显示哪条取决于写入顺序，另一条就永远查不到了。
     """
     g = _g()
-    g.update(100.0, "WS", T0)
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
     g.close_fail_streak_changed(6)
     _advance(g, T0, T0 + 33000, src="DOWN")
     reasons = dict(getattr(g.st, "temp_reasons", {}) or {})
@@ -118,7 +154,8 @@ def test_releasing_one_gate_leaves_the_other_one_blocking():
     只是那次靠 switch 顺序碰巧对了，这次是止损失效被真的擦掉了。
     """
     g = _g()
-    g.update(100.0, "WS", T0)
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
     g.close_fail_streak_changed(6)
     t = _advance(g, T0, T0 + 33000, src="DOWN")
     t = _advance(g, t, t + 6000, src="WS")
@@ -137,12 +174,13 @@ def test_the_daily_loss_gate_survives_a_feed_blip():
     但一旦某天权益刚好卡在阈值上方一点点，就会变成真缺口。
     """
     g = _g()
-    g.update(100.0, "WS", T0)
-    _advance(g, T0, T0 + 3000, equity=48.0)
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
+    _advance(g, T0, T0 + 3000, equity=LOSS_EQ)
     assert not g.can_open(now_ms=T0 + 3000)[0], "构造前提：当日亏损应先拦住"
 
-    t = _advance(g, T0 + 3000, T0 + 36000, equity=48.0, src="DOWN")
-    t = _advance(g, t, t + 6000, equity=48.0, src="WS")
+    t = _advance(g, T0 + 3000, T0 + 36000, equity=LOSS_EQ, src="DOWN")
+    t = _advance(g, t, t + 6000, equity=LOSS_EQ, src="WS")
     ok, why = g.can_open(now_ms=t)
     assert not ok and u"当日亏损" in why, u"数据源恢复把当日亏损擦掉了：%r" % (why,)
 
@@ -154,13 +192,14 @@ def test_the_composite_block_is_deterministic():
     取决于调度顺序，用户就没法判断到底哪个是真问题。
     """
     g = _g()
-    g.update(100.0, "WS", T0)
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
     g.close_fail_streak_changed(6)
     _advance(g, T0, T0 + 33000, src="DOWN")
     shown_a = g.st.temp_block
 
     g2 = _g()
-    g2.update(100.0, "WS", T0)
+    g2.update(BASE_EQ, "WS", T0)
     _advance(g2, T0, T0 + 33000, src="DOWN")
     g2.close_fail_streak_changed(6)
     shown_b = g2.st.temp_block
@@ -199,7 +238,8 @@ def test_the_shown_gate_follows_a_fixed_severity_order():
     反过来显示「数据源 DOWN」会让人去查行情，而真正的问题在交易通道。
     """
     g = _g()
-    g.update(100.0, "WS", T0)
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
     g.close_fail_streak_changed(6)
     _advance(g, T0, T0 + 33000, src="DOWN")
     shown = g.st.temp_block
@@ -218,7 +258,8 @@ def test_reset_clears_every_gate_slot():
     人工复位失效，而且表现得像"复位了又立刻复发"。
     """
     g = _g()
-    g.update(100.0, "WS", T0)
+    isolate_daily_gate(g)   # 隔离被测闸（见函数说明）
+    g.update(BASE_EQ, "WS", T0)
     g.close_fail_streak_changed(6)
     assert g.st.temp_reasons, "构造前提：应有闸在挂着"
 

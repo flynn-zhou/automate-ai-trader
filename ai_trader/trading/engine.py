@@ -3946,6 +3946,20 @@ class DecisionEngine:
         stop = float(pos.get("stop") or 0.0)
         anchor = self._adopted_anchor_ts(pos)
 
+        # ---- 11-30 事故修复 ②-a：本仓是否已经减过仓 ----
+        #   ★ 记在引擎上、按「入场价 + 接管锚点」做键，**不记在 `pos` 里**：
+        #     `_reconcile_positions` 每 5 分钟会重建 `adopted_pos` 这个 dict，
+        #     存在 dict 里的标记活不过一次对账，而减仓循环是 3 秒一轮 ——
+        #     这样写等于「红灯每 5 分钟自动复位一次」，事故会重演。
+        #   进程重启会丢这个集合，但重启后的对账本来就是从交易所重建真相，
+        #   且那时 qty 已经是减过的值，不会重复按原比例砍。
+        _reduce_key = (round(entry, 2), int(anchor or 0))
+        if getattr(self, "_adopted_reduced", None) is None:
+            self._adopted_reduced = set()
+        if getattr(self, "_adopted_reduce_logged", None) is None:
+            self._adopted_reduce_logged = set()
+        _reduce_done = _reduce_key in self._adopted_reduced
+
         # ---- F5：维护持仓期间的最高/最低价（MFE/MAE 的唯一来源）----
         #   `_manage` 里对系统仓做过同一件事（`p["best"]/["worst"]`），
         #   但人工仓从不经过 `_manage`，所以这两列在 trades 表里恒为 0。
@@ -3997,7 +4011,12 @@ class DecisionEngine:
         from .exit_executor import HOLD as _EX_HOLD
         from .exit_executor import describe as _ex_describe
         from .exit_executor import plan_exit as _plan_exit
+        from .position_guard import GuardDecision as _PGDecision
+        from .position_guard import HOLD as _PG_HOLD
+        from .position_guard import REDUCE as _PG_REDUCE
         from .position_guard import decide as _pg_decide
+        from .position_guard import should_skip_reduce as _pg_should_skip_reduce
+        from .position_guard import trail_tp as _pg_trail_tp
 
         # ---- 只取「接管之后」的已收盘 15m K 线 ----
         #   「正确」的可实现定义：早于接管时刻的 K 线一律不参与判断。
@@ -4042,6 +4061,65 @@ class DecisionEngine:
 
         cfg = self._guard_config_for_observe()
         decision = _pg_decide(gp, float(price), cfg, kline=kline)
+
+        # ---- 11-30 事故修复 ①：动手之前必须看**新鲜**的爆仓价 ----
+        #   事故现场：一笔 0.060 BTC 的手工单，19 秒内被判 4 次「缓冲 0.64 倍
+        #   < 2.50 倍，减仓 74.6%」。4 次读的都是同一份 5 分钟缓存，
+        #   于是每轮砍在**已经变小**的仓上：0.060 → 0.016 → 0.005 →
+        #   0.002 → 0.001。判定没错，读数过期，动作因此重复且不可逆。
+        #   观察可以吃缓存，砍仓不行 —— 这里重新问一次交易所再复核。
+        if decision.action == _PG_REDUCE and not _reduce_done:
+            _gp_fresh = await self._guard_position_for_adopted(
+                pos, price, force_liq=True)
+            if _gp_fresh is not None:
+                gp = _gp_fresh
+                decision = _pg_decide(gp, float(price), cfg, kline=kline)
+
+        # ---- 11-30 事故修复 ②：一次接管只减一次 ----
+        #   减仓改的是「持仓数量」，改不了「入场到爆仓的距离」：
+        #   交易所按比例同步释放逐仓保证金，爆仓价跟着按比例走，比值不动
+        #   （`_reduce_fraction_for_buffer` 的推导前提因此不成立，见该函数）。
+        #   所以第二次减仓注定算出同一个比例 —— 那不是修复，是重复扣款。
+        if _pg_should_skip_reduce(decision.action, _reduce_done):
+            if _reduce_key not in self._adopted_reduce_logged:
+                self._adopted_reduce_logged.add(_reduce_key)
+                logger.warning(
+                    "[接管] 拒绝重复减仓（本仓已减过一次，减仓不改爆仓距离）：%s",
+                    decision.reason)
+                self.db.log_risk(
+                    "adopted_reduce_skipped",
+                    "接管仓已减仓一次，拒绝重复减仓：%s" % decision.reason)
+            decision = _PGDecision(
+                _PG_HOLD,
+                "本仓已减仓一次且结构性缓冲未因减仓改善（减仓只改数量、"
+                "不改爆仓距离），拒绝重复减仓；原判：%s" % decision.reason,
+                decision.metrics)
+
+        # ---- 11-30 事故修复 ③：接管仓的 MFE 回撤止盈 ----
+        #   `_guard_position_for_adopted()` 把 `target_price` 设成 None
+        #   （人工仓没有 R 依据），代价是**接管仓从来没有止盈**：
+        #   11-30 那笔 0.050 BTC 的仓 MFE 走到 1032.80 点，全程没有任何
+        #   兑现动作，最后靠 P0 紧急离场收在 −0.178。
+        #   这里补一套不依赖 R 的语言：从峰值回吐够多就平。
+        #   只在守卫说「继续持有」时才接管 —— 止损/减仓/紧急离场都归守卫，
+        #   两边同时想动手必然漂移。
+        if decision.action == _PG_HOLD:
+            _peak = float(pos.get("best") or 0.0)
+            _tp_hit, _tp_why = _pg_trail_tp(gp, float(price), _peak)
+            if _tp_hit:
+                logger.info("[接管] %s", _tp_why)
+                await self._adopted_close(qty, side, entry, _tp_why)
+                self._log_decision(
+                    bars_by_iv, price,
+                    float(getattr(self, "_last_equity", 0.0) or 0.0),
+                    now_ms, "adopted_trail_tp", "close",
+                    "接管仓 MFE 回撤止盈：%s｜qty %.6f 入场 %.2f 峰值 %.2f"
+                    % (_tp_why, qty, entry, _peak),
+                    gates=[{"gate": "MFE 回撤止盈", "ok": True,
+                            "detail": _tp_why}],
+                    features={"peak": _peak, "price": float(price),
+                              "entry": entry, "qty": qty})
+                return
 
         # ---- 出场执行层：这里守住手数门槛（用户裁决 ②）----
         plan = _plan_exit(decision, qty, self._qty_step(), price)
@@ -4137,6 +4215,9 @@ class DecisionEngine:
                         plan.qty, decision.reason)
             await self._adopted_close(plan.qty, side, entry,
                                       "守卫 REDUCE：%s" % decision.reason)
+            # ★ 11-30 事故修复 ②：记账「本仓已经减过一次」。
+            #   放在**执行之后**：执行抛异常时不该把额度用掉。
+            self._adopted_reduced.add(_reduce_key)
             # ★ 实际剩余从**槽里读回来**，不拿 plan.qty 推算。
             #   `_adopted_close` 按 fill.qty（实际成交量）减仓，可能与计划量
             #   不同；粉尘还会被升格成"全部平完"（槽清空）。
@@ -7548,7 +7629,7 @@ class DecisionEngine:
                       "liq_src": getattr(self, "_liq_src", "未知")},
             risk_info=None, force=True, observe=True)
 
-    async def _live_liq_price(self) -> float:
+    async def _live_liq_price(self, force: bool = False) -> float:
         """交易所返回的**真实爆仓价**。取不到返回 0。
 
         ★ 为什么要缓存：`_step` 每 3 秒跑一次，而 `position()` 是一次真网络
@@ -7565,10 +7646,22 @@ class DecisionEngine:
           （F2 修的），一次取不到就每 3 秒重试一次，等于用限频去撞一个
           正在出故障的接口。成功缓存 5 分钟、失败缓存 1 分钟 ——
           恢复得快，又不打爆接口。
+
+        ★★ `force=True` 是 2026-11-30 事故后加的：**动作之前必须看新鲜值**。
+
+          事故现场：一笔 0.060 BTC 的手工单在 19 秒内被减仓 4 次
+          （0.044 / 0.011 / 0.003 / 0.001）。4 次判定读的都是**同一份
+          5 分钟缓存**里的爆仓价，于是 `structural_buffer` 恒为 0.64、
+          `_reduce_fraction_for_buffer` 恒返 74.6%，每轮砍在**已经变小**的
+          仓上，几何衰减到最小手数。
+
+          正常的 5m 节流没错（爆仓价确实是慢变量），错的是「要执行不可逆
+          动作时仍然相信一份可能是 5 分钟前的读数」。所以：**观察可以吃缓存，
+          动手必须重新问一次。** 代价是每个仓最多多一次网络请求。
         """
         now = int(time.time() * 1000)
         cached = getattr(self, "_liq_cache", None)
-        if cached and now - cached[0] < cached[2]:
+        if not force and cached and now - cached[0] < cached[2]:
             return cached[1]
         fn = getattr(self.ex, "position", None)
         if fn is None:
@@ -7583,7 +7676,7 @@ class DecisionEngine:
         self._liq_cache = (now, liq, 300000)
         return liq
 
-    async def _guard_position_for_adopted(self, pos, price):
+    async def _guard_position_for_adopted(self, pos, price, force_liq=False):
         """把**人工仓**翻译成守卫眼里的持仓（BUS-D：用真实爆仓价）。
 
         与 `_guard_position_for_observe` 的差别只有一处、但很关键：
@@ -7612,7 +7705,9 @@ class DecisionEngine:
             return None
 
         # 先刷新缓存（内部 5 分钟节流 / 失败 1 分钟节流），再统一解析
-        await self._live_liq_price()
+        # ★ `force_liq=True` 用于「马上就要执行不可逆动作」的场合：
+        #   5 分钟前的爆仓价可以拿来展示，不能拿来砍仓（11-30 事故）。
+        await self._live_liq_price(force=bool(force_liq))
         liq, src = self._resolve_liq(side, entry)
         if liq <= 0:
             return None

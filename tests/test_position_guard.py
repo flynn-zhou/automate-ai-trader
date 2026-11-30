@@ -8,8 +8,9 @@ import pytest
 
 from ai_trader.trading.position_guard import (
     ADD, EXIT_STOP, EXIT_STRUCTURE, HOLD, MOVE_STOP, PARTIAL_TP, REDUCE,
-    ST_CLOSING, ST_FLAT,
+    ST_CLOSING, ST_FLAT, TRAIL_ACTIVATE_PCT, TRAIL_GIVEBACK,
     GuardConfig, GuardPosition, apply_decision, check_invariants, decide,
+    should_skip_reduce, trail_tp,
 )
 
 CFG = GuardConfig()          # R=5U, max_adds=1, safety=2.5, target_1_R=2
@@ -392,3 +393,80 @@ def test_config_validation():
         GuardConfig(max_adds=-1)
     with pytest.raises(ValueError):
         GuardConfig(target_1_R=0)
+
+
+# ------------------------------------------------ 接管仓 MFE 回撤止盈（11-30）
+def test_回撤止盈未到启用阈值不动作():
+    """峰值浮盈没到 activate_pct 时不许动作 —— 入场后的正常抖动不是止盈。"""
+    p = long_pos()                                   # 入 100
+    hit, why = trail_tp(p, 100.3, 100.35)            # 峰值 +0.35% < 0.4%
+    assert hit is False and why == ""
+
+
+def test_回撤止盈回吐够多就平():
+    p = long_pos()
+    # 峰值 +2%，现价 +1.3% → 回吐 (2−1.3)/2 = 35% ≥ 34%
+    hit, why = trail_tp(p, 101.3, 102.0, activate_pct=0.4, giveback=0.34)
+    assert hit is True
+    assert "回撤止盈" in why
+
+
+def test_回撤止盈回吐不够不动():
+    p = long_pos()
+    # 峰值 +2%，现价 +1.8% → 只回吐 10%
+    hit, why = trail_tp(p, 101.8, 102.0, activate_pct=0.4, giveback=0.34)
+    assert hit is False and why == ""
+
+
+def test_回撤止盈不接管亏损那一侧():
+    """浮盈全部吐光甚至转亏时也只会返回 True，但判据的分母仍是**峰值浮盈**；
+    关键是不能因为「亏了」就触发 —— 亏损侧归止损 / P1。"""
+    p = long_pos()
+    # 峰值 +2% 之后一路跌回入场价以下：回吐比例 >100% → 触发（这是对的，
+    # 因为它曾经赚到 2% 却没锁住），但要确认它在「从没赚过」时不触发。
+    hit_never, _ = trail_tp(p, 98.0, 99.0)          # 峰值从未浮盈
+    assert hit_never is False
+    hit_back, _ = trail_tp(p, 98.0, 102.0)
+    assert hit_back is True
+
+
+def test_回撤止盈做空对称():
+    short = GuardPosition(symbol="BTCUSDT", direction="short", avg_entry=100.0,
+                          qty=5.0, stop_price=101.2, liq_price=104.0,
+                          initial_risk=6.0)
+    # 做空：峰值是最低价 96（浮盈 4），现价 97.5（浮盈 2.5）→ 回吐 37.5%
+    hit, why = trail_tp(short, 97.5, 96.0)
+    assert hit is True and "回撤止盈" in why
+    # 现价 96.5 → 回吐 12.5%，不动
+    hit2, _ = trail_tp(short, 96.5, 96.0)
+    assert hit2 is False
+
+
+def test_回撤止盈参数非法时不许误触发():
+    p = long_pos()
+    assert trail_tp(p, 101.3, 102.0, giveback=0.0)[0] is False
+    assert trail_tp(None, 101.3, 102.0)[0] is False
+    assert trail_tp(p, 0.0, 102.0)[0] is False
+    assert trail_tp(p, 101.3, 0.0)[0] is False
+
+
+def test_回撤止盈默认参数就是文档里那两个值():
+    """默认值是策略参数，被悄悄改掉等于改了策略。"""
+    assert TRAIL_ACTIVATE_PCT == 0.4
+    assert TRAIL_GIVEBACK == 0.34
+
+
+# ------------------------------------------------ 同一仓位只许减仓一次（11-30）
+def test_减仓只允许一次():
+    """11-30：0.060 BTC 在 19 秒内被减仓 4 次（0.044/0.011/0.003/0.001）。"""
+    assert should_skip_reduce(REDUCE, True) is True
+    assert should_skip_reduce(REDUCE, False) is False
+    # 别把其他动作也拦掉
+    assert should_skip_reduce(HOLD, True) is False
+    assert should_skip_reduce(EXIT_STOP, True) is False
+    assert should_skip_reduce(MOVE_STOP, True) is False
+
+
+def test_减仓政策的字面值():
+    """REDUCE 的字符串就是引擎里那个 `plan.action == "REDUCE"`，不许悄悄改。"""
+    assert REDUCE == "REDUCE"

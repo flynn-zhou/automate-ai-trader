@@ -230,6 +230,25 @@ def _reduce_fraction_for_buffer(pos: GuardPosition, target: float) -> float:
     要求 d_liq' >= target * d_stop：
         1 - f <= d_liq / (target * d_stop)
         f >= 1 - d_liq / (target * d_stop)
+
+    ★★ 这个推导在 11-30 被生产证伪了，调用方必须知道：
+
+       前提是「平掉一部分后保证金**留在账户里**」。而交易所的实际行为是
+       **按比例同步释放逐仓保证金** —— 仓位减 74.6%，占用保证金也减 74.6%，
+       爆仓价按比例不动，`d_liq` 一丝不变。
+
+       事故现场（2026-11-30 16:00，一笔 0.060 BTC 的手工单）：
+           0.060 → 减 74.6% → 0.016 → 减 74.6% → 0.005
+                 → 减 74.6% → 0.002 → 减 74.6% → 0.001（最小手数）
+       4 次日志里「结构性缓冲 0.64 倍 / 减仓 74.6%」一字不差，说明每轮读到的
+       缓冲根本没变。几何衰减把仓位磨成粉尘。
+
+       所以本函数是**数学上正确的解、工程上无效的动作**。
+       真正能改 `structural_buffer = d_liq / d_stop` 的只有两条路：
+         · 缩小分母：把止损收到 `d_liq / target` 以内（`MOVE_STOP`）；
+         · 抬高分子：追加保证金（本模块没有这个动作）。
+       减仓两条都做不到。保留本函数只因为它仍是那个式子的正确解，
+       调用方必须自己限制「只能减一次」。
     """
     d_stop = pos.d_stop()
     if d_stop <= 0:
@@ -239,6 +258,84 @@ def _reduce_fraction_for_buffer(pos: GuardPosition, target: float) -> float:
         return 1.0
     f = 1.0 - pos.d_liq() / denom
     return min(1.0, max(0.0, f))
+
+
+def should_skip_reduce(action: str, reduce_done: bool) -> bool:
+    """这一次减仓是否必须**拒绝**（同一仓位只允许减一次）。
+
+    11-30 事故：一笔 0.060 BTC 的手工单在 19 秒内被判了 4 次
+    「结构性缓冲 0.64 倍 < 2.50 倍，减仓 74.6%」，实际减仓
+    0.044 / 0.011 / 0.003 / 0.001 —— 几何衰减到最小手数。
+
+    为什么第二次减仓一定是错的：减仓改的是**持仓数量**，改不了
+    「入场到爆仓的距离」（交易所按比例同步释放逐仓保证金，爆仓价跟着
+    按比例走，比值不动）。所以同样的输入必然算出同样的 74.6%，
+    再砍一次就是重复扣款，而不是修复。
+
+    抽成函数而不是写在引擎里，是为了让「只减一次」这条政策有一个
+    可被单测钉住的入口 —— 散在流程里的政策迟早被某次重构漏掉。
+    """
+    return str(action) == REDUCE and bool(reduce_done)
+
+
+#: 接管仓（人工仓）的 MFE 回撤止盈参数。
+#:
+#: ★ 为什么接管仓需要它：`_guard_position_for_adopted()` 把 `target_price`
+#:   显式设成 None（人工仓没有 R 依据，硬编目标位等于凭空造规则）。代价是
+#:   **接管仓没有任何兑现利润的机制**：11-30 实测一笔 0.050 BTC 的仓，
+#:   MFE 走到 1032.80 点，全程没有止盈动作，最后靠 P0 紧急离场收在 −0.178
+#:   （而当时前四腿已经在大行情启动前被减仓逻辑砍掉了 98% 的仓）。
+#:
+#: ★ 为什么用「回吐峰值的比例」而不是固定的回撤百分比：
+#:   前者让止盈线随行情幅度自适应（走得远就让得多），后者在大行情里会
+#:   过早离场、在小行情里则永远不触发。
+#:
+#: ★ 这两个值是**默认值，尚未回测标定**。改它们等于改策略，必须配回测。
+TRAIL_ACTIVATE_PCT = 0.4    # 峰值浮盈 ≥ 入场价的这个百分比才启用（滤噪）
+TRAIL_GIVEBACK = 0.34       # 从峰值回吐掉峰值的这个比例就平（1/3）
+
+
+def trail_tp(pos: GuardPosition, price: float, peak_price: float,
+             activate_pct: float = TRAIL_ACTIVATE_PCT,
+             giveback: float = TRAIL_GIVEBACK):
+    """MFE 回撤止盈（接管仓专用，不依赖 R）。返回 ``(should_exit, reason)``。
+
+    Args:
+        pos: 守卫眼里的持仓（只用 `avg_entry` / `sign`）。
+        price: 当前价。
+        peak_price: 持仓期间的最有利价（引擎侧 `pos["best"]`）。
+        activate_pct: 峰值浮盈达到入场价的百分之几才启用。
+        giveback: 从峰值回吐掉峰值的比例，达到即平。
+
+    ★ 三条判据写死，都是为了不让它去管不该管的事：
+      1. 峰值必须**已经有浮盈**（≤0 直接弃权）—— 否则回吐判据没有分母；
+      2. 峰值浮盈没到 `activate_pct` 不启用 —— 不把入场后的正常抖动当止盈；
+      3. 只判「回吐已经赚到的部分」，绝不碰入场价以下的亏损侧 ——
+         亏损侧归止损 / 守卫 P1，两边互相接管必然出现「止盈单当成止损用」。
+    """
+    if pos is None or price <= 0 or peak_price <= 0:
+        return False, ""
+    if pos.avg_entry <= 0:
+        return False, ""
+    sign = pos.sign
+    peak_fav = sign * (float(peak_price) - pos.avg_entry)
+    if peak_fav <= 0:
+        return False, ""
+    peak_pct = peak_fav / pos.avg_entry * 100.0
+    if peak_pct < float(activate_pct):
+        return False, ""
+    giveback = min(1.0, max(0.0, float(giveback)))
+    if giveback <= 0:
+        return False, ""
+    cur_fav = sign * (float(price) - pos.avg_entry)
+    given_back = (peak_fav - cur_fav) / peak_fav
+    if given_back >= giveback:
+        return True, (
+            "MFE 回撤止盈：峰值浮盈 %.3f%%（%.2f）已回吐 %.1f%%，"
+            "剩 %.3f%%，达阈值 %.0f%% → 平掉"
+            % (peak_pct, peak_fav, given_back * 100.0,
+               cur_fav / pos.avg_entry * 100.0, giveback * 100.0))
+    return False, ""
 
 
 # --------------------------------------------------------------------- 决策主体

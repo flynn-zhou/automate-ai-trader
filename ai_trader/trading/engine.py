@@ -4013,6 +4013,7 @@ class DecisionEngine:
         from .exit_executor import plan_exit as _plan_exit
         from .position_guard import HOLD as _PG_HOLD
         from .position_guard import REDUCE as _PG_REDUCE
+        from .position_guard import surge_tp as _pg_surge_tp
         from .position_guard import decide as _pg_decide
         from .position_guard import trail_tp as _pg_trail_tp
 
@@ -4058,6 +4059,30 @@ class DecisionEngine:
             kline = None
 
         cfg = self._guard_config_for_observe()
+        # ---- 5m 单根顺向振幅止盈（2026-11-30 用户口径）----
+        #   「一到 600 点就平仓，别等收盘」——所以放在守卫判定**之前**：
+        #   它比 P0/P2/P3 都更需要抢时间，晚一个 tick 就是几十点。
+        #   人工仓与系统仓共用 `position_guard.surge_tp` 一份实现。
+        _amp = _pg_surge_tp(getattr(self, "feed", None), side, entry,
+                            getattr(self, "tcfg", None))
+        if _amp is not None:
+            logger.warning("[接管] 5m 单根顺向振幅 %.0f 点 → 立即止盈（不等收盘）",
+                           _amp)
+            await self._adopted_close(
+                qty, side, entry,
+                "5m 单根顺向振幅 %.0f 点（≥ 阈值，不等收盘）" % _amp)
+            self._log_decision(
+                bars_by_iv, price,
+                float(getattr(self, "_last_equity", 0.0) or 0.0),
+                now_ms, "adopted_surge_amplitude", "close",
+                "接管仓 5m 单根顺向振幅止盈：顺向 %.0f 点｜qty %.6f 入场 %.2f"
+                % (_amp, qty, entry),
+                gates=[{"gate": "5m 单根顺向振幅", "ok": True,
+                        "detail": "顺向 %.0f 点（盘中触发，不等收盘）" % _amp}],
+                features={"amplitude": _amp, "price": float(price),
+                          "entry": entry, "qty": qty})
+            return
+
         # ★ 11-30：把「减仓预算」交给守卫，而不是在判完之后把 REDUCE 改写成 HOLD。
         #   改写成 HOLD 会让 P1/P2/P3/棘轮/P4 永远不可达（P0 在它们前面 return），
         #   用户说的「抢购高潮/分批止盈/保本棘轮为啥没生效」正是这个原因。
@@ -8528,6 +8553,16 @@ class DecisionEngine:
         # 先判止损（保守），再判目标
         if hit_stop:
             return await self._close("止损 %.1f" % p["stop"], p["stop"], price, bars_by_iv)
+        # ★ 5m 单根顺向振幅止盈（2026-11-30 用户口径）：系统仓同样要接。
+        #   放在止损之后、目标之前 —— 止损是硬保护，振幅止盈是抢时间，
+        #   两者同根同时成立时以止损为准（保守）。
+        from .position_guard import surge_tp as _pg_surge_tp
+        _amp = _pg_surge_tp(getattr(self, "feed", None), p["side"], p["entry"],
+                            getattr(self, "tcfg", None))
+        if _amp is not None:
+            return await self._close(
+                "5m 单根顺向振幅 %.0f 点 → 立即止盈（不等收盘）" % _amp,
+                price, price, bars_by_iv)
         if hit_tp:
             return await self._close("止盈 %.1f" % p["target"], p["target"], price, bars_by_iv)
         hold_limit = p.get("max_hold_bars") or self.tcfg.max_hold_bars

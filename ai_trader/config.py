@@ -38,6 +38,9 @@ class MarketCfg:
 
 #: ★ 惊喜K线阈值的字面量（点）。只能定义在这一处，其他地方引用它。
 DEFAULT_SURPRISE_PTS = 500.0
+#: 5m 单根顺向**振幅**止盈阈值（点）。用户 2026-11-30 定 600，
+#: 语义见 `TradingCfg.surge_amplitude_pts` 的注释（与 surprise_pts 不同判据）。
+DEFAULT_SURGE_AMPLITUDE_PTS = 600.0
 
 
 @dataclass
@@ -227,6 +230,22 @@ class TradingCfg:
     #:   两处各写一个 500 是这个项目反复出事的那类错（同一事实两个来源）：
     #:   改了一处、另一处还在按旧值跑，而且不报错。
     surprise_pts: float = DEFAULT_SURPRISE_PTS
+    #: ★★ 5m 单根**顺向振幅**止盈阈值（点）：形成过程中碰到就平，不等收盘。
+    #:
+    #: 2026-11-30 用户原话：
+    #:   「5m 单根上涨或下跌振幅600点，要接到所有持仓，不管是人工还是系统单。
+    #:     我不是说收盘600，是单根振幅到了这个数，可能会收针的，但是一到
+    #:     600点就平仓没毛病，别等收盘了又错过了！所以是在 5m 形成过程中
+    #:     做止盈决策，不是等收盘！」
+    #:
+    #: ★ 与上面 `surprise_pts` 的分工（两个不同的判据，别合并）：
+    #:   · `surprise_pts`   —— 收盘价 vs 开盘价，收盘后给挂单状态机判的，
+    #:     成交也按收盘价，口径保守（见 `thesis._surprise_hit`）。
+    #:   · `surge_amplitude_pts` —— 形成中那根 5m 的极值，盘中只要碰到就平，
+    #:     用来抢「会收针」的那一段（见 `position_guard.amplitude_tp`）。
+    #:   同一根 K 线在两条链上有两个判据是**故意的**，不是"同一事实两个来源"：
+    #:   它们判的不是同一件事（收盘确认 vs 盘中抢跑）。
+    surge_amplitude_pts: float = DEFAULT_SURGE_AMPLITUDE_PTS
     max_hold_bars: int = 600          # 仅在没有 σ 数据时的兜底
     max_hold_hours: float = 24.0      # 持仓硬上限（小时），远超则强平
     reach_min_bars: int = 60          # 可达性门：目标至少要能在这个根数内被行情够到         # 3s 桶数 = 30 分钟

@@ -10,7 +10,8 @@ from ai_trader.trading.position_guard import (
     ADD, EXIT_STOP, EXIT_STRUCTURE, HOLD, MOVE_STOP, PARTIAL_TP, REDUCE,
     ST_CLOSING, ST_FLAT, TRAIL_ACTIVATE_PCT, TRAIL_GIVEBACK,
     GuardConfig, GuardPosition, apply_decision, check_invariants, decide,
-    should_skip_reduce, trail_tp,
+    SURGE_AMPLITUDE_PTS, amplitude_tp, should_skip_reduce, surge_tp,
+    trail_tp,
 )
 
 CFG = GuardConfig()          # R=5U, max_adds=1, safety=2.5, target_1_R=2
@@ -520,3 +521,77 @@ def test_额度用完后分批止盈终于能被判到():
     d = decide(p, px, CFG, reduce_used=True)
     assert d.action == PARTIAL_TP
     assert d.close_qty == pytest.approx(p.qty / 2.0)
+
+
+# ------------------------------ 5m 单根顺向振幅止盈（用户 2026-11-30 口径）
+def test_振幅止盈多头达标():
+    """形成中的那根 5m 顺向振幅 ≥600 就平，不等收盘。
+
+    这根 close 还在 60000（远没涨完），但 high 已经到 60650 —— 按收盘判
+    就会还回去，用户要的正是这一段。
+    """
+    assert amplitude_tp("long", 60000, 60650, 59900, 60010) == pytest.approx(640.0)
+
+
+def test_振幅止盈差一点不触发():
+    assert amplitude_tp("long", 60000, 60609, 59900, 60010) is None   # 599 点
+
+
+def test_振幅止盈做空对称():
+    assert amplitude_tp("short", 60000, 60100, 59350, 59990) == pytest.approx(640.0)
+    assert amplitude_tp("short", 60000, 60100, 59391, 59990) is None  # 599 点
+
+
+def test_振幅止盈不算入场前已经走掉的那段():
+    """用户自己给的反例：挂 STOP buy @100500，那根 5m 早就涨完了，
+    我们是在顶上成交的 —— 真正只赚 1.9 点，不能算成 600 点就平仓。
+    """
+    assert amplitude_tp("long", 60000, 60600, 59900, 60600) is None
+    # 但入场之后又走了 600，就该平
+    assert amplitude_tp("long", 60000, 61200, 59900, 60600) == pytest.approx(600.0)
+
+
+def test_振幅止盈阈值非法不误触发():
+    assert amplitude_tp("long", 60000, 70000, 59000, 60000, 0) is None
+    assert amplitude_tp("long", 60000, 70000, 59000, 60000, -1) is None
+
+
+def test_振幅止盈方向不认识时不动手():
+    assert amplitude_tp("sideways", 60000, 70000, 50000, 60000) is None
+
+
+def test_振幅止盈默认阈值是用户定的600():
+    assert SURGE_AMPLITUDE_PTS == 600.0
+    from ai_trader.config import DEFAULT_SURGE_AMPLITUDE_PTS
+    assert DEFAULT_SURGE_AMPLITUDE_PTS == 600.0, "配置默认值必须和常量一致"
+
+
+def _feed_5m(o, h, l, c):
+    import types
+    bar = types.SimpleNamespace(open=o, high=h, low=l, close=c)
+    return types.SimpleNamespace(
+        agg=types.SimpleNamespace(current=lambda iv: bar))
+
+
+def test_振幅止盈取的是形成中的那根5m():
+    """close 还在 60020（几乎没动），但 high 已经 60700 —— 盘中就该平。"""
+    f = _feed_5m(60000, 60700, 59990, 60020)
+    assert surge_tp(f, "long", 60010) == pytest.approx(690.0)
+
+
+def test_振幅止盈拿不到行情时安静返回None():
+    """取不到行情不能抛 —— 判不了止盈不能连带把止损也打断。"""
+    import types
+    assert surge_tp(None, "long", 60010) is None
+    assert surge_tp(types.SimpleNamespace(), "long", 60010) is None
+    assert surge_tp(types.SimpleNamespace(
+        agg=types.SimpleNamespace(current=lambda iv: None)),
+        "long", 60010) is None
+
+
+def test_振幅止盈阈值跟配置走():
+    import types
+    f = _feed_5m(60000, 60500, 59990, 60020)          # 490 点
+    assert surge_tp(f, "long", 60010) is None
+    cfg = types.SimpleNamespace(surge_amplitude_pts=400.0)
+    assert surge_tp(f, "long", 60010, cfg) == pytest.approx(490.0)

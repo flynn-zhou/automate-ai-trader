@@ -278,6 +278,95 @@ def should_skip_reduce(action: str, reduce_done: bool) -> bool:
     return str(action) == REDUCE and bool(reduce_done)
 
 
+#: 5m 单根顺向振幅止盈的默认阈值（点）。用户 2026-11-30 口径。
+SURGE_AMPLITUDE_PTS = 600.0
+
+
+def amplitude_tp(direction: str, bar_open: float, bar_high: float,
+                 bar_low: float, entry: float,
+                 pts: float = SURGE_AMPLITUDE_PTS) -> Optional[float]:
+    """5m 单根**顺向振幅**到了 pts 点就立刻止盈（不等这根收盘）。
+
+    用户原话（2026-11-30）：
+      「5m 单根上涨或下跌振幅600点，要接到所有持仓，不管是人工还是系统单。
+        我不是说收盘600，是单根振幅到了这个数，可能会收针的，但是一到600点
+        就平仓没毛病，别等收盘了又错过了！涨幅达到快600点就要注意了，
+        所以是在 5m 形成过程中做止盈决策，不是等收盘！」
+
+    所以判据是**形成中的那根 5m 的极值**（多头看 high、空头看 low），
+    每个 tick 都能满足，而不是等 `close`。这与 `thesis._surprise_hit`
+    的「只用 close-open」是两套口径，不要混用：那个是收盘后给状态机用的，
+    这个是在盘中抢时间的。
+
+    ★ 基准取 `max(开盘价, 入场价)`（做空 `min`），不是纯开盘价。
+      用户自己给过反例：「挂 STOP buy @100500，那根 5m 是 … 就直接止盈了，
+      可我们是在 100500 成交的，真正只赚了 1.9 点」——
+      开盘后先冲 600 点、我们才在顶上成交，那不是我们赚到的 600 点，
+      拿它平仓等于开仓即平、白付手续费。
+
+    Returns:
+        命中返回顺向振幅（点），否则 None。
+    """
+    try:
+        pts = float(pts)
+        if pts <= 0:
+            return None
+        d = str(direction or "").strip().lower()
+        o, h, l, e = float(bar_open), float(bar_high), float(bar_low), float(entry)
+    except (TypeError, ValueError):
+        return None
+    if o <= 0 or h <= 0 or l <= 0:
+        return None
+    if d in ("long", "up", "buy", "1"):
+        base = max(o, e) if e > 0 else o
+        move = h - base
+    elif d in ("short", "down", "sell", "-1"):
+        base = min(o, e) if e > 0 else o
+        move = base - l
+    else:
+        return None
+    return move if move >= pts else None
+
+
+def surge_tp(feed: Any, direction: str, entry: float,
+             tcfg: Any = None) -> Optional[float]:
+    """5m 单根顺向振幅止盈的**唯一入口**（人工仓 / 系统仓共用这一份）。
+
+    用户 2026-11-30：「接到所有持仓，不管是人工还是系统单。」
+    两份实现必然漂移，所以引擎里两个调用点都走这里。
+
+    ★ 取的是**正在形成**的那根 5m（`feed.agg.current(300000)`），不是收盘后
+      的历史 K：等收盘就把最肥的一段还回去了，这条规则的全部价值在「不等」。
+
+    Returns:
+        命中返回顺向振幅（点），否则 None（含取不到行情的情况）。
+        取不到就返回 None —— 判不了止盈，但绝不能因此阻断止损。
+    """
+    try:
+        agg = getattr(feed, "agg", None)
+        cur = getattr(agg, "current", None)
+        bar = cur(300000) if cur is not None else None
+    except Exception:
+        return None
+    if bar is None:
+        return None
+    pts = SURGE_AMPLITUDE_PTS
+    if tcfg is not None:
+        try:
+            pts = float(getattr(tcfg, "surge_amplitude_pts", pts) or pts)
+        except (TypeError, ValueError):
+            pts = SURGE_AMPLITUDE_PTS
+    try:
+        return amplitude_tp(
+            direction,
+            float(getattr(bar, "open", getattr(bar, "o", 0.0)) or 0.0),
+            float(getattr(bar, "high", getattr(bar, "h", 0.0)) or 0.0),
+            float(getattr(bar, "low", getattr(bar, "l", 0.0)) or 0.0),
+            float(entry or 0.0), pts)
+    except (TypeError, ValueError):
+        return None
+
+
 #: 接管仓（人工仓）的 MFE 回撤止盈参数。
 #:
 #: ★ 为什么接管仓需要它：`_guard_position_for_adopted()` 把 `target_price`

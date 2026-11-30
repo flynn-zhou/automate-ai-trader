@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""实盘对账接管「查不到开仓价」的持仓：三条兜底分支必须都不留 0 止损。
+"""实盘对账接管「查不到开仓价」的持仓：成本兜底 + 接管本身的不变量。
+
+★ 2026-11-30 起「接管必须派生止损」已被用户裁决推翻，详见下方说明。
 
 为什么单独写（第 104 轮）：
   第 100 轮覆盖率审计显示 reconcile_live 的 251-252、260-265、267-268 从未执行，
@@ -27,6 +29,18 @@
 
   所以这轮要钉住的不变量是：**接管出来的仓位，止损价绝不能是 0；
   放弃接管时，绝不能留下一个假的 pos。**
+
+★★ 2026-11-30 用户裁决：上面最后一句「止损价绝不能是 0」**已被推翻**。
+
+  用户原话：「我希望系统对我的手工单，止损不要动我的，我自己管理，
+  止盈你来接管。」所以现在接管人工仓时**不派生止损**，`stop` 精确为 0.0，
+  并记一条 `adopted_no_stop` 风险事件留痕（「禁止静默消失」的精神不变）。
+  守卫侧 P0/P1/棘轮由 `position_guard.decide` 的 `_no_stop` 分流关闭，
+  止盈侧（P2/P3/MFE 回撤/5m 振幅）照常。
+
+  本文件里三条接管测试已按新政策改写，**看到 stop == 0 不是回归，是裁决**。
+  仍然有效的旧不变量：接管本身必须成功（不许因为「没止损」就放弃接管），
+  以及「既无开仓价也无行情价时放弃接管，绝不留下假的 pos」。
 """
 import os
 import sys
@@ -119,6 +133,40 @@ def _mk(qty=QTY, entry=0.0, last_px=PX, cost_basis=0.0):
     return eng, ex, tdb, feed
 
 
+def _spy_risk(tdb):
+    """包一层 `db.log_risk`，记录「接管时到底记了哪些风险事件」。
+
+    ★ 为什么用 spy 而不是事后查 risk_events 表：`log_risk` 是异步入队，
+      直接抢读会读到空表（这个坑见下面 test_last_price_is_the_fallback 的注释，
+      以及 tests/test_order_failure_backoff.py:153）。spy 只回答
+      「有没有被调用」，和落盘时序无关，断言更稳。
+    """
+    calls = []
+    real = tdb.log_risk
+
+    def _rec(kind, detail=""):
+        calls.append((kind, detail))
+        return real(kind, detail)
+
+    tdb.log_risk = _rec
+    return calls
+
+
+def _assert_no_stop_evidence(calls, tag):
+    """接管仓「没有止损价」这件事必须留痕：记 adopted_no_stop，且文本说得清。
+
+    这是旧政策「禁止静默消失」精神的延续：不派生止损可以，但**不能悄悄不派生**，
+    否则事后复盘只能看到「stop=0」，分不清是裁决、是漏写、还是派生失败。
+    """
+    hits = [d for (k, d) in calls if k == "adopted_no_stop"]
+    assert hits, (
+        u"%s 时接管出的仓 stop=0，却没有记 adopted_no_stop —— 保护静默消失了。"
+        u"实际记录：%r" % (tag, [k for k, _ in calls]))
+    assert (u"不派生" in hits[0]) and (u"用户" in hits[0]), (
+        u"adopted_no_stop 的事件文本没说清「不派生止损 / 止损由用户管理」：%r"
+        % (hits[0],))
+
+
 def test_cost_basis_is_used_when_available() :
     """cost_basis 能算出正数时，接管必须【用真实成本】，不能退回现价。"""
     import asyncio
@@ -174,76 +222,93 @@ def test_no_entry_and_no_price_abandons_the_takeover():
         tdb.stop()
 
 
-def test_adopted_position_never_has_a_zero_stop():
-    """不变量：不管成本从哪来，接管出来的止损价都不能是 0。
+def test_adopted_position_has_no_derived_stop():
+    """不变量（2026-11-30 起）：接管仓**不派生**止损，stop 精确 == 0.0，且必须留痕。
 
-    0 的含义是「永远满足止损」——多头永不触发、空头开机即平，两种都是灾难。
+    ── 这条原来守的是 11-24 的旧不变量 ──
+    旧名字 `test_adopted_position_never_has_a_zero_stop`，断言「不管成本从哪来，
+    接管都必须派生一个止损价，且止损距离 = 爆仓距离 / 安全倍数」。
+    立它的理由是旧数学里 stop=0 意味着 `price <= 0` 恒为假 =「永不触发止损」。
 
-    ★ 2026-11-24 修正：这里以前断言 `entry * (1 - 25%)`，把缺陷当成了期望值。
-      生产实测（22 倍杠杆、0.032 BTC @ 60880、权益 114U）：
-          逐仓爆仓价 58356（距入场 4.15%）
-          25% 止损    45660 → 比爆仓价还低 12696 点
-      价格永远先爆仓，那个止损**一次都不可能触发**。
-      现在断言真正该成立的不变量：止损距离 < 爆仓距离。
+    ── 为什么被 2026-11-30 的用户裁决推翻 ──
+    用户原话：「我希望系统对我的手工单，止损不要动我的，我自己管理，
+    止盈你来接管。」而且那张派生出来的止损本身也是假的：派生公式按**配置**杠杆
+    （≈22×）算 1.6182%，账户实际 69×、真实爆仓距离 ≈1.03%，于是推出来的止损
+    落在爆仓价**外面**，一次都不会成交——看板显示「保护已设好」，
+    实际是一句永远不兑现的话，比没有止损更糟（本仓库硬规矩：禁止静默伪造状态）。
+
+    ── 现在守什么 ──
+      · `stop` **精确 == 0.0**（不是「随便什么都行」）；
+      · 必须记 `adopted_no_stop`，事件文本能看出「不派生 / 止损由用户管理」
+        —— 旧政策「禁止静默消失」的精神延续；
+      · 接管本身照常成功（不能因为「没止损价」就放弃接管）。
+
+    ★ 看到 stop == 0 请**不要**「顺手修回去」：这是用户裁决，不是回归。
     """
     import asyncio
     for cb in (0.0, 50000.0, 120000.0):
         eng, ex, tdb, feed = _mk(entry=0.0, cost_basis=cb)
+        calls = _spy_risk(tdb)
         try:
             asyncio.get_event_loop().run_until_complete(eng.reconcile_live())
-            assert eng.adopted_pos is not None
-            stop = eng.adopted_pos["stop"]
-            entry = eng.adopted_pos["entry"]
-            assert stop > 0, (
-                u"cost_basis=%r 时接管出的止损价是 %r —— 保护静默消失" % (cb, stop))
-            # 止损必须落在入场价的【亏损侧】（多头在下）
-            assert stop < entry, (
-                u"多头止损不在成本下方：stop=%r entry=%r" % (stop, entry))
-            # 止损距离必须严格小于爆仓距离，否则止损永远不触发
-            liq_pct = eng._liq_distance_pct()
-            assert liq_pct > 0, u"算不出爆仓距离，无法校验止损有效性"
-            stop_pct = (entry - stop) / entry * 100.0
-            assert stop_pct < liq_pct, (
-                u"止损距离 %.3f%% 不小于爆仓距离 %.3f%% —— 这个止损永远不会触发"
-                % (stop_pct, liq_pct))
-            # 而且必须等于「爆仓距离 / 安全倍数」这一个唯一口径
-            assert stop_pct == pytest.approx(eng._stop_distance_pct(entry),
-                                             rel=1e-9), (
-                u"止损没有走 sizing 派生口径：%.4f%%" % stop_pct)
+            assert eng.adopted_pos is not None, (
+                u"cost_basis=%r 时交易所持仓没能接管，引擎会认为自己空仓" % (cb,))
+            assert eng.adopted_pos["stop"] == 0.0, (
+                u"cost_basis=%r 时接管出 stop=%r —— 按 11-30 裁决不得派生止损，"
+                u"必须精确为 0.0" % (cb, eng.adopted_pos["stop"]))
+            _assert_no_stop_evidence(calls, u"cost_basis=%r" % (cb,))
         finally:
             tdb.stop()
 
 
-def test_short_takeover_stop_is_above_entry():
-    """空头接管：止损必须落在开仓价【上方】，且仍在爆仓价内侧。"""
+def test_short_takeover_also_has_no_derived_stop():
+    """空头接管同多头：stop 精确 == 0.0，不再断言「止损落在开仓价上方」。
+
+    ── 这条原来守的是 11-24 的旧不变量 ──
+    旧名字 `test_short_takeover_stop_is_above_entry`，断言空头必须派生一个
+    落在开仓价**上方**、且在爆仓价内侧的止损（多空对称的另一半）。
+
+    ── 为什么被 2026-11-30 的用户裁决推翻 ──
+    同多头那条：用户要「止损不要动我的，我自己管理，止盈你来接管」。
+    派生止损只在配置杠杆下自洽（公式用 22× 假设，实盘 69×），
+    挂上去落在爆仓价外面、永远不兑现，属于「伪造保护状」。
+
+    ── 现在守什么 ──
+    空头接管也必须成功、`stop` 精确 == 0.0、且留 `adopted_no_stop` 证据。
+    （不必再验方向：没有止损价就没有「在哪一侧」这回事。）
+
+    ★ 不要改回 `stop > entry`。
+    """
     import asyncio
     eng, ex, tdb, feed = _mk(qty=-QTY, entry=0.0, cost_basis=60000.0)
+    calls = _spy_risk(tdb)
     try:
         asyncio.get_event_loop().run_until_complete(eng.reconcile_live())
         assert eng.adopted_pos is not None, "交易所空头持仓没能接管"
         assert eng.adopted_pos["side"] == "short"
-        stop = eng.adopted_pos["stop"]
-        entry = eng.adopted_pos["entry"]
-        assert stop > entry, u"空头止损落在成本下方，方向反了"
-        # ★ 同上：不再是 25%，而是「爆仓距离 / 安全倍数」，必须在内侧
-        stop_pct = (stop - entry) / entry * 100.0
-        liq_pct = eng._liq_distance_pct()
-        assert stop_pct < liq_pct, (
-            u"空头止损距离 %.3f%% 不小于爆仓距离 %.3f%% —— 永远不会触发"
-            % (stop_pct, liq_pct))
-        assert stop_pct == pytest.approx(eng._stop_distance_pct(entry), rel=1e-9)
+        assert eng.adopted_pos["stop"] == 0.0, (
+            u"空头接管出 stop=%r —— 按 11-30 裁决不得派生止损，必须精确为 0.0"
+            % (eng.adopted_pos["stop"],))
+        _assert_no_stop_evidence(calls, u"空头接管")
     finally:
         tdb.stop()
 
 def test_broken_risk_log_does_not_block_the_takeover():
-    """风险记录写失败时，接管仍必须完成。
+    """风险记录写失败时，接管仍必须完成，且 stop 精确 == 0.0。
 
-    这条守的不变量：交易所真的有币、数据库以为空仓——这种状态下引擎不会再开新仓
-    是对的，但如果【拒绝接管】，它就永远认为自己空仓，止损打在一个不存在的仓上。
-    所以「记不上风险事件」绝不能变成「不接管」。
+    ── 旧政策下的含义（11-24）──
+    这条当时还额外断言「接管出的止损价不能是 0」，即「派生止损」也是接管的一部分。
 
-    反过来说，这个 try/except 也不能吞掉信息：engine.py:256 那条 CRITICAL
-    已经把「只能以当前价当成本」喊出来了，信息没丢，所以这里吞异常是可以接受的。
+    ── 2026-11-30 用户裁决后的含义 ──
+    「接管不该派生止损」+「日志坏了不许阻断接管」两件事现在同时成立。
+    留痕（`adopted_no_stop`）是**尽力而为**：它写不进去时只能靠
+    `logger.warning` 留下声音，但**绝不能**因此退出接管——
+    交易所真的有币、数据库以为空仓，若拒绝接管，引擎会永远认为自己空仓，
+    风控与止盈全都不作用在这笔真实敞口上。
+
+    守的不变量：`log_risk` 抛异常 → 接管照常成功 → `stop == 0.0`（精确）。
+    注意这里**不能**要求 `adopted_no_stop` 存在（写日志的通道本身坏了），
+    但可以要求它「没有把 stop 改成别的值」（不许退回派生一个止损来「补保护」）。
     """
     import asyncio
     eng, ex, tdb, feed = _mk(entry=0.0, cost_basis=0.0)
@@ -255,7 +320,11 @@ def test_broken_risk_log_does_not_block_the_takeover():
         asyncio.get_event_loop().run_until_complete(eng.reconcile_live())
         assert eng.adopted_pos is not None, (
             u"风险记录写失败就把接管也放弃了 —— 引擎会认为自己空仓，"
-            u"而交易所真的有币，止损打在一个不存在的仓上。")
-        assert eng.adopted_pos["stop"] > 0, u"接管出的止损价不能是 0"
+            u"而交易所真的有币，止损/止盈都作用不到这笔真实敞口上。")
+        assert eng.adopted_pos["stop"] == 0.0, (
+            u"接管出的 stop=%r —— 按 11-30 裁决不派生止损，日志坏了也不许"
+            u"退回派生一个止损来「补保护」" % (eng.adopted_pos["stop"],))
+        # 记账（log_trade）走的不是 log_risk，接管必须照样落了成交记录
+        assert eng.adopted_pos["qty"] == pytest.approx(QTY)
     finally:
         tdb.stop()

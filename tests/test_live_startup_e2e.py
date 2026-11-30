@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ai_trader import main as main_mod
 from ai_trader.config import AppCfg
+from ai_trader.trade_db import TradeDB
 from tools.fake_binance import FakeBinance
 
 
@@ -196,10 +197,27 @@ async def test_live_perp_startup_sets_leverage(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_live_startup_adopts_existing_position(tmp_path, monkeypatch):
-    """账户里已有 BTC 时，启动对账必须把它接过来、算出止损、并且记账成功。
+    """账户里已有 BTC 时，启动对账必须把它接过来、**不派生止损**、并且记账成功。
 
     真实场景：上次进程开仓后崩了，或用户手工买过币。
     不接管的话系统以为空仓，会在有持仓的状态下再买一次。
+
+    ── 这条原来守的是 11-24 的旧不变量 ──
+    旧断言「接管后止损 > 0 且低于成本」：接管必须替人工仓派生一个止损价。
+
+    ── 为什么被 2026-11-30 的用户裁决推翻 ──
+    用户原话「我希望系统对我的手工单，止损不要动我的，我自己管理，止盈你来接管。」
+    而且派生止损按配置杠杆算距离、实盘杠杆远高，落地价在爆仓价外面，永不成交——
+    那是伪造保护状。
+
+    ── 现在守什么 ──
+      · 接管成功，且只进 `adopted_pos`（不许混进系统仓槽 `self.pos`）；
+      · `stop` **精确 == 0.0**；
+      · 交易所侧没有系统挂的止损/条件单；
+      · 必须留 `adopted_no_stop` 风险事件（禁止静默消失）；
+      · 启动链路仍然没有 engine_error。
+
+    ★ 不要改回 `stop > 0`。
     """
     fake = await FakeBinance(usdt=0.0, price=77815.0).start()
     # ★ 永续的持仓事实在 positionRisk 里（现货那个 `btc=` 字段对合约无效）。
@@ -210,6 +228,17 @@ async def test_live_startup_adopts_existing_position(tmp_path, monkeypatch):
         _patch(monkeypatch, fake)
         monkeypatch.setattr(main_mod, "Feed", lambda c, st: StubFeed(c, st))
         monkeypatch.setattr(main_mod, "Store", StubStore)
+
+        # 记录风险事件：log_risk 是异步入队，跑完直接查表可能读到空，
+        # 所以包一层类方法记录调用（不改变行为），断言与落盘时序无关。
+        risks = []
+        _real_log_risk = TradeDB.log_risk        # 未绑定函数
+
+        def _spy_log_risk(self, kind, detail=""):
+            risks.append((kind, detail))
+            return _real_log_risk(self, kind, detail)
+
+        monkeypatch.setattr(TradeDB, "log_risk", _spy_log_risk)
 
         captured = {}
         RealEngine = main_mod.DecisionEngine
@@ -234,8 +263,30 @@ async def test_live_startup_adopts_existing_position(tmp_path, monkeypatch):
             "接管来的人工仓不该进 self.pos（那是系统仓的槽）—— "
             "混进去就等于把用户手工仓洗成策略仓")
         assert pos["qty"] == pytest.approx(0.002, rel=1e-9)
-        assert pos["stop"] > 0, "接管后止损为 0，等于没有保护"
-        assert pos["stop"] < pos["entry"], "多头止损价应该低于成本"
+        assert pos["stop"] == 0.0, (
+            "接管后 stop=%r —— 按 11-30 裁决不派生止损，必须精确为 0.0"
+            % (pos["stop"],))
+
+        # 交易所侧不得有系统挂的止损单：条件单走 /fapi/v1/algoOrder，
+        # 既不该有下单请求，挂单簿里也不该有 AI- 前缀的 STOP 单。
+        assert ("POST", "/fapi/v1/algoOrder") not in fake.calls, (
+            "启动接管向交易所发了条件单下单请求（%r）—— 按裁决不得派生止损"
+            % ([c for c in fake.calls if c[0] == "POST"],))
+        ai_stops = [o for o in fake.order_book.values()
+                    if str(o.get("clientOrderId", "")).startswith("AI-")
+                    and "STOP" in str(o.get("type", "")).upper()]
+        assert not ai_stops, (
+            "接管之后交易所侧有系统止损单：%r"
+            % ([(o.get("clientOrderId"), o.get("type")) for o in ai_stops],))
+
+        # 必须留下「无系统侧保护」的证据（禁止静默消失）。
+        hits = [d for (k, d) in risks if k == "adopted_no_stop"]
+        assert hits, (
+            "接管出 stop=0 的仓却没记 adopted_no_stop —— 保护静默消失了。"
+            "实际记录：%r" % ([k for k, _ in risks],))
+        assert ("不派生" in hits[0]) and ("用户" in hits[0]), (
+            "adopted_no_stop 的文本没说清「不派生止损 / 止损由用户管理」：%r"
+            % (hits[0],))
 
         kinds = dict((k, d) for k, d in _risk_kinds(cfg.store.path))
         assert "engine_error" not in kinds, (

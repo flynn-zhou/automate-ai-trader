@@ -456,11 +456,28 @@ def decide(pos: GuardPosition, price: float, cfg: GuardConfig,
         return GuardDecision(HOLD, "价格无效（%r），跳过本轮" % (price,), m)
 
     # ------------------------------- P0 保命减仓（最高优先级，禁止被 K 线否决）
+    # ------------------------- 「无止损档案」语义（2026-11-30 用户裁决 C）
+    #   用户原话：「我希望系统对我的手工单，止损不要动我的，我自己管理，
+    #             止盈你来接管」。
+    #   手工单没有止损价时，系统**不派生、不挂单、不判定**风险线。
+    #
+    #   ★ 为什么必须显式分流，不能就这么往下跑：
+    #     `d_stop() = sign*(avg_entry - stop_price)`，stop=0 时它不是 0 而是
+    #     **入场价本身**；`remaining_to_stop() = d_stop - adverse` 会立刻 <=0，
+    #     于是"没有止损"被读成"已经越过止损" → P1 当场全场强平。
+    #     实测（入场 59587、真实爆仓 1.03%）：structural_buffer 0.0103、
+    #     减仓比例 99.59%、decide 返回 EXIT_STOP。这正是事故的形状。
+    #
+    #   所以：没有止损价 → P0-a / P0-b / P1 / 棘轮 全部不参与，
+    #         只跑止盈侧（P2 结构离场、P3 分批止盈）。棘轮也要关：
+    #         MOVE_STOP 会把 stop 重新设成正数，等于系统又把止损管回去了。
+    _no_stop = float(getattr(pos, "stop_price", 0.0) or 0.0) <= 0
+
     buffer_now = pos.liq_buffer(price)
-    past_stop = pos.remaining_to_stop(price) <= 0
+    past_stop = (not _no_stop) and pos.remaining_to_stop(price) <= 0
 
     # P0-a 紧急：价格已经逼近爆仓（不足半个止损宽度），减仓也来不及 -> 直接离场
-    if buffer_now < 0.5:
+    if (not _no_stop) and buffer_now < 0.5:
         return GuardDecision(
             EXIT_STOP,
             "P0 紧急：距爆仓仅 %.2f 个止损宽度 -> 立即全部离场" % buffer_now, m)
@@ -468,7 +485,8 @@ def decide(pos: GuardPosition, price: float, cfg: GuardConfig,
     # P0-b 结构性缓冲被压薄（加仓过多 / 保证金被抽走）-> 减仓修复
     #   ★ 额度用完后**跳过这一条继续往下判**（见 decide 的 docstring）：
     #     不许变成"拒绝减仓 → 返回 HOLD"，那等于用一次拒绝换掉后面所有规则。
-    if (not past_stop and not should_skip_reduce(REDUCE, reduce_used)
+    if (not _no_stop and not past_stop
+            and not should_skip_reduce(REDUCE, reduce_used)
             and pos.structural_buffer() < cfg.safety_multiple):
         f = _reduce_fraction_for_buffer(pos, cfg.safety_multiple)
         if f >= 1.0:
@@ -484,6 +502,8 @@ def decide(pos: GuardPosition, price: float, cfg: GuardConfig,
                 m, new_qty=pos.qty - cut, close_qty=cut)
 
     # ------------------------------- P1 止损（含一次性恐慌插针修正）
+    #   `_no_stop` 时整条 P1 不参与：没有风险线就没有"越过风险线"这回事，
+    #   止损由用户自己在交易所侧管理（见上面「无止损档案」注释）。
     if past_stop:
         if (kline is not None and getattr(kline, "panic_flush", False)
                 and not pos.stop_delay_used and buffer_now >= 3.0):
@@ -563,7 +583,9 @@ def decide(pos: GuardPosition, price: float, cfg: GuardConfig,
             new_stop=new_stop, new_target=new_target)
 
     # ------------------------------- 止损棘轮（只朝有利方向）
-    ratchet = _ratchet_stop(pos, price, cfg, profit_R)
+    #   无止损档案时不做棘轮：MOVE_STOP 会把 stop 重新设成正数，
+    #   等于系统绕个弯又把用户的止损管回去了。
+    ratchet = None if _no_stop else _ratchet_stop(pos, price, cfg, profit_R)
     if ratchet is not None:
         return ratchet
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""实盘启动对账：现货必须能对账，且不能把止损算成 0。
+"""实盘启动对账：现货必须能对账；接管仓**不派生**止损（stop == 0，留 adopted_no_stop）。
 
 事故背景（2026-11-01 代码审查发现）：
 reconcile_live() 对 name in ("live","spot") 都会调用 self.ex.position()，
@@ -10,6 +10,13 @@ reconcile_live() 对 name in ("live","spot") 都会调用 self.ex.position()，
 第二个坑：现货查不到开仓价（交易所只记余额）。如果拿 0 兜底，
 止损价会被算成 0，"现价 <= 0" 永远不成立……但反过来如果写成 0 又当成本，
 任何价格都会触发止损。总之 entry 不能是 0。
+
+★★ 2026-11-30 用户裁决（推翻了 11-24 的政策）：
+  用户原话「我希望系统对我的手工单，止损不要动我的，我自己管理，止盈你来接管。」
+  于是「接管必须派生止损」这条不再成立：接管仓 `stop` 精确为 0.0，
+  并记一条 `adopted_no_stop` 留痕，系统侧不再在交易所挂 STOP_MARKET。
+  本文件下面那条接管测试已按新政策改写——`stop == 0` 是裁决，不是回归。
+  （entry 仍然不能是 0：成本必须真实，否则盈亏与看板全错。）
 """
 import os
 import sys
@@ -126,15 +133,37 @@ async def test_reconcile_passes_when_matched():
 
 
 @pytest.mark.asyncio
-async def test_reconcile_adopts_unknown_position_without_zero_stop():
-    """交易所有币、数据库没有：要接管，但止损绝不能算成 0。"""
+async def test_reconcile_adopts_unknown_position_without_system_stop():
+    """交易所有币、数据库没有：必须接管；但系统**不派生**止损（stop 精确 == 0.0）。
+
+    ── 旧名字 / 旧不变量（11-24 政策）──
+    旧名字 `test_reconcile_adopts_unknown_position_without_zero_stop`，
+    断言「接管要成功，但止损绝不能算成 0（会变成一开机就平仓）」，
+    也就是要求系统替人工仓派生一个止损价并记进成交记录（`stop_price > 0`）。
+
+    ── 为什么被 2026-11-30 的用户裁决推翻 ──
+    用户原话：「我希望系统对我的手工单，止损不要动我的，我自己管理，
+    止盈你来接管。」另外，派生出来的那个止损在实盘杠杆下落在爆仓价外面，
+    永远不会成交——那是「伪造保护状」，比没有止损更糟。
+
+    ── 现在守什么 ──
+      1. 接管本身必须成功，来源不明的仓不许进系统仓槽；
+      2. `stop` **精确 == 0.0**，成交记录里的 `stop_price` 也是 0.0；
+      3. 必须留痕：`log_risk("adopted_no_stop", ...)`，文本能看出
+         「不派生 / 止损由用户管理」——旧政策「禁止静默消失」的精神延续；
+      4. 账实不符仍然必须踩第 6 条闸（硬停等人查）。
+
+    ★ 不要改回 `stop > 0`：0 是裁决结果，不是漏算。
+    """
     eng, ex, feed, db = _env(btc=0.003, px=30000.0)
     eng.pos = None
     eng.db = db
     await eng.reconcile_live()
     assert eng.adopted_pos is not None, "必须接管交易所的持仓"
     assert eng.pos is None, "来源不明的仓不许进系统仓槽（会被当成策略仓管理）"
-    assert eng.adopted_pos["stop"] > 0, "止损价不能是 0（会变成一开机就平仓）"
+    assert eng.adopted_pos["stop"] == 0.0, (
+        "接管仓 stop=%r —— 按 11-30 裁决不派生止损，必须精确为 0.0（让守卫走 "
+        "_no_stop 分流：关闭 P0/P1/棘轮，只保留止盈）" % (eng.adopted_pos["stop"],))
     assert eng.adopted_pos["qty"] == pytest.approx(0.003)
 
     # 接管必须【真的写入一条成交记录】。
@@ -144,10 +173,19 @@ async def test_reconcile_adopts_unknown_position_without_zero_stop():
     assert len(db.logged) == 1, "接管持仓没有写入成交记录（实际 %d 条）" % len(db.logged)
     rec = db.logged[0]
     assert rec["qty"] == pytest.approx(0.003)
-    assert rec["entry_price"] > 0
-    assert rec["stop_price"] > 0
+    assert rec["entry_price"] > 0, "成本必须是真实的正数（0 成本会让盈亏全错）"
+    assert rec["stop_price"] == 0.0, (
+        "成交记录里的 stop_price=%r —— 不该有系统派生的止损" % (rec["stop_price"],))
     assert rec["paper"] == 0, "实盘接管的记录必须标记为非纸面"
     assert rec["strategy"] == "trend", "接管记录必须带上策略名"
+
+    # 必须留下「无系统侧保护」的证据（禁止静默消失）。
+    hits = [d for (k, d) in db.risks if k == "adopted_no_stop"]
+    assert hits, (
+        "接管出 stop=0 的仓却没记 adopted_no_stop —— 保护静默消失了。"
+        "实际记录：%r" % ([k for k, _ in db.risks],))
+    assert ("不派生" in hits[0]) and ("用户" in hits[0]), (
+        "adopted_no_stop 的文本没说清「不派生止损 / 止损由用户管理」：%r" % (hits[0],))
 
     # 接管之后必须踩第 6 条闸（账实不符 = 停下来等人查）。
     # 以前这里只接管不停，等于"不一致？修正一下继续交易"。

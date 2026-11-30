@@ -595,3 +595,42 @@ def test_振幅止盈阈值跟配置走():
     assert surge_tp(f, "long", 60010) is None
     cfg = types.SimpleNamespace(surge_amplitude_pts=400.0)
     assert surge_tp(f, "long", 60010, cfg) == pytest.approx(490.0)
+
+
+# ------------------------ 用户裁决 C：手工单止损不归系统，只接管止盈
+def _no_stop_pos(liq=99.0, avg=100.0):
+    """没有止损价的手工仓（用户自己在交易所侧管止损）。"""
+    return GuardPosition(symbol="BTCUSDT", direction="long", avg_entry=avg,
+                         qty=1.0, stop_price=0.0, liq_price=liq,
+                         initial_risk=1.0)
+
+
+def test_没有止损价时不许当场强平():
+    """★ 事故形状：stop=0 时 `d_stop()` 算成入场价，"没有止损"被读成
+    "已经越过止损"，P1 会当场全场强平（实测返回 EXIT_STOP）。"""
+    p = _no_stop_pos()
+    assert decide(p, 100.0, CFG).action == HOLD
+    assert decide(p, 100.0, CFG, reduce_used=True).action == HOLD
+
+
+def test_没有止损价时也不许减仓():
+    """structural_buffer 用垃圾几何算出 0.01 倍，会判减仓 99%+。"""
+    p = _no_stop_pos()
+    d = decide(p, 100.0, CFG)
+    assert d.action not in (REDUCE, EXIT_STOP), d.reason
+
+
+def test_没有止损价时止盈侧照常工作():
+    """用户要的正是这个：止损我自己管，**止盈你接管**。"""
+    p = _no_stop_pos()
+    px = 100.0 + 2.0 * (p.initial_risk / p.qty)      # 2R
+    d = decide(p, px, CFG, kline=FakeKline(intent="exhaustion"))
+    assert d.action == EXIT_STRUCTURE
+    assert decide(p, px, CFG).action == PARTIAL_TP
+
+
+def test_没有止损价时不做棘轮():
+    """棘轮会 MOVE_STOP 把 stop 设回正数 = 系统又把止损管回去了。"""
+    p = _no_stop_pos()
+    px = 100.0 + 1.0 * (p.initial_risk / p.qty)      # 1R
+    assert decide(p, px, CFG).action != MOVE_STOP

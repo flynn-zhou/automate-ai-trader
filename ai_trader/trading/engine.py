@@ -2079,24 +2079,34 @@ class DecisionEngine:
                 #   （`sizing.derive().max_stop_distance_pct`）。这个公式本来
                 #   就写在仓库里、给挂单策略用（1.618%），且天然满足
                 #   「止损永远先于爆仓」，不需要另立一套规则。
-                _stop_pct = self._stop_distance_pct(entry)
-                if _stop_pct <= 0:
-                    # 算不出来的唯一可能是仓位参数不可用。此时宁可沿用旧口径
-                    # 也不能给 0（0 = 永不止损），但必须喊出来。
-                    _stop_pct = float(self.tcfg.trend_stop_pct)
-                    logger.error(
-                        "接管仓算不出安全止损距离（仓位参数不可用），退回 "
-                        "trend_stop_pct=%.2f%%——这一笔的保护位可能晚于爆仓", _stop_pct)
-                    try:
-                        self.db.log_risk("adopted_stop_fallback",
-                                         "无法计算安全止损距离，退回 %.2f%%" % _stop_pct)
-                    except Exception:
-                        pass
-                stop = (entry * (1 - _stop_pct / 100.0) if side == "long"
-                        else entry * (1 + _stop_pct / 100.0))
-                logger.info(
-                    "[对账] 接管仓止损按爆仓距离推导：%.3f%%（入场 %.2f -> 止损 %.2f）",
-                    _stop_pct, entry, stop)
+                # ★★ 2026-11-30 用户裁决 C：**不再派生止损单**。
+                #   用户原话：「我希望系统对我的手工单，止损不要动我的，
+                #   我自己管理，止盈你来接管」。
+                #
+                #   以前这里按 `_stop_distance_pct()` 推 1.6182% 并在交易所挂
+                #   一张 STOP_MARKET，而那个公式假设的是配置杠杆（≈22×）。
+                #   账户实际 69×、真实爆仓距离 ≈1.03% —— 推出来的止损落在
+                #   **爆仓价外面**，那张单永远不会成交：看板上显示"保护已设好"，
+                #   实际是一句永远不兑现的话，比没有止损更糟
+                #   （这个仓库的硬规矩：禁止静默伪造状态）。
+                #
+                #   现在：没有止损价就**不造**。守卫侧同时关闭 P0/P1/棘轮
+                #   （见 `position_guard.decide` 的 `_no_stop` 分流），
+                #   止盈侧（P2 结构离场 / P3 分批止盈 / MFE 回撤 / 5m 振幅）照常。
+                #   系统侧那张旧单会被 `_sync_adopted_stop_order` 自动撤掉
+                #   （它见 stop<=0 就撤），所以不会留下一张假保护。
+                stop = 0.0
+                logger.warning(
+                    "[对账] 接管仓没有止损价 → 按裁决**不派生止损单**："
+                    "止损由你自己在交易所侧管理，系统只接管止盈。"
+                    "本仓目前没有系统侧保护位（会记一条 adopted_no_stop）")
+                try:
+                    self.db.log_risk(
+                        "adopted_no_stop",
+                        "接管仓无止损价，按裁决不派生（stop=0）；"
+                        "止损由用户管理，系统只接管止盈")
+                except Exception:
+                    pass
                 # ★ 合并规则：只允许同向累加（用户分几次加仓是正常的）；
                 #   反向意味着用户先平再反手，那是「关掉旧仓 + 开新仓」两件事，
                 #   不能用一次"合并"糊过去 —— 拒绝并交给人工。
@@ -3982,30 +3992,32 @@ class DecisionEngine:
         except Exception:
             pass
 
-        # ---- F4：`stop <= 0` 不是"止损在 0 元" ----
-        #   唐奇安策略**合法地不设硬止损**（`_fallback_stop` 第 445 行），
-        #   它的 stop 就是 0。而守卫把 stop=0 读成"入场价下方一整个入场价"
-        #   的距离：d_stop = entry，结构性缓冲 = 爆仓距离/入场价 ≈ 0.04 倍，
-        #   于是判「减仓 98%」—— 那不是守卫激进，是我们在用错的语言问它。
-        #   人工仓不该出现这种状态（接管时就算好了止损），所以这里**补一个**
-        #   而不是跳过：补的是"爆仓距离/安全倍数"，数学上保证先于爆仓触发。
+        # ---- `stop <= 0`：**不补、不派生**（2026-11-30 用户裁决 C）----
+        #   用户原话：「我希望系统对我的手工单，止损不要动我的，我自己管理，
+        #             止盈你来接管」。
+        #
+        #   这里以前是"补一个止损"（F4，为唐奇安策略合法不设硬止损写的）：
+        #   `_stop_distance_pct()` 推一个 1.6182% 写回 `pos["stop"]`。
+        #   它会在接管后**第一根已收盘 15m** 就把派生止损写回去，然后
+        #   `_sync_adopted_stop_order` 见 stop>0 又重新在交易所挂单 ——
+        #   于是裁决 C 在一轮 15m 之内被静默推翻，`position_guard` 的
+        #   `_no_stop` 分流也随之失效。这正是必须删掉它的原因。
+        #
+        #   ★ 现在：没有止损价就一直保持 0。守卫侧由 `decide()` 的 `_no_stop`
+        #     分流处理（P0/P1/棘轮不参与，止盈侧照常），不靠伪造一个价位兜。
+        #   ★ 但不能静默：每轮只在状态变化时喊一次（见 `_no_stop_warned`）。
         if stop <= 0 and entry > 0:
-            _pct = self._stop_distance_pct(entry)
-            if _pct > 0:
-                stop = (entry * (1 - _pct / 100.0) if up
-                        else entry * (1 + _pct / 100.0))
-                pos["stop"] = stop
-                logger.error("[接管] 人工仓没有止损价 → 按爆仓距离推导 %.3f%% "
-                             "补一个 %.2f（入场 %.2f）", _pct, stop, entry)
-                self.db.log_risk("adopted_stop_missing_repaired",
-                                 "按 %.3f%% 补止损 %.2f（入场 %.2f）"
-                                 % (_pct, stop, entry))
-            else:
-                self._log_decision(
-                    bars_by_iv, price, 0.0, now_ms, None, "watch",
-                    "接管仓没有止损价且算不出安全距离 —— 需人工介入"
-                    "（不调用守卫，避免把 stop=0 读成「止损在 0 元」）")
-                return
+            if not pos.get("_no_stop_warned"):
+                pos["_no_stop_warned"] = True
+                logger.warning(
+                    "[接管] 人工仓没有止损价 → 按裁决 C 不派生（止损由用户管理，"
+                    "系统只接管止盈）。本仓无系统侧保护位")
+                try:
+                    self.db.log_risk(
+                        "adopted_no_stop",
+                        "接管仓无止损价，按裁决不派生；止损由用户管理")
+                except Exception:
+                    pass
 
         from . import kline_intent as _ki
         from .exit_executor import HOLD as _EX_HOLD
@@ -7731,6 +7743,19 @@ class DecisionEngine:
         self._liq_src = src
 
         init_risk = abs(entry - stop) * qty
+        if stop <= 0:
+            # ★★ 2026-11-30 裁决 C 的配套：没有止损价时，1R 不能拿名义金额顶。
+            #
+            #   `abs(entry - 0) * qty` = **名义金额**（59587×0.06），于是
+            #   profit_R 恒 ≈0.001 —— 派发(1R)、分批止盈(2R)、棘轮 全部
+            #   静默失效。用户要的是「止盈你接管」，那 R 就必须有真实定义。
+            #
+            #   这里用「爆仓预算」当 1R：按安全倍数给这个仓位配止损的话，
+            #   那个止损宽度就是 1R = d_liq / safety_multiple。
+            #   ★ 只用于**记账和止盈判定**：不挂单、不改用户止损、不触发 P1。
+            _mult = float(getattr(self._guard_config_for_observe(),
+                                  "safety_multiple", 2.5) or 2.5)
+            init_risk = (abs(entry - liq) / max(_mult, 1.0)) * qty
         return GuardPosition(
             symbol=str(self.tcfg.symbol), direction=side, avg_entry=entry,
             qty=qty, stop_price=stop, liq_price=liq,

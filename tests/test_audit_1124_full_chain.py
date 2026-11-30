@@ -372,8 +372,26 @@ def test_observe_records_a_skip_reason_instead_of_silence():
     assert "止损" in row["reason"], "理由要说清是'无止损'还是'拿不到爆仓价'"
 
 
-def test_adopted_lot_without_a_stop_gets_one_repaired_not_treated_as_zero():
-    """人工仓没有止损时**补一个**（爆仓距离/安全倍数），不是当成 0 元。"""
+def test_adopted_lot_without_a_stop_is_left_alone_not_zero_interpreted():
+    """人工仓没有止损价时：**不补、不派生**，并且必须留下无保护记录。
+
+    ★ 这条测试原来断言的是相反的规矩（2026-11-24 F4）：
+      「人工仓没止损就按爆仓距离/安全倍数补一个，记 adopted_stop_missing_repaired」。
+      当时的理由是 stop=0 会被守卫读成"止损在 0 元"，从而误判减仓 98%。
+
+    ★ 2026-11-30 用户裁决推翻了它：
+      「我希望系统对我的手工单，止损不要动我的，我自己管理，止盈你来接管。」
+      补止损不只是多此一举 —— 推出来的 1.6182% 是按配置杠杆（≈22×）算的，
+      而账户实际 69×、真实爆仓距离 ≈1.03%，补出来的止损落在**爆仓价外面**，
+      永远不会成交（看板却显示"保护已设好"）。
+
+      更要紧的是：这条补止损分支会在接管后**第一根已收盘 15m** 就把 stop
+      写回正数，随后 `_sync_adopted_stop_order` 见 stop>0 又重新挂单 ——
+      等于裁决 C 在一轮 15m 之内被静默推翻。删掉它是 C 生效的前提。
+
+    ★ stop=0 被误读的问题在守卫侧解决（`position_guard.decide` 的 `_no_stop`
+      分流：P0/P1/棘轮不参与，止盈侧照常），不靠伪造价位兜。
+    """
     ad = _adopted(qty=0.032, stop=0.0)
     st = _engine(adopted=ad)
     b15 = _bars()
@@ -381,11 +399,13 @@ def test_adopted_lot_without_a_stop_gets_one_repaired_not_treated_as_zero():
         st, _bars_by_iv(b15), b15, 61000.0, 1795400000000))
 
     assert st.adopted_pos is not None
-    fixed = float(st.adopted_pos["stop"])
-    assert fixed > 0, "止损没被补上"
-    # 1.618% 的止损：60880 * (1 - 0.01618) ≈ 59895
-    assert 59000 < fixed < 60500, "补出来的止损距离不对：%.2f" % fixed
-    assert "adopted_stop_missing_repaired" in st.db.risk_kinds()
+    assert float(st.adopted_pos["stop"]) == 0.0, (
+        "接管仓没有止损价时不许派生止损（裁决 C：止损归用户管理）")
+    # 「禁止静默」：保护可以没有，但必须被记下来
+    assert "adopted_no_stop" in st.db.risk_kinds(), (
+        "不派生止损就必须留下 adopted_no_stop 风险事件，否则等于静默失去保护")
+    # 旧口径那条事件不许再出现
+    assert "adopted_stop_missing_repaired" not in st.db.risk_kinds()
 
 
 # =================================================== F7：爆仓价单一来源

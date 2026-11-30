@@ -1444,6 +1444,48 @@ class DecisionEngine:
                     continue                          # 没变，不刷噪声
                 if _used:
                     _used_cid.add(_used)
+
+                # ★★ 2026-11-30 裁决 C：接管仓的止损**归用户**，这条桥接
+                #    对 adopted 槽只做「只读登记」，绝不写回 `stop`。
+                #
+                #    为什么必须分开处理（INC-1132 实测出来的噪声回路）：
+                #      桥接把用户的真实止损写进 `adopted_pos["stop"]` →
+                #      下一秒 `_sync_adopted_stop_order` 见 stop>0 又清零 →
+                #      每次清零写一条 `adopted_no_stop`。`_bridge_real_stop`
+                #      由 `_sync_working_orders` 每 5 分钟触发一次，于是
+                #      每 5 分钟一条噪声（且清零路径没有退避）——
+                #      11-25 有过 1725 条/小时的先例，不能再踩一遍。
+                #
+                #    但这条信息本身有价值（用户改止损后，看板与风险视图该看到
+                #    真实触发价），所以存在 `user_stop` 这个**独立只读字段**里：
+                #      · 不参与任何止损判定（`decide` 只看 `stop_price`）；
+                #      · 不落 `stop`，因此不会触发清零、不会重新挂单；
+                #      · 只在真的变化时记一条 `adopted_user_stop` 事件。
+                if which == "adopted":
+                    if abs(real - float(slot.get("user_stop") or 0.0)) < 1e-6:
+                        continue
+                    slot["user_stop"] = real
+                    entry0 = float(slot.get("entry") or 0.0)
+                    # R 口径同步落库，供看板与统计直接读（11-27 ERM-A2 的意图）
+                    # ★ 但只落在 user_stop 这条线上，绝不写 slot["stop"]。
+                    r_dist0 = abs(entry0 - real) if entry0 > 0 else 0.0
+                    if r_dist0 > 0:
+                        slot["r_dist"] = r_dist0
+                    logger.info(
+                        "[止损桥接] adopted 用户真实止损 %.2f（本地 stop 保持 0，"
+                        "裁决 C：系统不管止损）；1R=%.2f 点", real, r_dist0)
+                    try:
+                        tdb.log_risk(
+                            "adopted_user_stop",
+                            "用户真实止损 %.2f（入场 %.2f，距离 %.3f%%）；"
+                            "系统不接管止损，仅登记供 R 口径与看板使用"
+                            % (real, entry0,
+                               abs(entry0 - real) / entry0 * 100.0
+                               if entry0 > 0 else 0.0))
+                    except Exception:                 # noqa: BLE001
+                        pass
+                    continue
+
                 slot["stop"] = real
                 # R 口径同步落库，供看板与统计直接读
                 entry = float(slot.get("entry") or 0.0)
@@ -7744,18 +7786,32 @@ class DecisionEngine:
 
         init_risk = abs(entry - stop) * qty
         if stop <= 0:
-            # ★★ 2026-11-30 裁决 C 的配套：没有止损价时，1R 不能拿名义金额顶。
+            # ★★ 2026-11-30 裁决 C 的配套：没有系统侧止损价时，1R 不能拿名义金额顶。
             #
             #   `abs(entry - 0) * qty` = **名义金额**（59587×0.06），于是
-            #   profit_R 恒 ≈0.001 —— 派发(1R)、分批止盈(2R)、棘轮 全部
-            #   静默失效。用户要的是「止盈你接管」，那 R 就必须有真实定义。
+            #   profit_R 恒 ≈0.001 —— 派发(1R)、分批止盈(2R) 全部静默失效。
+            #   用户要的是「止盈你接管」，那 R 就必须有真实定义。
             #
-            #   这里用「爆仓预算」当 1R：按安全倍数给这个仓位配止损的话，
+            #   ★ 优先级：**用户自己的真实止损** > 爆仓预算。
+            #     用户的止损才是他真正承担的风险，也是 1R 的正确口径
+            #     （11-27 的教训：本地 62848.81 / 交易所真实 62200，1R 差 2.8 倍，
+            #       MFE 从 1.08R 被算成 0.38R，所有"该不该出"的判断全部失真）。
+            #     所以 `_bridge_real_stop` 把用户止损记进 `user_stop` 之后，
+            #     这里优先拿它当 R 基准 —— **但不写进 stop_price**，
+            #     这样 P0/P1/棘轮 依然不参与（那段是"系统管止损"的语义）。
+            #
+            #   没有用户止损时退回「爆仓预算」：按安全倍数给这个仓位配止损的话，
             #   那个止损宽度就是 1R = d_liq / safety_multiple。
             #   ★ 只用于**记账和止盈判定**：不挂单、不改用户止损、不触发 P1。
-            _mult = float(getattr(self._guard_config_for_observe(),
-                                  "safety_multiple", 2.5) or 2.5)
-            init_risk = (abs(entry - liq) / max(_mult, 1.0)) * qty
+            _user_stop = float(pos.get("user_stop") or 0.0)
+            if _user_stop > 0 and (_user_stop - entry) * (
+                    1 if side == "long" else -1) < 0:
+                # 必须落在亏损侧才算这个仓的止损（防止桥到别的仓的价位）
+                init_risk = abs(entry - _user_stop) * qty
+            else:
+                _mult = float(getattr(self._guard_config_for_observe(),
+                                      "safety_multiple", 2.5) or 2.5)
+                init_risk = (abs(entry - liq) / max(_mult, 1.0)) * qty
         return GuardPosition(
             symbol=str(self.tcfg.symbol), direction=side, avg_entry=entry,
             qty=qty, stop_price=stop, liq_price=liq,
@@ -7804,6 +7860,57 @@ class DecisionEngine:
     def _adopted_stop_state(self) -> dict:
         st = getattr(self, "_adopted_stop", None)
         return st if isinstance(st, dict) else {}
+
+    async def _sweep_leftover_adopted_stop(self, pos) -> None:
+        """按 clientOrderId 反查系统**以前**挂的接管止损单，查到就撤掉。
+
+        ★ 2026-11-30 裁决 C 的收尾。为什么必须单独做一次反查：
+          `_persist_adopted_stop()` 明确「止损变动不落库」，`_adopted_stop`
+          只在内存。进程重启后它是空的 → `_cancel_adopted_stop_order()` 拿到
+          空 oid 直接返回（它只能撤"自己记得的那张"）。而裁决 C 之后系统
+          也不再认领那张单。于是**部署前挂下的** `AI-SL-<entry_ts>` 单会
+          一直在交易所上，并按系统算的旧止损价把用户的仓平掉 ——
+          那是裁决 C 明令禁止的事（止损归用户）。
+
+        ★ 为什么用 `query_order(client_id=)` 而不是扫 `open_orders()`：
+          cid 是 `AI-SL-<entry_ts>`，与这笔仓一一对应（见 `_adopted_stop_cid`），
+          点查一次就能定位；扫全簿要处理不同执行器的返回结构差异，代价更大。
+          每进程只做一次，不影响 3 秒主循环的稳态开销。
+
+        ★ 失败只记日志不抛：撤不掉的最坏后果是"多一张 reduceOnly 单"，
+          比把主循环搞崩轻得多（与 `_cancel_adopted_stop_order` 同口径）。
+        """
+        q_fn = getattr(self.ex, "query_order", None)
+        if q_fn is None:
+            return
+        cid = self._adopted_stop_cid(pos)
+        try:
+            o = await q_fn(client_id=cid)
+        except Exception as e:                       # noqa: BLE001
+            logger.warning("[接管] 反查遗留系统止损单失败（%s）：%s", cid, e)
+            return
+        if o is None:
+            return
+        if str(getattr(o, "status", "") or "").upper() not in (
+                "NEW", "PARTIALLY_FILLED"):
+            return
+        oid = str(getattr(o, "order_id", "") or "")
+        if not oid:
+            return
+        px = float(getattr(o, "stop_price", 0.0) or 0.0)
+        self._adopted_stop = {
+            "oid": oid, "px": px,
+            "qty": float(getattr(o, "qty", 0.0) or 0.0)}
+        logger.warning(
+            "[接管] 裁决 C：撤掉遗留的系统止损单 %s（触发价 %.2f）"
+            "—— 接管仓止损归用户管理，系统不再挂也不再维护", oid, px)
+        try:
+            self.db.log_risk(
+                "adopted_no_stop",
+                "裁决 C：撤掉遗留的系统止损单 %s（触发价 %.2f）" % (oid, px))
+        except Exception:
+            pass
+        await self._cancel_adopted_stop_order("裁决 C：清理遗留的系统止损单")
 
     async def _cancel_adopted_stop_order(self, why: str = "") -> None:
         """撤掉我们挂的那张保护性止损单。失败只记事件，不抛。
@@ -8417,22 +8524,26 @@ class DecisionEngine:
             pass
 
     async def _sync_adopted_stop_order(self, pos, price: float) -> None:
-        """让交易所侧的保护性止损单与内存里的止损/手数保持一致。
+        """接管仓的交易所侧止损单：**只撤不挂**（2026-11-30 用户裁决 C）。
 
-        ★ A1（2026-11-25 交易域审查）。这是"进程死了仓位还在裸奔"的修法。
+        用户原话：「我希望系统对我的手工单，止损不要动我的，我自己管理，
+        止盈你来接管」。所以这个函数现在的全部职责是两件事：
 
-        收敛规则（幂等，每 3 秒跑一次，只在真的变了才发网络请求）：
+          1. 把内存里可能存在的**系统侧**止损清零（重启会从状态快照读回来）；
+          2. 把系统以前挂过的那张单撤掉（含部署前的遗留单，见
+             `_sweep_leftover_adopted_stop`）。
 
-          · 没有人工仓            → 撤单
-          · stop <= 0 / qty <= 0  → 撤单（没有可保护的目标）
-          · stop 已在现价内侧      → 不挂（进程内这一 tick 就会平，
-                                     挂上去等于立刻触发，多一层滑点）
-          · 张数/止损价与本地记录一致 → 什么都不做
-          · 否则                  → 撤旧挂新
+        ★ 它**永远不挂单**。历史上它做过"撤旧挂新"（A1，2026-11-25），
+          那条尾段已在同一次裁决里删除。之前它是**不可达死代码**：
+          清零之后 stop 恒为 0，必然在前面 return，所以"零下单"只是
+          恰好没被执行到，而不是被结构保证。现在结构上就没有挂单路径了。
 
-        ★ 只对实盘生效。纸面执行器的挂单要靠 `on_bar_5m` 才会触发，
-          而人工仓这条链根本不走 `on_bar_5m` —— 在纸面挂上去只会造成
-          "看起来有交易所保护、其实没有"的错觉。这比不挂更危险。
+        ★ 只对实盘生效：纸面执行器的挂单要靠 `on_bar_5m` 才会触发，
+          而人工仓这条链根本不走 `on_bar_5m` —— "看起来有交易所保护、
+          其实没有"比不挂更危险。撤单同理：纸面没有真实挂单可撤。
+
+        ★ `price` 现在不参与判断，保留签名是为了与调用点
+          （`_maintain_adopted_protection(price)`）一致，也留给将来。
         """
         if str(getattr(self.ex, "name", "") or "") != "live":
             return
@@ -8466,116 +8577,22 @@ class DecisionEngine:
         qty = abs(float(pos.get("qty") or 0.0))
         entry = float(pos.get("entry") or 0.0)
         if stop <= 0 or qty <= 0:
-            # ★ 已知缺口（2026-11-30，未修）：重启后 `_adopted_stop` 为空，
-            #   交易所上那张**旧版本**挂的 `AI-SL-<entry_ts>` 单撤不掉，
-            #   而裁决 C 又不再认领它。影响仅限于「部署前就已接管」的仓位
-            #   （新接管不会再挂任何单）；清理方案见板上任务。
+            # ★★ 裁决 C 的收尾（2026-11-30）：清理**部署前**遗留的系统止损单。
+            #
+            #   为什么非清不可：`_persist_adopted_stop()` 明确「止损变动不落库」，
+            #   `_adopted_stop` 只在内存 → 进程重启后它是空的，而裁决 C 又不许
+            #   认领那张单（认领逻辑已随尾段删除）。于是交易所上那张按**旧派生
+            #   止损价**挂的 reduceOnly 单会一直留着，并按系统口径把用户的仓
+            #   平掉 —— 那正是裁决 C 要禁止的事。
+            #
+            #   每进程只做一次（`_adopted_stop_swept`），不增加稳态开销。
+            if not getattr(self, "_adopted_stop_swept", False):
+                self._adopted_stop_swept = True
+                await self._sweep_leftover_adopted_stop(pos)
             await self._cancel_adopted_stop_order(
                 "停止位或手数无效（stop=%.4f qty=%.6f）" % (stop, qty))
             return
 
-        step = float(self._qty_step() or 0.0)
-        if step > 0:
-            qty = round(float(int(qty / step + 1e-9)) * step, 12)
-        if qty <= 0 or (step > 0 and qty < step - 1e-12):
-            await self._cancel_adopted_stop_order("手数取整后不足一个步长")
-            return
-
-        # ★ 价格量化（2026-11-29 实测真 bug）：交易所按 tickSize 取整，
-        #   BTCUSDT 永续 0.1，所以 62848.81 挂上去、查回来都是 62848.80。
-        #
-        #   下面两处「是否已对齐」的比较，以及挂单价和本地记录，**必须**
-        #   统一用这个量化后的值。否则：
-        #     · 重启后拿交易所的 62848.80 和意图价 62848.81 比 → 判为不一致
-        #       → 撤旧挂新（11-27 两次重启各多挂一张，实录见
-        #       risk_events.adopted_stop_ordered 的 15:16:36 / 15:23:21）；
-        #     · 而且挂完记录的还是未量化的价，下一 tick 又对不上，反复撤挂。
-        #   量化口径只有执行器知道（tick + price_precision），所以问它。
-        stop_q = stop
-        _rp = getattr(self.ex, "round_price", None)
-        if _rp is not None:
-            try:
-                stop_q = float(await _rp(stop))
-            except Exception:                 # noqa: BLE001
-                stop_q = stop
-
-        is_long = norm_side(pos.get("side")) == "long"
-        close_side = "SELL" if is_long else "BUY"
-        # 已经触发过了就别挂：进程内这一 tick 就该平掉它。
-        if price > 0:
-            if (is_long and price <= stop) or ((not is_long) and price >= stop):
-                return
-
-        cid = self._adopted_stop_cid(pos)
-        state = self._adopted_stop_state()
-        if (state.get("oid") and abs(float(state.get("px") or 0.0) - stop_q) < 1e-9
-                and abs(float(state.get("qty") or 0.0) - qty) < 1e-12):
-            return                        # 已对齐，不发请求
-
-        place_fn = getattr(self.ex, "place_order", None)
-        if place_fn is None:
-            return
-
-        # 旧的还在 → 先撤掉再挂新的（不做"改单"，改单失败会留下两张单）
-        if state.get("oid"):
-            await self._cancel_adopted_stop_order(
-                "止损/手数变化 %.4f→%.4f / %.6f→%.6f"
-                % (float(state.get("px") or 0.0), stop,
-                   float(state.get("qty") or 0.0), qty))
-
-        # ★ 重启幂等：内存里没有 order id，但交易所可能已经有同一张单。
-        #   先按 clientOrderId 查一次，查到就直接接管，避免挂出第二张。
-        q_fn = getattr(self.ex, "query_order", None)
-        if q_fn is not None:
-            try:
-                ex_order = await q_fn(client_id=cid)
-            except Exception:
-                ex_order = None
-            if ex_order is not None and str(getattr(ex_order, "status", "")
-                                            ).upper() in ("NEW", "PARTIALLY_FILLED"):
-                self._adopted_stop = {
-                    "oid": str(getattr(ex_order, "order_id", "") or ""),
-                    "px": float(getattr(ex_order, "stop_price", 0.0) or 0.0),
-                    "qty": float(getattr(ex_order, "qty", 0.0) or 0.0),
-                }
-                st2 = self._adopted_stop_state()
-                if (st2.get("oid")
-                        and abs(float(st2.get("px") or 0.0) - stop_q) < 1e-9
-                        and abs(float(st2.get("qty") or 0.0) - qty) < 1e-12):
-                    logger.info("[接管] 接管已有的交易所侧止损单 %s（%.2f）",
-                                st2["oid"], stop)
-                    return
-                if st2.get("oid"):
-                    await self._cancel_adopted_stop_order("重启后参数已变")
-
-        try:
-            order, err = await place_fn(
-                close_side, qty, order_type="STOP_MARKET", stop_price=stop_q,
-                reduce_only=True, client_id=cid,
-                # 与触发价同源（A2）：币安按最新成交价触发，不是标记价。
-                working_type="CONTRACT_PRICE")
-        except Exception as e:
-            order, err = None, str(e)[:200]
-
-        oid = str(getattr(order, "order_id", "") or "") if order else ""
-        if err or not oid:
-            logger.error("[接管] 挂交易所侧止损单失败（%.2f / %.6f）：%s",
-                         stop, qty, err or "无返回 id")
-            # 退避记录：失败要重试，但**不许**每 3 秒写一条风险事件
-            self._stop_fail_once("adopted_stop_order_failed",
-                                 "%s / %.6f：%s" % (stop, qty, err or "无返回 id"))
-            self._adopted_stop = {}       # 下一轮重试
-            return
-
-        self._adopted_stop = {"oid": oid, "px": stop_q, "qty": qty}
-        logger.info("[接管] 交易所侧止损单已挂 %s %s %.6f 触发 %.2f（进程外保护）",
-                    oid, close_side, qty, stop)
-        try:
-            self.db.log_risk("adopted_stop_ordered",
-                             "%s %s %.6f @ 触发 %.2f（%s）"
-                             % (oid, close_side, qty, stop, cid))
-        except Exception:
-            pass
 
     async def _manage(self, price, bars_by_iv) -> bool:
         p = self.pos

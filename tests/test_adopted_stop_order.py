@@ -51,6 +51,8 @@ import inspect
 import re
 import types
 
+import pytest
+
 from ai_trader.trading import engine as E
 
 
@@ -132,6 +134,9 @@ class _Db(object):
         self.decisions = []
         self.closes = []
         self.trades = []
+        # 止损桥接（`_bridge_real_stop`）读的是真实挂单账；
+        # 默认空表示"交易所上没有止损单"，测试要摆单就往里 append。
+        self.orders = []
 
     def log_risk(self, kind, detail=""):
         self.risks.append((kind, detail))
@@ -144,6 +149,9 @@ class _Db(object):
 
     def log_trade(self, t):
         self.trades.append(t)
+
+    def working_orders(self, active_only=True, limit=50):
+        return list(self.orders)[:limit]
 
     def kinds(self):
         return [k for k, _ in self.risks]
@@ -160,11 +168,15 @@ def _lot(qty=0.032, entry=60880.0, stop=59894.81):
 _METHODS = ("_adopted_slot", "_is_adopted", "_adopted_stop_state",
             "_adopted_stop_cid", "_sync_adopted_stop_order",
             "_cancel_adopted_stop_order", "_adopted_close",
+            # INC-1131：重启后按 cid 反查并撤掉遗留的系统止损单
+            "_sweep_leftover_adopted_stop",
             # BOOK-1：平仓分笔结算
             "_settle_close", "_lots_of", "_push_lot",
             "_maintain_adopted_protection",
             # 挂失败的**退避记录**（生产实测 1725 条/小时的修法）
-            "_stop_fail_once", "_nope")
+            "_stop_fail_once", "_nope",
+            # INC-1132：止损桥接（_bridge_real_stop）要用它判平仓方向
+            "_norm_side")
 
 
 def _engine(adopted=None, pos=None, ex=None, step=0.001):
@@ -291,24 +303,23 @@ def test_repeated_sync_never_places_anything():
 
 
 def test_restart_does_not_adopt_the_existing_exchange_order():
-    """重启后**不再**按 clientOrderId 认回那张旧单 —— 它不再是"我们的"了。
+    """重启后**不认回**那张旧单 —— 而是把它**撤掉**（INC-1131 补齐后）。
 
     旧行为：重启后内存里没有 order id，但 clientOrderId（`AI-SL-<entry_ts>`）
-    是稳定的，所以必须查一次、认回交易所上那一张，避免挂出第二张。
-    为什么被推翻（裁决 C）：系统不再维护接管仓的止损单，也就没有"认回来
-    继续维持"这回事；接手那张单等于继续替用户管止损。
+    是稳定的，所以查一次、认回交易所上那一张，避免挂出第二张。
+
+    ★ 为什么"认回"被推翻（裁决 C）：认回来就等于接着替用户管止损。
+    ★ 为什么"查一次"必须保留（INC-1131）：不查的话，部署前挂下的那张
+      `AI-SL-` 单会一直留在交易所上，并按系统算的旧止损价把用户的仓平掉 ——
+      这比"不管"更糟，因为用户以为那单是自己的、系统以为那单不用管。
+      所以现在查的目的是**撤销**，不是认领。
+
     现在守什么：
-      · `_adopted_stop_state() == {}` —— 不接管、不认领（否则下一轮就会
-        去改价/改量，等于又管起来了）；
-      · `placed == []` —— 重启不会挂出第二张（因为一张都不挂）；
-      · `stop` 精确清零 —— 旧版本派生的止损（实测 58622.774）必须被清掉，
-        否则裁决在每次重启后被静默推翻一次。
-    ★★ 已知缺口（只记录、不在此断言修复）：本地状态里没有 order id 时，
-    交易所侧那张旧 `AI-SL-` 单本进程**撤不掉**（`_adopted_stop` 不落库，
-    重启即丢）；要彻底撤干净需要在启动时按 `AI-` 前缀扫一次挂单。
-    这里断言 `cancelled == []` 就是把当前事实钉住 —— 将来补上扫描，
-    这条断言会变红，提醒一起更新文档与风险事件。
-    ★★ 没有新挂单是裁决，不是 bug。
+      · `placed == []` —— 一张都不挂；
+      · `cancelled == ["EX-OLD"]` —— 遗留单必须被撤掉，且只撤一次；
+      · `_adopted_stop_state() == {}` —— 撤完状态清空，不留下"我们的单"的错觉；
+      · `stop` 精确清零 + 留一条 adopted_no_stop（禁止静默）。
+    ★★ 没有新挂单、旧单被撤掉，都是裁决，不是 bug。
     """
     ex = _LiveEx(price=61250.0,
                  existing=_Order(oid="EX-OLD", stop_price=59894.81, qty=0.032))
@@ -317,13 +328,15 @@ def test_restart_does_not_adopt_the_existing_exchange_order():
     _run(E.DecisionEngine._sync_adopted_stop_order(st, st.adopted_pos, 61250.0))
 
     assert ex.placed == [], "重启后挂了一张止损单（placed=%r）" % (ex.placed,)
+    assert ex.cancelled == ["EX-OLD"], (
+        "遗留的系统止损单没被撤掉（cancelled=%r）—— 它会按旧止损价平掉用户的仓"
+        % (ex.cancelled,))
     assert st._adopted_stop_state() == {}, \
-        "重启后把交易所那张旧单认回来了（状态=%r）—— 认回来就会继续维护它。" \
-        " 裁决 C 之后它不该再被系统接管" % (st._adopted_stop_state(),)
+        "撤完之后不该还留着状态（%r）—— 留着就等于还认为那张单归系统管" \
+        % (st._adopted_stop_state(),)
     assert st.adopted_pos["stop"] == 0.0, \
         "旧版本派生的止损没有被清零（%r）" % (st.adopted_pos["stop"],)
-    assert ex.cancelled == [], (
-        "现状：本地没有 order id → 撤不掉交易所那张旧单（已知缺口，见 docstring）")
+    assert "adopted_no_stop" in st.db.kinds(), "撤掉遗留单必须留痕"
 
 
 
@@ -846,5 +859,153 @@ def test_reconcile_clears_the_adopted_stop_at_adoption_time():
     # 而且必须真的传了价（传 0 会让与现价相关的判断失真）
     assert "_maintain_adopted_protection(_px)" in body, \
         "对账里维护接管仓止损状态没有传当前价"
+
+
+# ------------------------- 11. INC-1131：遗留单清理只做一次、且不乱撤
+def test_leftover_sweep_runs_once_per_process_and_spares_untouched_orders():
+    """遗留单清理的边界：①每进程只查一次；②交易所没有我们的单时不许撤任何东西。
+
+    ★ 为什么这两个边界要单独钉住：
+      · 每 tick 查一次 = 每 3 秒一次 API 调用（而且 11-25 有过每 tick 写一条
+        risk_events 打出 1725 条/小时的先例）。清理只需一次，稳态必须零成本。
+      · 如果清理逻辑不看 cid/状态就无脑撤单，会撤掉**用户自己的止损单** ——
+        那正是裁决 C 明令禁止的"动我的止损"。这条断言就是那道护栏。
+    """
+    ex = _LiveEx(price=61250.0)          # existing=None → 交易所没有我们的单
+    st = _engine(adopted=_lot(stop=59894.81), ex=ex)
+
+    _run(E.DecisionEngine._sync_adopted_stop_order(st, st.adopted_pos, 61250.0))
+    _run(E.DecisionEngine._sync_adopted_stop_order(st, st.adopted_pos, 61250.0))
+
+    assert ex.cancelled == [], (
+        "交易所没有我们的 AI-SL- 单，却撤了单（cancelled=%r）—— 会撤到用户自己的止损"
+        % (ex.cancelled,))
+    assert len(ex.queried) == 1, (
+        "反查做了 %d 次（多于 1 次 = 每 tick 一次 API 调用）" % len(ex.queried))
+    assert ex.queried[0].startswith(E.ADOPTED_STOP_CID_PREFIX), (
+        "反查用的不是我们的 clientOrderId 前缀（%r）" % (ex.queried[0],))
+
+
+# ------------------------- 12. INC-1132：挂单路径必须"结构上不存在"
+def test_stop_order_sync_has_no_place_path_at_all():
+    """`_sync_adopted_stop_order` 里**不许出现任何下单调用**（静态检查）。
+
+    ★ 为什么这条要写成静态检查，而不是只靠行为断言：
+      上一版的行为确实"没挂单"，但那是**恰好**没走到 —— 清零后 stop 恒为 0，
+      函数在前面的分支就 return 了，后面几十行"查旧单 + place_order"是**不可达
+      死代码**。把清零那个 `if` 改成 `if False:`，旧挂单路径立刻复活（变异实测）。
+      也就是说"裁决 C 生效"只靠一个 if 撑着，没有任何结构保证。
+
+    现在尾段已删。这条测试钉住的是**结构**：
+      · 函数体里不许有 `place_order` / `market_order`；
+      · 也不许有 `_stop_fail_once("adopted_stop_order_failed", ...)` 这种
+        "挂单失败"专用退避（挂单都不存在了，那条事件不该再出现）。
+    ★ 将来若有人想恢复"系统替用户挂接管止损"，这条会红 —— 那正是要讨论的时刻。
+    """
+    import inspect
+    body = inspect.getsource(E.DecisionEngine._sync_adopted_stop_order)
+    body = "\n".join(l for l in body.splitlines()
+                     if not l.strip().startswith("#"))
+    assert "place_order" not in body, \
+        "接管止损同步里又出现下单调用了 —— 裁决 C 之后系统不许替用户挂止损"
+    assert "market_order" not in body, \
+        "接管止损同步里出现市价单调用（这不是它该做的事）"
+    assert "adopted_stop_order_failed" not in body, \
+        "又出现了「挂单失败」专用的退避记录 —— 挂单路径不该存在"
+
+
+def test_bridge_records_user_stop_without_taking_it_over():
+    """桥接只能**登记**用户的真实止损，绝不能把它写回 `stop`（INC-1132）。
+
+    ★ 修的是什么（实测出来的噪声回路）：
+      `_bridge_real_stop` 把交易所上用户自己的止损写进 `adopted_pos["stop"]`
+      → 下一秒 `_sync_adopted_stop_order` 见 stop>0 又清零 →
+      每次清零写一条 `adopted_no_stop`。而桥接由 `_sync_working_orders`
+      每 5 分钟触发一次 → **每 5 分钟一条噪声**，且清零路径没有退避。
+      11-25 有过 1725 条/小时的先例，不能再踩。
+
+    ★ 但信息本身有价值：用户改过止损之后，看板与风险视图应看到真实触发价。
+      所以落在独立的只读字段 `user_stop` 上 —— 不参与任何止损判定
+      （`decide` 只看 `stop_price`），不落 `stop`，因此不触发清零/挂单。
+    """
+    ex = _LiveEx(price=61250.0)
+    st = _engine(adopted=_lot(stop=59894.81), ex=ex)
+    st.adopted_pos["stop"] = 0.0            # 裁决 C 之后的稳态
+    # 交易所侧：用户自己在 61000 挂了一张同向同量的止损
+    st.db.orders = [{
+        "purpose": "stop", "reduce_only": 1, "side": "SELL",
+        "qty": 0.032, "stop_price": 61000.0,
+        "client_order_id": "USER-1", "updated_ts": 1}]
+
+    E.DecisionEngine._bridge_real_stop(st)
+
+    assert st.adopted_pos["stop"] == 0.0, (
+        "桥接把用户的止损写回了 stop（%r）—— 会被下一秒清零，"
+        "每 5 分钟刷一条噪声，且等于系统又「接管」了停止位"
+        % (st.adopted_pos["stop"],))
+    assert st.adopted_pos["user_stop"] == 61000.0, (
+        "用户的真实止损没有被登记（信息该保留，只是不归系统管）")
+    assert "adopted_user_stop" in st.db.kinds(), "登记用户止损必须留一条可查的痕迹"
+    assert "stop_price_drift" not in st.db.kinds(), (
+        "adopted 槽不该再走「止损漂移→已同步」那条事件（那是系统在管止损的口径）")
+
+
+def test_bridge_does_not_rewrite_the_same_user_stop_every_cycle():
+    """同一条用户止损重复桥接**不许反复记事件**（5 分钟一条噪声的来源）。"""
+    ex = _LiveEx(price=61250.0)
+    st = _engine(adopted=_lot(stop=0.0), ex=ex)
+    st.db.orders = [{
+        "purpose": "stop", "reduce_only": 1, "side": "SELL",
+        "qty": 0.032, "stop_price": 61000.0,
+        "client_order_id": "USER-1", "updated_ts": 1}]
+
+    for _ in range(5):                      # 模拟 5 个对账周期
+        E.DecisionEngine._bridge_real_stop(st)
+
+    assert st.db.kinds().count("adopted_user_stop") == 1, (
+        "同一个止损价记了 %d 条（每周期一条 = 噪声）"
+        % st.db.kinds().count("adopted_user_stop"))
+
+
+# ------------------------- 13. 用户止损当 1R 基准，但仍不当止损
+async def _noop_liq(force=False):
+    return None
+
+
+@pytest.mark.asyncio
+async def test_user_stop_sets_the_r_basis_but_never_the_guard_stop():
+    """用户的真实止损是 1R 的正确口径，但**不许**变成守卫的 `stop_price`。
+
+    ★ 这两件事必须同时成立，否则要么止盈失真、要么系统又管起止损：
+      · 1R 用 `|entry - user_stop| × qty`：这是用户真正承担的风险
+        （11-27 教训：用旧停止位算 1R，差 2.8 倍，MFE 从 1.08R 变 0.38R，
+         所有"该不该出"的判断都失真）；
+      · 但传给守卫的 `stop_price` 仍是 0：否则 P0/P1/棘轮 会重新上线，
+        那就是"系统又替我管止损"，直接违反裁决 C。
+    """
+    from ai_trader.trading.position_guard import HOLD, decide
+    from ai_trader.trading.position_guard import GuardConfig
+
+    st = _engine(adopted=_lot(qty=0.032, entry=60880.0, stop=0.0),
+                 ex=_LiveEx(price=61250.0))
+    st.adopted_pos["user_stop"] = 59894.81          # 用户在交易所挂的真实止损
+    # 爆仓价：很远（不是这次要验的东西），避免它参与 R 计算
+    st._live_liq_price = _noop_liq
+    st._resolve_liq = lambda side, entry: (50000.0, "test")
+    st._guard_config_for_observe = lambda: GuardConfig()
+
+    gp = await E.DecisionEngine._guard_position_for_adopted(
+        st, st.adopted_pos, 61250.0)
+
+    assert gp is not None
+    # 1R = |60880 - 59894.81| × 0.032
+    assert gp.initial_risk == pytest.approx(
+        abs(60880.0 - 59894.81) * 0.032, rel=1e-6), (
+        "1R 没有用用户的真实止损（=%r）—— 止盈判定会失真" % (gp.initial_risk,))
+    # 但守卫侧仍然"没有止损" → 不会触发 P0/P1/棘轮
+    assert gp.stop_price == 0.0, (
+        "用户止损被写进了 stop_price（%r）—— 等于系统又开始管止损" % (gp.stop_price,))
+    assert decide(gp, 61250.0, GuardConfig()).action == HOLD, (
+        "没有系统侧止损时不该有任何强制动作")
 
 

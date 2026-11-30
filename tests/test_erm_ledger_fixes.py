@@ -169,23 +169,40 @@ async def test_a1_没有流水接口时返回_None():
 # ==========================================================================
 # A2 · 把交易所真实止损价桥回持仓
 # ==========================================================================
-def test_a2_真实止损覆盖过期的本地值():
-    """11-27 那单：本地 62848.81，交易所真实 62200 → 必须改成 62200。"""
+def test_a2_真实止损记进_user_stop_而不夺走用户的止损():
+    """11-27 那单：本地 62848.81，交易所真实 62200 → 必须学到 62200。
+
+    ★ 2026-11-30 裁决 C 之后，学到的**位置**变了：不再是
+      `adopted_pos["stop"]`，而是只读字段 `user_stop`。
+
+      为什么必须换位置：裁决 C 把接管仓的止损交还用户，系统那侧 `stop`
+      恒为 0。桥接若还往 `stop` 写，下一秒 `_sync_adopted_stop_order`
+      又会清零并记一条 `adopted_no_stop` —— 每 5 分钟一条噪声，而且等于
+      系统拐个弯又把止损管回去了（11-25 有过 1725 条/小时的先例）。
+
+      但 11-27 这条修法的**目的不能丢**：用户改了止损而引擎还在用旧值，
+      1R 会差 2.8 倍（352 vs 1000.8 点），MFE 从 1.08R 被算成 0.38R，
+      所有「该不该出、回吐了多少」的判断全部失真。
+      所以真实值仍然要进来，只是走 `user_stop` 这条只读线，
+      再由 `_guard_position_for_adopted` 优先拿它当 1R 基准。
+    """
     s = _Stub()
     s.adopted_pos = {"side": "short", "qty": 0.035, "entry": 61848.0,
-                     "stop": 62848.81}
+                     "stop": 0.0}          # 裁决 C 之后系统侧止损恒为 0
     s.db = _Db([_stop_order(62200.0)])
     s._bridge_real_stop()
-    assert s.adopted_pos["stop"] == pytest.approx(62200.0)
+    assert s.adopted_pos["stop"] == 0.0, (
+        "桥接把止损写回了 stop —— 下一秒会被清零，且等于系统又接管了止损")
+    assert s.adopted_pos["user_stop"] == pytest.approx(62200.0)
     # R 距离必须跟着重算：|61848 - 62200| = 352
     assert s.adopted_pos["r_dist"] == pytest.approx(352.0)
-    assert any(k == "stop_price_drift" for k, _ in s.db.risks)
+    assert any(k == "adopted_user_stop" for k, _ in s.db.risks)
 
 
 def test_a2_止损没变时不刷噪声():
     s = _Stub()
     s.adopted_pos = {"side": "short", "qty": 0.035, "entry": 61848.0,
-                     "stop": 62200.0}
+                     "stop": 0.0, "user_stop": 62200.0}
     s.db = _Db([_stop_order(62200.0)])
     s._bridge_real_stop()
     assert s.db.risks == []

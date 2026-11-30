@@ -105,6 +105,49 @@ MUTATIONS = [
         "启动不再打出当前口径 → 「配置改了、行为没变」这类静默事后无法追查",
         "tests/test_policy_single_source.py",
     ),
+    # ------------------------------------------------ INV-3 生产边界
+    (
+        "边界_不接线",
+        "ai_trader/trading/engine.py",
+        "            self.ex = _make_boundary_executor(executor, boundary, self)\n",
+        "            self.ex = executor\n",
+        "引擎不再把边界包到执行器上 → 边界成了只被测试调用、生产不用的死代码"
+        "（这正是本项目「写好零调用」的老形状）",
+        "tests/test_boundary_wiring.py",
+    ),
+    (
+        "边界_平仓也被拦",
+        "ai_trader/trading/boundary.py",
+        '        if kw.get("reduce_only"):\n            return await self._inner.market_order(side, qty, **kw)\n',
+        '        if False:\n            return await self._inner.market_order(side, qty, **kw)\n',
+        "kill switch 连平仓也拦 → 停手时连仓都平不掉，保护本身变成最大风险",
+        "tests/test_boundary_wiring.py",
+    ),
+    (
+        "边界_影子不留痕",
+        "ai_trader/trading/boundary.py",
+        '        self._record(v, "place_order")\n',
+        '        if not v.allowed:\n            self._record(v, "place_order")\n',
+        "影子模式只在真拦时记录 → 影子期一条都观察不到，"
+        "与「这一层根本没接」在日志上无法区分",
+        "tests/test_boundary.py",
+    ),
+    (
+        "边界_kill失效",
+        "ai_trader/trading/boundary.py",
+        "                if os.path.exists(path):\n",
+        "                if False:\n",
+        "kill switch 文件存在也不停手 → 唯一的进程外停手手段失效",
+        "tests/test_boundary.py",
+    ),
+    (
+        "边界_上限失效",
+        "ai_trader/trading/boundary.py",
+        "                if float(notional) > cap:\n",
+        "                if False:\n",
+        "名义金额上限不再生效 → 硬上限这条兜底形同虚设",
+        "tests/test_boundary.py",
+    ),
 ]
 
 

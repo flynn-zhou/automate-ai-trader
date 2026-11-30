@@ -433,10 +433,47 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
         kbar_view = kbar_view_for(cfg)
         # ★ 计划源（不接就永远不会有新计划）
         plan_source = pending_source_for(cfg, lines)
-        engine = DecisionEngine(cfg, feed, executor, tdb, guard=guard,
-                                settings=settings, pending_store=pending_store,
-                                pending_lines=lines, pending_kbar=kbar_view,
-                                pending_source=plan_source)
+        # ★★ 2026-11-30（INV-3 生产边界）：kill switch 从这里起**真的生效**。
+        #
+        #   为什么 kill switch 现在就上线、而上限先不上线：
+        #     · kill switch 不需要任何数字裁决 —— 文件存在即停手，
+        #       不存在即正常。配了路径就生效，零参数、零行为变化。
+        #     · 两个硬上限（名义金额倍数 / 单日亏损 U）是**部署裁决**，
+        #       必须由用户定数字。代码替用户拍一个数字，等于让一个
+        #       没人同意的限制去拦真实订单 —— 那比不拦更糟。
+        #
+        #   所以现在：kill switch 上线、上限未启用（`active()` 仍为 True，
+        #   因为配了 kill 路径）。用户定好数字后改这里两个 None 即可，
+        #   且**第一步应当先开 shadow=True 跑观察期**（见 boundary.py）。
+        try:
+            from .trading.boundary import Boundary, BoundaryCfg, default_kill_path
+            boundary = Boundary(BoundaryCfg(
+                #: 用户裁决后填数字 —— 例如 3.0 表示「总名义不超过 3 倍权益」
+                max_notional_ratio=None,
+                #: 用户裁决后填数字 —— 例如 30.0 表示「当日亏 30U 就停新仓」
+                max_daily_loss_u=None,
+                #: ★ 上限生效前必须先跑影子期：只记录不拦。
+                shadow=True,
+                kill_path=default_kill_path(),
+            ))
+            logger.info("[边界] %s", boundary.describe())
+            logger.info("[边界] 停手方法：创建 %s（内容写原因），"
+                        "不需要重启、不需要连数据库", boundary.cfg.kill_path)
+            engine = DecisionEngine(cfg, feed, executor, tdb, guard=guard,
+                                    settings=settings, pending_store=pending_store,
+                                    pending_lines=lines, pending_kbar=kbar_view,
+                                    pending_source=plan_source,
+                                    boundary=boundary)
+        except Exception as e:
+            # ★ 边界装不上不能让系统起不来：那会让「多一层保护」
+            #   变成「多一个启动失败点」。
+            #   但必须**吵** —— 静默降级会让人以为保护在，其实不在。
+            logger.error("[边界] 装载失败，本次启动**没有生产边界**：%s", e,
+                         exc_info=True)
+            engine = DecisionEngine(cfg, feed, executor, tdb, guard=guard,
+                                    settings=settings, pending_store=pending_store,
+                                    pending_lines=lines, pending_kbar=kbar_view,
+                                    pending_source=plan_source)
         engine.attach()
         await engine.reconcile_live()
         # ★ BUS-A：把出站拦截链打出来。

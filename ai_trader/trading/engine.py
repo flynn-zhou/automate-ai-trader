@@ -605,11 +605,41 @@ async def pending_own_fill_fee(ex, thesis_id) -> float:
     return fee
 
 
+def _make_boundary_executor(executor, boundary, engine):
+    """把边界代理接到执行器上，并把「拦了什么」写进日志与 risk 事件。
+
+    ★ 为什么日志/落库的钩子放在引擎这一层，而不放进 `boundary.py`：
+      `boundary.py` 是纯判定 + 一次文件 stat，它不认识数据库，
+      也不该认识 —— 一旦它开始写库，就又有「两个写入口」的问题
+      （本项目已经因为「决策写入绑在下单成功上」吃过一次亏，见 BUS-B）。
+
+    ★ 为什么拦截要单独记一个 risk 事件名（`boundary_blocked`）而不是复用
+      `order_failed`：这两件事的处置完全不同。
+      `order_failed` 是「交易所拒绝了，退避重试」；
+      `boundary_blocked` 是「我们自己决定不发，别去重试，去看为什么」。
+      合成一个字，事后统计就分不开「系统生病」与「系统被自己拦」。
+    """
+    def _log(verdict, what):
+        logger.warning("[边界] %s ｜ %s", what, verdict.detail or verdict.code)
+
+    def _on_block(verdict, what):
+        try:
+            engine.db.log_risk(
+                "boundary_blocked",
+                "%s｜%s｜%s" % (verdict.code, what, verdict.detail[:200]))
+        except Exception:
+            pass
+
+    from .boundary import BoundaryExecutor
+
+    return BoundaryExecutor(executor, boundary, log=_log, on_block=_on_block)
+
+
 class DecisionEngine:
     def __init__(self, cfg, feed, executor, tdb: TradeDB, guard=None,
                  settings=None, pending_store=None, pending_lines=None,
                  pending_dry_run=None, pending_kbar=None,
-                 pending_source=None):
+                 pending_source=None, boundary=None):
         self.cfg = cfg
         # ★ 2026-11-30（INV-2）：把当前生效的**信号口径**打一行到日志。
         #
@@ -659,7 +689,22 @@ class DecisionEngine:
         self._pending_warned = False
         self.tcfg = cfg.trading
         self.feed = feed
-        self.ex = executor
+        # ★ 2026-11-30（INV-3 生产边界）：`self.ex` 是**唯一**的出站口
+        #   （实测全库只有 `place_order` 1 处 + `market_order` 4 处经它下单）。
+        #
+        #   所以把边界做成执行器代理，而不是在每个策略里加 if：
+        #   代理的覆盖面由「谁能调执行器」决定，新加的策略自动受约束；
+        #   而散在策略里的 if，新策略会漏 —— 2026-11-17「挂单路径漏一道闸」
+        #   就是这么来的。
+        #
+        #   ★ `boundary=None`（默认）时**完全不包装**，行为与以前逐字节一致。
+        #     这句话很重要：本层还没被用户裁决过要不要强制生效，
+        #     默认不动生产行为是这一层的门槛。
+        self.boundary = boundary
+        if boundary is not None and getattr(boundary.cfg, "active", lambda: False)():
+            self.ex = _make_boundary_executor(executor, boundary, self)
+        else:
+            self.ex = executor
         self.db = tdb
         self.guard = guard
         self.risk = RiskState()

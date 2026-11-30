@@ -1009,3 +1009,45 @@ async def test_user_stop_sets_the_r_basis_but_never_the_guard_stop():
         "没有系统侧止损时不该有任何强制动作")
 
 
+# ------------------------- 14. 用户的止损单是"外来单"，仍必须被看见
+def test_bridge_sees_the_users_own_stop_which_is_a_foreign_order():
+    """用户的止损单不入本地账（非 AI- 前缀），但仍必须能当 1R 被看到。
+
+    ★ 这是 2026-11-30 线上核对发现的**真问题**，比"写好了但没人调用"更隐蔽：
+
+      裁决 C 把接管仓的止损交还用户 → 用户的止损单本身就是**外来单**
+      （`aos_` 前缀，非 `AI-`）→ 按归属规则"不入本地账" →
+      `working_orders` 永远是 0 张 → `_bridge_real_stop` 的
+      `if not orders: return` 直接退出。
+
+      线上实况：用户在 58500 挂了一张 SELL 0.001 的止损，系统完全不知道；
+      `user_stop` 一直是空，1R 只能退回"爆仓预算" ——
+      11-27 那条"1R 差 2.8 倍、MFE 从 1.08R 变 0.38R"的教训原样复活。
+
+    现在：`_sync_working_orders` 分类外来单时，把**止损型**（有 stop_price
+    且 reduce_only）存进只读线索 `_foreign_stop_hints`；
+    `_bridge_real_stop` 在本地账里找不到时退到它。
+    ★ 归属规则不变：不认领、不入账、不撤、不改 —— 只是"看得见"。
+    """
+    st = _engine(adopted=_lot(qty=0.001, entry=59587.0, stop=0.0),
+                 ex=_LiveEx(price=59587.0))
+    st.adopted_pos["stop"] = 0.0
+    # 本地账里没有这张单（外来单不入账）—— 这正是线上的真实状态
+    st.db.orders = []
+    # 只读线索：用户自己在 58500 挂的 SELL 0.001 止损
+    st._foreign_stop_hints = [{
+        "side": "SELL", "qty": 0.001, "stop_price": 58500.0,
+        "cid": "aos_mBW4FzigEhHkA3l4OAgn"}]
+
+    E.DecisionEngine._bridge_real_stop(st)
+
+    assert st.adopted_pos["user_stop"] == pytest.approx(58500.0), (
+        "用户的止损没登记到 user_stop（%r）—— 1R 会退回爆仓预算，止盈判定失真"
+        % (st.adopted_pos.get("user_stop"),))
+    assert st.adopted_pos["r_dist"] == pytest.approx(1087.0), (
+        "1R 距离不对（|59587-58500|=1087）")
+    assert st.adopted_pos["stop"] == 0.0, (
+        "仍然不许写回 stop（裁决 C：止损归用户）")
+    assert "adopted_user_stop" in st.db.kinds()
+
+

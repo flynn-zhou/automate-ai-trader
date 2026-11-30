@@ -1397,8 +1397,12 @@ class DecisionEngine:
         except Exception as e:                               # noqa: BLE001
             logger.warning("[止损桥接] 读挂单失败：%s", e)
             return
+        # ★ 裁决 C 之后，接管仓的止损单**本来就是外来单**（非 AI- 前缀），
+        #   `working_orders` 里永远没有它。所以这里不能 `if not orders: return`：
+        #   线上实测过这条 early return 让用户的真实止损 58500 彻底不可见。
+        #   外来单线索由 `_sync_working_orders` 在分类时留下（只读，不认领）。
         if not orders:
-            return
+            orders = []
         # ★ B5（2026-11-27 审查发现）：一张止损单只能用一次。
         #   `pos` 和 `adopted_pos` 可能同方向同数量（各自 0.035 空），
         #   而交易所上只有一张止损单时，不加限制就会把**同一张单**的触发价
@@ -1435,6 +1439,23 @@ class DecisionEngine:
                     if sp > 0:
                         real = sp
                         _used = _cid
+                        break
+                if real <= 0 and which == "adopted":
+                    # ★ 本地账里没有（裁决 C 之后用户的止损单是"外来单"，
+                    #   不入账），退到 `_sync_working_orders` 留下的只读线索。
+                    #   线上实测：用户 SELL 0.001 @58500 就在交易所上，
+                    #   但 `working_orders` 里 0 张，用户的真实止损完全不可见。
+                    for h in (getattr(self, "_foreign_stop_hints", None) or []):
+                        if h["side"] != close_side:
+                            continue
+                        if abs(h["qty"] - qty) > 1e-6:
+                            continue
+                        if h["stop_price"] <= 0:
+                            continue
+                        if h["cid"] and h["cid"] in _used_cid:
+                            continue
+                        real = h["stop_price"]
+                        _used = h["cid"]
                         break
                 if real <= 0:
                     continue
@@ -1609,6 +1630,30 @@ class DecisionEngine:
                     "orders_foreign_ignored",
                     "交易所 %d 张外来挂单未认领：%s"
                     % (len(foreign), ",".join(_fcids)[:200]))
+                # ★★ 2026-11-30（INC-1132 线上核对发现的真问题）：
+                #   裁决 C 把接管仓的止损交还给用户 —— 也就是说**用户的止损
+                #   单本身就是"外来单"**（非 AI- 前缀，按上面这条规则不入本地账）。
+                #   于是 `working_orders` 永远是 0 张，`_bridge_real_stop`
+                #   的 `if not orders: return` 直接退出：用户的真实止损
+                #   （线上实测 58500）从来没进过系统视野，`user_stop` 一直是空，
+                #   1R 只能退回爆仓预算 —— 11-27 那条"1R 差 2.8 倍"的教训复活。
+                #
+                #   所以这里把外来单里的**止损型**挑出来存成只读线索，
+                #   供 `_bridge_real_stop` 给 adopted 槽登记 user_stop。
+                #   ★ 只"看见"，不认领、不入账、不撤、不改 —— 归属规则不变。
+                self._foreign_stop_hints = [
+                    {
+                        "side": str(o.get("side") or "").upper(),
+                        "qty": abs(float(o.get("qty") or 0.0)),
+                        "stop_price": float(o.get("stop_price") or 0.0),
+                        "cid": order_cid(o),
+                    }
+                    for o in foreign
+                    if float(o.get("stop_price") or 0.0) > 0
+                    and int(o.get("reduce_only") or 0)
+                ]
+            else:
+                self._foreign_stop_hints = []
         except Exception as e:
             logger.error("挂单对账失败（不影响交易）", exc_info=True)
             # P3 的验收写的是「失败只记 risk 和日志」—— 只写日志不够：

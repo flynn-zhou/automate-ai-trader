@@ -193,6 +193,20 @@ MUTATIONS = [
         "两边都不知道对方存在",
         "tests/test_guard.py",
     ),
+    (
+        "边界_基准未知短路后续判据",
+        "ai_trader/trading/boundary.py",
+        '                    unknown.append(\n'
+        '                        "当日基准权益未知（%r），百分比亏损上限无法判定"\n'
+        '                        % (day_start_equity,))\n',
+        '                    return Verdict(True, DAILY_BASIS_UNKNOWN,\n'
+        '                                   "当日基准权益未知（%r）"\n'
+        '                                   % (day_start_equity,))\n',
+        "「判不了」直接 return → 后面的名义金额上限整条不执行，"
+        "69× 也报 daily_basis_unknown。这是本项目缺陷分类里的"
+        "「优先级链早退」，我在这条判据的第一版里又造了一个",
+        "tests/test_boundary.py",
+    ),
 ]
 
 

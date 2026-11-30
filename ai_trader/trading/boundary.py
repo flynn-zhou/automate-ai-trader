@@ -266,6 +266,8 @@ class Boundary:
             return self._maybe_shadow(kv, label)
 
         cfg = self.cfg
+        #: 判不了的判据（**不中断**，见下）
+        unknown: list = []
         # --- 当日亏损上限（先判它：亏到线了就没什么可算的了）
         if cfg.max_daily_loss_pct is not None:
             cap = abs(float(cfg.max_daily_loss_pct))
@@ -274,20 +276,25 @@ class Boundary:
                     # ★ 基准未知时**不静默放行**：那等于「亏损保护消失」而
                     #   日志上看不出来。但也不拦死 —— 与 `guard.py` 同口径
                     #   （它在 day_start_equity<=0 时同样跳过判定）。
-                    #   所以这里记一个可观测的 code，让影子期/日志能看见。
-                    v = Verdict(True, DAILY_BASIS_UNKNOWN,
-                                "当日基准权益未知（%r），百分比亏损上限无法判定｜%s"
-                                % (day_start_equity, label))
-                    return self._maybe_shadow(v, label) if not v.allowed else v
-                loss_pct = (float(day_start_equity) - float(equity)) / float(
-                    day_start_equity)
-                if loss_pct >= cap:
-                    return self._maybe_shadow(
-                        Verdict(False, DAILY_LOSS_CAP,
-                                "当日亏损 %.1f%% 触及上限 %.1f%%"
-                                "（基准 %.2fU → 现 %.2fU）｜%s"
-                                % (loss_pct * 100.0, cap * 100.0,
-                                   day_start_equity, equity, label)), label)
+                    # ★★ 但**绝不能就此 return**：那会让这一条判不了的判据
+                    #    把后面能判的判据（名义上限）整个短路掉。
+                    #    这是本项目缺陷分类里的「优先级链早退」，我在这条
+                    #    判据的第一版里又造了一个 —— 被
+                    #    `tools/diag_boundary_shadow.py` 当场抓到：
+                    #    名义 69× 竟然报的是 daily_basis_unknown。
+                    unknown.append(
+                        "当日基准权益未知（%r），百分比亏损上限无法判定"
+                        % (day_start_equity,))
+                else:
+                    loss_pct = ((float(day_start_equity) - float(equity))
+                                / float(day_start_equity))
+                    if loss_pct >= cap:
+                        return self._maybe_shadow(
+                            Verdict(False, DAILY_LOSS_CAP,
+                                    "当日亏损 %.1f%% 触及上限 %.1f%%"
+                                    "（基准 %.2fU → 现 %.2fU）｜%s"
+                                    % (loss_pct * 100.0, cap * 100.0,
+                                       day_start_equity, equity, label)), label)
 
         if cfg.max_daily_loss_u is not None:
             limit = abs(float(cfg.max_daily_loss_u))
@@ -312,6 +319,12 @@ class Boundary:
                         Verdict(False, NOTIONAL_CAP,
                                 "名义 %.2fU > 上限 %.2fU（%.2f×权益 %.2fU）｜%s"
                                 % (notional, cap, ratio, equity, label)), label)
+
+        # 没有一条拦住，但有判不了的 → 放行并把「没在算」这件事说出来。
+        if unknown:
+            return self._maybe_shadow(
+                Verdict(True, DAILY_BASIS_UNKNOWN,
+                        "；".join(unknown) + "｜%s" % (label,)), label)
 
         return Verdict(True, OK, label)
 

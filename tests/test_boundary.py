@@ -315,6 +315,56 @@ def test_名义上限会把已有持仓算进去(tmp_path):
     assert "notional_cap" in err
 
 
+def test_基准未知时不许短路名义闸(tmp_path):
+    """★★ 判不了的判据不能把别的判据短路掉。
+
+    这是我在这条判据的**第一版**里造的 bug：百分比亏损上限发现
+    「当日基准未知」就直接 `return Verdict(True, DAILY_BASIS_UNKNOWN, ...)`，
+    于是后面的名义金额上限**根本没被执行**。表现是：
+    名义 69× 竟然报 `daily_basis_unknown`，而不是 `notional_cap`。
+
+    这是本项目缺陷分类里的「优先级链早退」，而我在专修这类缺陷的模块里
+    又造了一个 —— 被 `tools/diag_boundary_shadow.py` 当场抓到
+    （它把 40×/50×/55×/69× 四档都跑一遍，四档报同一个 code）。
+
+    教训：`unknown` 与 `blocked` 是两件事。判不了要**记下来继续**，
+    不是**停下来返回**。
+    """
+    b = _boundary(tmp_path, max_notional_ratio=50.0, max_daily_loss_pct=0.60,
+                  shadow=False)
+    v = b.check_increase(notional=69.0 * 100.0, equity=100.0,
+                         day_start_equity=0.0)
+    assert v.code == NOTIONAL_CAP, (
+        "基准未知把名义闸短路了：报的是 %s（期望 notional_cap）" % v.code)
+    assert v.allowed is False
+
+
+def test_基准未知且没有别的闸命中时仍然留痕(tmp_path):
+    """反向：不短路之后，若没有别的闸命中，仍然要报「没在算」。"""
+    b = _boundary(tmp_path, max_notional_ratio=50.0, max_daily_loss_pct=0.60,
+                  shadow=False)
+    v = b.check_increase(notional=10.0 * 100.0, equity=100.0,
+                         day_start_equity=0.0)
+    assert v.allowed is True
+    assert v.code == DAILY_BASIS_UNKNOWN
+
+
+def test_名义恰好等于上限放行(tmp_path):
+    """「上限 50×」= 不超过 50× 就行，恰好 50× 应当放行。
+
+    ★ 与当日亏损闸方向**不同**（那条用 `>=`，到线即拦），这是刻意的：
+      · 名义是「上限」—— 50× 本身是允许的最大值；
+      · 亏损是「最大可承受」—— 亏到 60% 就已经用尽额度，
+        且 `guard.py` 用的是 `day_pct <= -上限`（等号即拦），
+        两层必须同一口径，否则同一个数在两层给出两种结论。
+    """
+    b = _boundary(tmp_path, max_notional_ratio=50.0, shadow=False)
+    v = b.check_increase(notional=5000.0, equity=100.0)
+    assert v.allowed is True, "恰好 50× 被拦了（上限被当成「小于」而不是「不超过」）"
+    v2 = b.check_increase(notional=5000.01, equity=100.0)
+    assert v2.allowed is False and v2.code == NOTIONAL_CAP
+
+
 def test_kill开关优先于上限判定(tmp_path):
     """kill switch 在最前面判：已经停手了就不必再算别的。"""
     (tmp_path / "KILL").write_text("x", encoding="utf-8")

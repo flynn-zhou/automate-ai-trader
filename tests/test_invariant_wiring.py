@@ -201,6 +201,33 @@ def test_恢复正常时留一条归零日志():
     assert st._inv_sig == ""
 
 
+def test_一切正常时首轮也要留一行():
+    """★ 「自检在跑且五项都过」与「自检根本没被调用」在日志里必须能区分。
+
+    这是本模块要消灭的那类静默：闸没数据 / 闸没触发 / 闸压根没接线，
+    三者日志输出一样。所以首轮通过必须留一行，之后才静默。
+    """
+    st = _engine(adopted=_adopted())
+    _slots(st)
+    lines = []
+    import logging
+    h = logging.Handler()
+    h.emit = lambda rec: lines.append(rec.getMessage())
+    lg = logging.getLogger(E.__name__)
+    lg.addHandler(h)
+    old = lg.level
+    lg.setLevel(logging.INFO)
+    try:
+        st._check_invariants(59600.0, 1_000_000)
+        st._check_invariants(59600.0, 1_000_000 + 300_000)   # 第二轮不重复
+    finally:
+        lg.removeHandler(h)
+        lg.setLevel(old)
+    assert any("首轮自检通过" in ln for ln in lines), (
+        "一切正常时完全静默，无法区分「没违规」和「没跑」")
+    assert sum(1 for ln in lines if "首轮自检通过" in ln) == 1, "重复刷日志"
+
+
 # --------------------------------------------------------------- 自己崩了
 def test_自检抛异常只记一条事件不影响交易():
     st = _engine(adopted=_adopted())

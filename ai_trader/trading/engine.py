@@ -4017,6 +4017,19 @@ class DecisionEngine:
             if getattr(self, "_inv_sig", ""):
                 logger.info("[不变量] 已恢复正常：%s", _INV.summary(violations))
                 self._inv_sig = ""
+                self._inv_ok_logged = 0
+                return
+            # ★ 首轮必须留一行「我活着且五项都过」。
+            #
+            #   没有这一行的话，「自检在跑且一切正常」与「自检根本没被调用」
+            #   在日志里**完全一样** —— 而这正是本模块要消灭的那类静默。
+            #   本项目已经吃过一次同样的亏：`_pending_kbar_view()` 的注释写着
+            #   「闸没数据」和「闸没触发」事后看起来完全一样，所以它必须留痕。
+            #   自检自己更不能例外。
+            if not getattr(self, "_inv_ok_logged", 0):
+                self._inv_ok_logged = 1
+                logger.info("[不变量] 首轮自检通过：%s（此后仅在状态变化时输出）",
+                            _INV.summary(violations))
             return
 
         sig = "|".join(sorted("%s:%s" % (v.code, v.detail[:80])

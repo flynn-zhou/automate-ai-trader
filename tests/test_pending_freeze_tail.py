@@ -834,23 +834,54 @@ def test_老库补armed_bar_ts列且不丢行(tmp_path):
 
 
 def test_成交锚点经引擎写回库(tmp_path):
-    """★★ 状态机算出的 `fill_bar_ts` 必须**经引擎写回库**。
+    """★★ 状态机算出的 `fill_bar_ts` 必须**经引擎写回库**（真成交时）。
 
     ★ 为什么单测 store 不够：`row_of()`、`upsert_thesis()` 都对了，
       引擎那一行漏传（`fill_bar_ts=0`）照样全绿 ——
       「单测过、接线错」正是本仓反复踩的坑。
       所以这里走完整 `_step_pending`，最后回库看值。
+
+    ★ 2026-12-01：执行器替身改成**真成交**（有仓、有成交回报）。
+      原来这里给的是「查不到仓、查不到单」的空执行器 —— 那等于在要求
+      「没有任何成交事实也要把成交锚点写进库」，而这正是那 2 小时死循环
+      的燃料（`fill_bar_ts` 每轮把假成交灌回状态机）。
+      锚点的可信来源是「刚落账成功」，所以要验接线，就得让它真落一次账。
+      反方向的钉子见 `test_无仓可落账时成交锚点不许写库`。
     """
     import asyncio
     import types
 
     from ai_trader.trading import pending_thesis_store as _PTS
-    from tests.test_pending_wiring import _engine
+    from tests.test_pending_wiring import _DB, _RecEx, _engine
+
+    class _FillEx(_RecEx):
+        """真成交：账户里有这笔仓，我那张单是 FILLED。"""
+
+        def __init__(self, px):
+            super().__init__()
+            self._px = px
+
+        async def position(self):
+            return {"qty": 0.02, "entry": self._px, "side": "short"}
+
+        async def query_order(self, order_id="", client_id="", symbol=None):
+            return types.SimpleNamespace(
+                status="FILLED", executed_qty=0.02, order_id="1",
+                avg_price=self._px)
+
+    class _FillDB(_DB):
+        def log_trade(self, *_a, **_k):
+            pass
+
+        def log_fill(self, *_a, **_k):
+            pass
 
     eng, _store = _engine(tmp_path, dry=False)
-    eng.pos = None                      # 空仓：成交要找交易所落账，这里只验锚点
-
+    eng.pos = None
     price = 61000.0
+    eng.ex = _FillEx(price)
+    eng.db = _FillDB()
+
     th = T.Thesis(thesis_id="fillio|down|%d|%.1f" % (START, price),
                   kind="x", direction=T.DOWN, order_price=price,
                   stop_price=price * 1.02, target_price=price * 0.996,
@@ -882,6 +913,7 @@ def test_成交锚点经引擎写回库(tmp_path):
     row = dict(eng.pending._conn.execute(
         "SELECT * FROM pending_theses WHERE thesis_id=?",
         (th.thesis_id,)).fetchone())
+    assert eng.pos, "真成交必须落账成仓（否则下面的锚点断言没有事实支撑）"
     assert row["fill_bar_ts"], (
         "成交锚点没写回库（%r）→ 重启后只能靠 pos.entry_ts 推断，晚一根"
         % (row["fill_bar_ts"],))
@@ -889,4 +921,142 @@ def test_成交锚点经引擎写回库(tmp_path):
     assert int(row["fill_bar_ts"]) % BAR5 == 0, (
         "锚点没对齐 5m 桶：%r" % (row["fill_bar_ts"],))
     assert int(row["fill_bar_ts"]) >= START
+
+
+def test_无仓可落账时成交锚点不许写库(tmp_path):
+    """★★ 死循环回归（2026-12-01 生产，卡了 2 小时）。
+
+    现场：这张预期**从来没挂出去**（下单全被硬停拦下），状态机却按 K 线
+    判了成交。旧代码把那个推断出的 `fill_bar_ts` 写进库，于是每轮
+    `step()` 都拿它重新判一次成交 → 判 CLOSED_TP → 终态闸拦 → 退回
+    ARMED → 再判成交 …… 每 10 分钟一条 ERROR。
+
+    新口径：没有成交事实（落账失败且查不到这笔单）时，锚点**不许落库**，
+    状态退回 EXPECTED，下一轮重新挂。这样循环就断了。
+    """
+    import asyncio
+    import types
+
+    from ai_trader.trading import pending_thesis_store as _PTS
+    from tests.test_pending_wiring import _engine
+
+    eng, _store = _engine(tmp_path, dry=False)   # 默认执行器：空仓 + 查不到单
+    eng.pos = None
+
+    price = 61000.0
+    th = T.Thesis(thesis_id="ghostio|down|%d|%.1f" % (START, price),
+                  kind="x", direction=T.DOWN, order_price=price,
+                  stop_price=price * 1.02, target_price=price * 0.996,
+                  order_type=T.ORDER_LIMIT, family=T.FAMILY_REVERSAL,
+                  surprise_pts=0.0, horizon_bars=12)
+    eng.pending.upsert_thesis(_PTS.row_of(
+        th, state=T.ARMED, next_index=0, bar_ts=START,
+        armed_at_bar=0, armed_bar_ts=START, armed_ref_close=price,
+        ambiguous=False, note=""))
+
+    b15, b5 = [], []
+    for i in range(6):
+        t = START + i * BAR15
+        hi = price + 60.0 if i >= 1 else price - 50.0
+        b15.append(types.SimpleNamespace(
+            open_time=t, ts=t, open=price, high=hi, low=price - 90.0,
+            close=price - 30.0, volume=1.0, interval_ms=BAR15))
+    for b in b15:
+        for k in range(3):
+            t = b.ts + k * BAR5
+            b5.append(types.SimpleNamespace(
+                open_time=t, ts=t, open=b.open, high=b.high, low=b.low,
+                close=b.close, volume=1.0, interval_ms=BAR5))
+
+    asyncio.get_event_loop().run_until_complete(
+        eng._step_pending({BAR15: b15, BAR5: b5}, price, 100.0, b5[-1].ts))
+
+    row = dict(eng.pending._conn.execute(
+        "SELECT * FROM pending_theses WHERE thesis_id=?",
+        (th.thesis_id,)).fetchone())
+    assert not row["fill_bar_ts"], (
+        "没有成交事实却把成交锚点写进库（%r）—— 下一轮它会把这个假成交"
+        "重新灌回状态机，就是那个每 10 分钟一条 ERROR 的死循环"
+        % (row["fill_bar_ts"],))
+    assert not eng.pos, "空仓时不该凭空出现仓位"
+    assert row["state"] == T.EXPECTED, (
+        "确认幽灵成交之后状态必须退回 EXPECTED 重新挂，实际是 %r"
+        % (row["state"],))
+
+
+def test_证明不了成交时锚点也不许写库(tmp_path):
+    """★★ 第三种情况：不是幽灵、但也证明不了 —— 锚点照样不许落库。
+
+    现场想象：仓位读得到一点量，但我那张单**查不到成交**（REST 抖动、
+    或者这仓根本不是我的）。这时：
+      · 不许判幽灵（那会让真成交被重挂一次 = 反手开仓）
+      · 也不许把推断的成交锚点写成事实（那又变成循环的燃料）
+    结论只能一个是「本轮不动」，另一个是「下一轮自愈时会回填真实成交」。
+
+    没有这条测试时，「锚点只在有事实支撑时才落库」这行被改成恒真，
+    整套测试仍然全绿 —— 那说明这行其实没人守。
+    """
+    import asyncio
+    import types
+
+    from ai_trader.trading import pending_thesis_store as _PTS
+    from tests.test_pending_wiring import _DB, _RecEx, _engine
+
+    class _NoProofEx(_RecEx):
+        """有仓，但查单会炸 → 归属证明不了。"""
+
+        def __init__(self, px):
+            super().__init__()
+            self._px = px
+
+        async def position(self):
+            return {"qty": 0.02, "entry": self._px, "side": "short"}
+
+        async def query_order(self, order_id="", client_id="", symbol=None):
+            raise ConnectionError("REST 抖动")
+
+    class _DB2(_DB):
+        def log_trade(self, *_a, **_k):
+            pass
+
+    eng, _store = _engine(tmp_path, dry=False)
+    eng.pos = None
+    price = 61000.0
+    eng.ex = _NoProofEx(price)
+    eng.db = _DB2()
+
+    th = T.Thesis(thesis_id="noproof|down|%d|%.1f" % (START, price),
+                  kind="x", direction=T.DOWN, order_price=price,
+                  stop_price=price * 1.02, target_price=price * 0.996,
+                  order_type=T.ORDER_LIMIT, family=T.FAMILY_REVERSAL,
+                  surprise_pts=0.0, horizon_bars=12)
+    eng.pending.upsert_thesis(_PTS.row_of(
+        th, state=T.ARMED, next_index=0, bar_ts=START,
+        armed_at_bar=0, armed_bar_ts=START, armed_ref_close=price,
+        ambiguous=False, note=""))
+
+    b15, b5 = [], []
+    for i in range(6):
+        t = START + i * BAR15
+        hi = price + 60.0 if i >= 1 else price - 50.0
+        b15.append(types.SimpleNamespace(
+            open_time=t, ts=t, open=price, high=hi, low=price - 90.0,
+            close=price - 30.0, volume=1.0, interval_ms=BAR15))
+    for b in b15:
+        for k in range(3):
+            t = b.ts + k * BAR5
+            b5.append(types.SimpleNamespace(
+                open_time=t, ts=t, open=b.open, high=b.high, low=b.low,
+                close=b.close, volume=1.0, interval_ms=BAR5))
+
+    asyncio.get_event_loop().run_until_complete(
+        eng._step_pending({BAR15: b15, BAR5: b5}, price, 100.0, b5[-1].ts))
+
+    row = dict(eng.pending._conn.execute(
+        "SELECT * FROM pending_theses WHERE thesis_id=?",
+        (th.thesis_id,)).fetchone())
+    assert not row["fill_bar_ts"], (
+        "成交证明不了的时候把锚点写进库了（%r）—— 它是不带事实证明的推断，"
+        "下一轮会把这个假成交重新灌回状态机" % (row["fill_bar_ts"],))
+    assert not row["filled_ts"], "没有落账就不该有成交时刻"
 

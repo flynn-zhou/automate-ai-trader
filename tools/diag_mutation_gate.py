@@ -808,6 +808,92 @@ MUTATIONS = [
         "known=False，横幅永远不出现，而用户以为系统没停",
         "tests/test_account_halt_banner.py",
     ),
+    # ------------------------------------------------------------------
+    # 2026-12-01：挂单状态的四个判据（「每 10 分钟一条 ERROR」事故）
+    # ------------------------------------------------------------------
+    (
+        "幽灵成交_只看持久化状态",
+        "ai_trader/trading/engine.py",
+        "        _has_belief = (str(row.get(\"state\") or \"\").upper() == \"FILLED\"\n"
+        "                       or int(row.get(\"fill_bar_ts\") or 0) > 0)\n",
+        "        _has_belief = (str(row.get(\"state\") or \"\").upper() == \"FILLED\")\n",
+        "判据退回「只认 state == FILLED」→ 状态被 failed_place 改写成 "
+        "EXPECTED 之后，这条预期永远进不了自愈通道，"
+        "每轮把假成交重判一次（生产卡了 2 小时）",
+        "tests/test_pending_ghost_fill_loop.py",
+    ),
+    (
+        "幽灵成交_把真成交判成幽灵",
+        "ai_trader/trading/engine.py",
+        "                    and not float(row.get(\"filled_ts\") or 0)\n",
+        "                    and True\n",
+        "落过账的真实成交被当成幽灵清掉 → 11-29 B-3 修掉的方向性偏差"
+        "（亏损单净R恒 0）又回来了",
+        "tests/test_pending_ghost_fill_loop.py",
+    ),
+    (
+        "落账_幂等闸失效",
+        "ai_trader/trading/engine.py",
+        "                and not int(prog.get(\"filled_ts\") or 0))\n",
+        "                and True)\n",
+        "★ 同一笔成交会被落账两次：状态被终态闸/failed_place 回滚后"
+        "「刚跳变」又成立 → 本地 −0.04 / 交易所 −0.02 → 硬停挡住全天开仓"
+        "（2026-12-01 10:12 事故的起点）",
+        "tests/test_pending_ghost_fill_loop.py",
+    ),
+    (
+        "落账_重定价撤单被当成终止",
+        "ai_trader/trading/engine.py",
+        "    _terminal = {\"EXPIRED\", \"CANCELLED\", \"CANCELED\",\n",
+        "    _terminal = {\"EXPIRED\", \"CANCELLED\", \"CANCELED\", \"ARMED\",\n",
+        "重定价（撤旧单→按新价重挂）被误判成终止 → 该重挂的单不挂了，"
+        "策略静默停摆",
+        "tests/test_pending_ghost_fill_loop.py",
+    ),
+    (
+        "落账_无仓时不给信念交代",
+        "ai_trader/trading/engine.py",
+        "            _outcome, _why = await DecisionEngine._phantom_outcome(self, th.thesis_id)\n",
+        "            _outcome, _why = (\"unknown\", \"跳过\")\n",
+        "落不了账时不再问交易所 → 成交信念留在库里，下一轮拿它再判一次成交"
+        "（死循环的另一半）",
+        "tests/test_pending_ghost_fill_loop.py",
+    ),
+    (
+        "成交锚点_推断当事实落库",
+        "ai_trader/trading/engine.py",
+        "        if (booked_now\n"
+        "                or int(prog.get(\"filled_ts\") or 0) > 0\n",
+        "        if (True\n"
+        "                or int(prog.get(\"filled_ts\") or 0) > 0\n",
+        "状态机推断出来的 fill_bar_ts 直接落库 → 每轮把假成交灌回状态机，"
+        "就是那个每 10 分钟一条 ERROR 的死循环",
+        "tests/test_pending_freeze_tail.py",
+    ),    (
+        "落账_读仓位失败也判幽灵",
+        "ai_trader/trading/engine.py",
+        "            if _read_failed:\n"
+        "                return \"unknown\"\n",
+        "            if False:\n"
+        "                return \"unknown\"\n",
+        "★ 读不到仓位 ≠ 没成交：判幽灵会清锚点并重挂，真成交被反手开仓"
+        "（比少记一笔危险得多）",
+        "tests/test_pending_ghost_fill_loop.py",
+    ),
+    (
+        "跳过挂单_把终止撤单一起吞掉",
+        "ai_trader/trading/engine.py",
+        "                    except Exception:            # noqa: BLE001\n"
+        "                        pass\n"
+        "                    continue\n",
+        "                    except Exception:            # noqa: BLE001\n"
+        "                        pass\n"
+        "                    break\n",
+        "跳过注定要撤的 place_order 时用了 break → 同批那条 terminate "
+        "cancel 也被跳过，这条预期永远终止不了，"
+        "变成「每轮跳过、每轮不终止」的新死循环",
+        "tests/test_pending_ghost_fill_loop.py",
+    ),
 ]
 
 

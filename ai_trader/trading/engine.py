@@ -572,6 +572,123 @@ def _fill_is_ours(client_id, is_ours) -> bool:
     return cid.startswith(AI_CLIENT_PREFIX)
 
 
+# ----------------------------------------------------------------------
+# 挂单成交的四个判据（2026-12-01 从 `_step_pending` 里抽出来）
+#
+# 为什么抽成**模块级纯函数**而不是方法：
+#   · 它们是「把两条事实对照」的规则，判据本身与被测对象无关，写成纯函数
+#     就能直接喂反例（见 tests/test_pending_ghost_fill_loop.py）；
+#   · `_step_pending` 的测试桩是 SimpleNamespace（不是真引擎），
+#     方法调用会因为桩上没有这个方法而 AttributeError —— 生产代码不该
+#     为了测试替身让步，但判据也不该被"绑死在 self 上"。
+#
+# 本项目反复付代价的形状就是「判据写对了，但反例从来没被喂过」。
+# ----------------------------------------------------------------------
+
+def _phantom_suspect(row, pos, adopted_pos) -> bool:
+    """有**成交信念**、却没有任何**成交事实**、且我方没有仓位 → 该抢救。
+
+    ★ 为什么不能只看 `state == "FILLED"`（2026-12-01 生产事故）：
+
+      `state` 是会被引擎自己改写的持久化字段 —— 终态闸把 CLOSED_* 改成
+      ARMED、`failed_place` 把任何状态改成 EXPECTED。于是一条「从 K 线
+      推出成交、实际从没挂出去」的预期，**恰好永远不会停在 FILLED**：
+
+        15:00 机器判 FILLED，同轮 place 被硬停拦下 → 状态落成 EXPECTED
+        → 15:30 判成交、无仓可落账、只记一条风险就 return
+        → 之后每轮：`fill_bar_ts` 把「已成交」重新灌进状态机
+          → 判 CLOSED_TP → 终态闸拦 → ARMED → 再判成交 → …
+          每 10 分钟一条 ERROR，烧掉 2 小时。
+
+      所以判据要锚在**信念**（`fill_bar_ts`）上，而不是锚在会被
+      正常逻辑改写的状态上。
+
+    ★ `filled_ts` 是「落过账」的持久化证据（`set_fill` 写的），
+      它是这里唯一的「事实」侧判据 —— 真成交一定有，假成交一定没有。
+    """
+    try:
+        _has_belief = (str(row.get("state") or "").upper() == "FILLED"
+                       or int(row.get("fill_bar_ts") or 0) > 0)
+        return bool(_has_belief
+                    and not float(row.get("filled_ts") or 0)
+                    and not pos
+                    and not adopted_pos)
+    except (TypeError, ValueError):
+        # 字段异常时返回 False：宁可这一轮不抢救，也不要把真成交判死
+        return False
+
+
+def _should_book_fill(new_state, prog) -> bool:
+    """这一刻该不该落账。
+
+    ★ 三个条件，缺一个就会出事：
+      · `new_state == FILLED`：机器说成交了
+      · `prog.state != FILLED`：不是同一状态在原地空转
+      · `not prog.filled_ts`：**这张单还没落过账**（幂等键）
+
+    第三条是 2026-12-01 补的。前两条合起来只保证「状态刚跳变」，
+    而状态会被引擎自己回滚 —— 回滚之后「刚跳变」对**同一笔成交**
+    又成立一次。生产实证：`上涨三引线假突破限价单|down|…|59640`
+    10:11:45 和 10:15:05 各落一次账，本地 −0.04 / 交易所 −0.02，
+    触发硬停挡住全天开仓。
+    """
+    from . import thesis as _T
+    try:
+        return (str(new_state) == _T.FILLED
+                and str(prog.get("state") or "") != _T.FILLED
+                and not int(prog.get("filled_ts") or 0))
+    except (TypeError, ValueError):
+        return False
+
+
+def _batch_has_terminal_cancel(actions) -> bool:
+    """本批动作里是否有「终止性撤单」—— 有的话就不该再挂单。
+
+    ★ 生产实证（17:05:08）：积压的 bar 被一次性重放，同一批里
+      同时吐出 place_order 和 cancel(thesis_expired)。引擎按顺序照做：
+      撤掉用户的手工单（名义≈4626U）→ 改杠杆 → 挂出 NEW → 1 秒后自己撤掉。
+      净效果全是浪费，而且动了用户的仓位。
+
+    ★ 只认**终止性**的 cancel。重定价那种 cancel 的 `state_after`
+      回到 ARMED，语义是「撤旧单、按新价重挂」—— 它后面的 place_order
+      正是要执行的动作，绝不能跳过。
+    """
+    from . import thesis as _T
+    _terminal = {"EXPIRED", "CANCELLED", "CANCELED",
+                 _T.CLOSED_TP, _T.CLOSED_SL, _T.CLOSED_THESIS}
+    try:
+        return any(
+            str(getattr(a, "kind", "") or "") == "cancel"
+            and str(getattr(a, "state_after", "") or "").upper() in _terminal
+            for a in (actions or ()))
+    except (TypeError, ValueError):
+        return False
+
+
+def _trusted_fill_anchor(tid, anchor, booked_now, prog, pos) -> int:
+    """`fill_bar_ts` 只在有事实支撑时才允许落库，否则返回 0。
+
+    ★ 它的值来自状态机（`res.fill_bar_ts`）—— 那是**推断**：
+      「K 线跌穿了挂单价，所以成交了」。状态机不知道单有没有挂出去。
+      把推断当事实写进库，就是死循环的燃料。
+
+    可信的三种来源：
+      · 本轮刚落账成功（`booked_now`）
+      · 以前落过账（`prog.filled_ts > 0`）—— 保住 EXIT-1 的精确锚点
+      · 我方仓位正由这条预期持有（`pos.thesis_id == tid`）
+    """
+    if not anchor:
+        return 0
+    try:
+        if (booked_now
+                or int(prog.get("filled_ts") or 0) > 0
+                or str((pos or {}).get("thesis_id") or "") == tid):
+            return int(anchor)
+    except (TypeError, ValueError):
+        return 0
+    return 0
+
+
 async def pending_own_filled_qty(ex, thesis_id) -> Optional[float]:
     """问交易所：**我这张单**成交了多少？返回已成交数量，未成交/查不到返回 None。
 
@@ -1549,6 +1666,13 @@ class DecisionEngine:
             return "filled", "订单已成交 %s %.6f" % (_st or "FILLED", _fq)
         return "unknown", "订单状态不认识：%r" % _st
 
+    # ------------------------------------------------------------------
+    # 挂单成交的四个判据（2026-12-01 从 `_step_pending` 里抽出来）
+    #
+    # 为什么抽成方法而不是内联：这四个判据都是「把两条事实对照」的规则，
+    # 内联在一个 400 行的分支里就只能靠变异测试守；抽出来之后，
+    # 每条规则都能被单独喂**反例**（见 tests/test_pending_ghost_fill_loop.py）。
+    # 本项目反复付代价的形状就是「判据写对了，但反例从来没被喂过」。
     async def _cost_basis_from_trades(self, ex_qty: float) -> float:
         """用真实成交记录推算持仓成本。拿不到或不自洽时返回 0。
 
@@ -5651,10 +5775,29 @@ class DecisionEngine:
                 #   判据只用 `filled_ts`：真成交一定带成交时刻
                 #   （`_pending_book_fill` 落账时写），推断出来的假成交没有。
                 #   这不会误伤真仓 —— 真仓若要清理，那是 reconcile 的活。
-                if (str(row.get("state") or "") == "FILLED"
-                        and not float(row.get("filled_ts") or 0)
-                        and not self.pos
-                        and not getattr(self, "adopted_pos", None)):
+                #
+                # ★★★ 2026-12-01：判据不能只看「持久化状态 == FILLED」。
+                #
+                #   生产实证（15m反包K|up|1796107500000|60539.6400，卡了 2 小时、
+                #   每 10 分钟一条 ERROR）：
+                #
+                #     ① 机器从 K 线推出 FILLED（它不知道单有没有挂出去）；
+                #     ② 同轮的 place_order 被硬停拦下 → `failed_place` →
+                #        `_p_state` 被改写成 EXPECTED（engine.py:6114）——
+                #        **FILLED 从来没被落库**；
+                #     ③ 但 `fill_bar_ts` 被刻意「不复位」（engine.py:6178），
+                #        于是下一轮 `step()` 又拿到这个成交锚点 → 又推 FILLED
+                #        → 又推 CLOSED_TP → 终态闸拦 → 退回 ARMED → 再判成交……
+                #
+                #   结果：这条行**永远不是 FILLED**，于是本段自愈永远不执行；
+                #   而 `fill_bar_ts` 每轮把假成交重新灌回去。
+                #   两个都"正确"的修法（本段 + failed_place 回退）恰好互相抵消。
+                #
+                #   所以判据必须锚在**成交信念**上（`fill_bar_ts` 非零也算），
+                #   而不是锚在一个会被正常逻辑改写掉的持久化状态上。
+                #   「有信念、无事实（filled_ts=0）、无仓」= 该抢救的对象。
+                if _phantom_suspect(row, getattr(self, "pos", None),
+                                   getattr(self, "adopted_pos", None)):
                     # ★★ B-3（2026-11-29）：判 CANCELLED 之前先问交易所。
                     #
                     #   原来的判据只有「filled_ts=0 + 无仓」，它把两件
@@ -5954,7 +6097,63 @@ class DecisionEngine:
             #   不重置的话，上一条的手数会被写进这一条的决策文案 ——
             #   与 F9 记录的 `_last_route` 串台是同一个坑。
             _placed_qty = 0.0
+            # ★★★ 2026-12-01：本批里已经注定要终止 → 不许再挂单。
+            #
+            #   生产实证（17:05:08，同一批 actions 里 place_order + cancel，
+            #   两条 bar_ts 都是 17:00、间隔 1 秒）：
+            #     · 为了这张单，系统**撤掉了用户的手工单**（名义≈4626U）
+            #     · 改了杠杆（→22 倍）
+            #     · 挂出 BUY 0.032 @ 60474（NEW）
+            #     · 1 秒后自己把它撤掉（thesis_expired）
+            #
+            #   净效果：白撤用户一张单、白改一次杠杆、白挂一次单。
+            #   根因是「积压的 bar 被一次性重放」时，机器在同一批里吐出
+            #   「挂单」和「这条预期已经过期」两个互相矛盾的动作，
+            #   而引擎按顺序照做。
+            #
+            #   判据只认**终止性**的 cancel：`state_after` 是终态/过期/撤销。
+            #   重定价那种 cancel（state_after 回到 ARMED）**不能**跳过 ——
+            #   它的语义是「撤旧单、按新价重挂」，恰恰需要后面的 place_order。
+            #
+            #   ★★ 只滤掉 place_order，**不能 break**：
+            #     `break` 会把同批那条 terminate 的 cancel 一起吞掉，于是
+            #     这条预期永远终止不了 —— 下一根又产生同样的两个动作，
+            #     变成「每轮都跳过、每轮都不终止」的新循环。
+            #     cancel 不需要「单在交易所上存在」这个前提（没有单可撤
+            #     本身就是它的正常结果），所以它照常执行。
+            #     其余动作（close 之类）**确实**以「有仓」为前提，遇到就 break，
+            #     沿用 §11-24 那条「单没挂出去就别执行后续动作」的纪律。
+            _batch_terminal = _batch_has_terminal_cancel(res.actions)
+            # ★ 为什么不用 `failed_place` 记「跳过挂单」：
+            #   `failed_place` 在下游会把 `_p_state` 重写成 EXPECTED（挂单失败
+            #   = 什么都没做成，下一轮重来）。可本批里 cancel **会**执行成功，
+            #   它写下的 EXPIRED/终态才是对的 —— 用 failed_place 会把它盖掉，
+            #   于是「跳过挂单」反而让这条预期永远终止不了，绕回同一个死循环。
+            _skipped_place = False
             for act in res.actions:
+                # ★ 本批已注定终止 → 不挂单（见上面 `_batch_terminal` 的说明）。
+                if (_batch_terminal
+                        and str(getattr(act, "kind", "") or "") == "place_order"):
+                    _skipped_place = True
+                    blocked = "本批含终止动作（预期已过期/撤销），不挂注定要撤的单"
+                    logger.warning(
+                        "[挂单] %s 本批已注定终止（%s）→ 跳过 place_order，"
+                        "不做无用挂单（也不为它撤人工单/改杠杆）",
+                        tid, blocked)
+                    try:
+                        self.db.log_risk(
+                            "pending_place_skipped_terminal",
+                            "%s: %s" % (tid, blocked))
+                    except Exception:            # noqa: BLE001
+                        pass
+                    continue
+                # ★ 跳过了挂单，却还要执行「以有仓为前提」的动作 → 停手。
+                if (_batch_terminal and _skipped_place
+                        and str(getattr(act, "kind", "") or "") != "cancel"):
+                    logger.warning(
+                        "[挂单] %s 本批动作 %r 以「该挂单存在」为前提，"
+                        "而挂单已跳过 → 丢弃本批剩余动作", tid, act.kind)
+                    break
                 # ★ 有接管来的人工仓时：**只压住 place_order 这一个动作**，
                 #   其它动作（成交落账、出场）照常执行 —— 用户 2026-11-24：
                 #   「系统决策跟下不下单没一点关系」，而已挂在交易所的系统单
@@ -6164,6 +6363,96 @@ class DecisionEngine:
             # ★ 动作落地之后才前移游标（不变量 2）
             #   `_persist_next` 非 None = 计划那根还没进缓冲、本轮空转：
             #   此时**绝不能**把 `len(b15)` 这个哨兵写进库（写进去就永久冻结）。
+            #
+            # ★★ 成交那一刻必须落账 —— 而且必须**在落库之前**做完。
+            #
+            #   2026-12-01：原位置在 `upsert_thesis` 之后，于是
+            #   「落账失败 → 撤回成交信念」这件事写得再对也进不了库
+            #   （库已经被写过了）。落账的结论（有没有落成、是不是幽灵）
+            #   本身就是**要落库的状态**的一部分，必须在落库之前定下来。
+            #   移到这里的另一个作用：`self.pos` 在落库前后完全一致
+            #   （终态闸已在上面跑完，判据不受影响）。
+            #
+            #   2026-11-20 实测：自检单 10:05:06 成交，什么都没写库；
+            #   10:09:30 周期对账发现「数据库 +0.000000(空仓)，交易所 +0.005000」，
+            #   按 §13.2 判成**人工仓接管** → 止损被换成 25% 兜底、止盈清零、
+            #   且「接管仓不判策略出场」。于是挂单策略的每一笔真实成交，
+            #   5 分钟后都会变成一笔不受策略保护的裸仓。
+            #
+            # ★★★ 2026-12-01 三处补强（生产事故：同一笔成交记了两次账）：
+            #
+            #   (1) **幂等闸** `not prog.get("filled_ts")`：
+            #       这条 guard 原来只防「状态没变」，可状态会被引擎自己
+            #       回滚（终态闸 → ARMED、failed_place → EXPECTED），
+            #       于是「刚进入 FILLED」这个条件对**同一笔成交**反复成立。
+            #       生产实证：`上涨三引线假突破限价单|down|…|59640` 在
+            #       10:11:45 和 10:15:05 各落了一次账（两份 trade 字段全同），
+            #       本地 −0.04 / 交易所 −0.02 → 触发硬停 → 挡住全天开仓
+            #       → 才有后面那条每 10 分钟一次的死循环。
+            #       `set_fill()` 成功就写 `filled_ts`，它就是「落过账」的
+            #       持久化证据，用它当幂等键。
+            #   (2) **落账失败要撤信念**（F2）：`_pending_book_fill` 现在
+            #       返回三态。交易所证明这单根本没成交 → 把 `fill_bar_ts`
+            #       一起清掉、状态退回 EXPECTED。以前只记一条风险就 return，
+            #       信念留在库里，下一轮又拿它判一次成交。
+            #   (3) **锚点只认事实**（F3）：`fill_bar_ts` 的来源是状态机的
+            #       推断，不是成交事实。没落成账就不许落库（见下面的 clamp）。
+            _booked_now = False
+            if _should_book_fill(newp["state"], prog):
+                _book = await self._pending_book_fill(th)
+                _booked_now = (_book == "booked")
+                if _book == "phantom":
+                    # 交易所确认这张单从未成交/从未存在 → 成交是推出来的，
+                    # 把信念和状态一起撤回，别让它下一轮再判一次。
+                    logger.warning(
+                        "[挂单] %s 交易所证明这笔「成交」不存在 → 撤回成交信念"
+                        "（清 fill_bar_ts、状态退回 EXPECTED），下一轮重新挂",
+                        tid)
+                    _p_fill_ts = 0
+                    _p_state = _T.EXPECTED
+                    _p_armed = None
+                    _p_armed_sub = None
+                    _p_armed_ts = None
+                    _p_ref = None
+                    newp = dict(newp)
+                    newp["state"] = _T.EXPECTED
+
+            # ★★★ F3（2026-12-01）：`fill_bar_ts` 只在**有事实支撑**时才落库。
+            #
+            #   它的值来自状态机（`res.fill_bar_ts`）—— 那是**推断**：
+            #   「K 线跌穿了挂单价，所以成交了」。可状态机不知道单子到底
+            #   有没有挂出去（15m反包K 那条：25 次下单全被硬停拦住，
+            #   它照样判了成交，还把这个锚点写进库，然后每轮拿它
+            #   重新判一次成交 —— 死循环就是这么来的）。
+            #
+            #   注释原来写「它是成交事实，不是 arming 游标，所以不复位」。
+            #   前半句是错的：**它本来是推断**。事实由 `_pending_book_fill`
+            #   落账时写（`set_fill` → `filled_ts`）。
+            #
+            #   现在的口径：
+            #     · 本轮刚落账成功            → 可信
+            #     · 以前落过账（filled_ts>0） → 沿用（保住 EXIT-1 的精确锚点）
+            #     · 我方仓位正由这条预期持有   → 沿用
+            #     · 其余一律写 0（没有事实就别留锚点）
+            _anchor_in = _p_fill_ts
+            _p_fill_ts = _trusted_fill_anchor(
+                tid, _anchor_in, _booked_now, prog,
+                getattr(self, "pos", None))
+            if _anchor_in and not _p_fill_ts:
+                logger.warning(
+                    "[挂单] %s 状态机给出成交锚点 %s，但没有任何成交事实"
+                    "（未落账）→ 不写库：它就是「幽灵成交」的燃料",
+                    tid, _anchor_in)
+                try:
+                    self.db.log_risk(
+                        "pending_fill_anchor_without_fact",
+                        "%s: fill_bar_ts=%s filled_ts=%s pos=%s"
+                        % (tid, _anchor_in, prog.get("filled_ts"),
+                           bool(getattr(self, "pos", None))))
+                except Exception:                # noqa: BLE001
+                    pass
+                _p_fill_ts = 0
+
             _next_index = newp["next_index"] if _persist_next is None \
                 else int(_persist_next)
             try:
@@ -6172,9 +6461,9 @@ class DecisionEngine:
                     armed_at_bar=_p_armed,
                     armed_at_sub_ts=_p_armed_sub,
                     armed_bar_ts=_p_armed_ts,
-                    # ★ 不复位、不参与「退回 EXPECTED」的清理：
-                    #   它是**成交事实**（哪一根成交），不是 arming 游标。
-                    #   没成交时本来就是 0；有成交时清掉它等于丢锚点。
+                    # ★ 成交锚点：**只在有事实支撑时**非零（见上面 F3 的说明）。
+                    #   这里原来写着「不复位、它是成交事实」—— 那句话把
+                    #   推断当成了事实，正是死循环的燃料。
                     fill_bar_ts=_p_fill_ts,
                     armed_ref_close=_p_ref,
                     bar_ts=ts, ambiguous=bool(res.ambiguous),
@@ -6207,15 +6496,6 @@ class DecisionEngine:
                     % (th.direction, tid, res.state, newp["state"],
                        "只记计划（dry-run）" if self._pending_is_dry() else ",".join(placed)))
 
-            # ★★ 成交那一刻必须落账。
-            #
-            #   2026-11-20 实测：自检单 10:05:06 成交，什么都没写库；
-            #   10:09:30 周期对账发现「数据库 +0.000000(空仓)，交易所 +0.005000」，
-            #   按 §13.2 判成**人工仓接管** → 止损被换成 25% 兜底、止盈清零、
-            #   且「接管仓不判策略出场」。于是挂单策略的每一笔真实成交，
-            #   5 分钟后都会变成一笔不受策略保护的裸仓。
-            if str(newp["state"]) == _T.FILLED and str(prog.get("state")) != _T.FILLED:
-                await self._pending_book_fill(th)
 
             # ★ 逐条留痕，但**不在这里落库** —— 攒到循环外写一条汇总，
             #   因为 `_log_decision` 本身按 3s 桶去重（同一根 bar 只保留第一条），
@@ -6518,16 +6798,32 @@ class DecisionEngine:
             手工仓 entry=60880 恰好**低于**挂单价 61178.10 ——
             「买价不高于限价」这条规则会**放行**它。价格长得对，
             不证明仓位归属对。所以这个思路根本救不了，必须查单。
+
+        ★★★ 返回值三态（2026-12-01）：
+
+          ``"booked"``   落账成功（`self.pos` 已建/已加仓）
+          ``"phantom"``  交易所证明这单**从未成交/从未存在** → 成交信念必须撤
+          ``"unknown"``  证明不了（查单失败、仓位读取失败、仍在挂着、数据不自洽）
+
+          以前返回 None、失败就 `return` —— 于是「成交」这个信念留在库里，
+          下一轮状态机拿它再判一次成交：15m反包K 那条预期就是这样
+          空转了 2 小时、每 10 分钟一条 ERROR，直到人肉发现。
+
+          `"phantom"` 的判据**只能来自交易所**（`_phantom_outcome` 三态）。
+          「我读不到仓位」绝不等于「它没成交」—— 后者会让真实成交被重挂一次，
+          那是反手开仓，比少记一笔危险得多。
         """
         from . import thesis as _T
 
         qty = 0.0
         entry = float(th.order_price)
+        _read_failed = False
         try:
             actual = await self.ex.position()
             qty = abs(float(actual.get("qty") or 0.0))
             entry = float(actual.get("entry") or 0.0) or entry
         except Exception as e:
+            _read_failed = True
             logger.error("[挂单] %s 成交后查持仓失败：%s", th.thesis_id, e)
 
         if qty <= 0:
@@ -6535,7 +6831,37 @@ class DecisionEngine:
             # 保护一个不存在的仓，比不记账更危险。
             logger.error("[挂单] %s 已成交但查不到持仓量，无法落账", th.thesis_id)
             self.db.log_risk("pending_fill_unbooked", str(th.thesis_id)[:200])
-            return
+            # ★★★ 2026-12-01：不落账时**必须给成交信念一个交代**。
+            #
+            #   以前这里直接 `return`，库里的 `fill_bar_ts`（成交信念）
+            #   和 `state=FILLED` 原封不动 → 下一轮状态机拿它再判一次成交
+            #   → 死循环。现在先问交易所要结论：
+            #
+            #     phantom → 这单从来没成交 → 撤信念（调用方清锚点+退回 EXPECTED）
+            #     其它    → **证明不了**，绝不能猜。特别地：
+            #               · 读仓位抛异常（`_read_failed`）：可能真有仓读不到
+            #               · 订单已成交但仓已不在：可能刚被止损打掉
+            #               这两种情况下退回 EXPECTED 会**重挂** → 反手开仓。
+            #               宁可留一轮让下一轮的幽灵成交自愈（它会回填真实成交），
+            #               也不在这个时候下结论。
+            if _read_failed:
+                return "unknown"
+            _outcome, _why = await DecisionEngine._phantom_outcome(self, th.thesis_id)
+            if _outcome == "phantom":
+                logger.warning(
+                    "[挂单] %s 无仓可落账，且交易所确认这单从未成交（%s）"
+                    "→ 这是幽灵成交，撤回成交信念", th.thesis_id, _why)
+                try:
+                    self.db.log_risk(
+                        "pending_fill_phantom",
+                        "%s: %s" % (th.thesis_id, _why))
+                except Exception:                # noqa: BLE001
+                    pass
+                return "phantom"
+            logger.warning(
+                "[挂单] %s 无仓可落账，但无法确认是否成交（%s）→ 本轮不动，"
+                "留待自愈（不撤信念、不重挂）", th.thesis_id, _why)
+            return "unknown"
 
         # ★ 归属证据：我那张单真的成交了吗？
         _filled_qty = await pending_own_filled_qty(self.ex, th.thesis_id)
@@ -6551,7 +6877,7 @@ class DecisionEngine:
                     % (th.thesis_id, entry, qty))
             except Exception:
                 pass
-            return
+            return "unknown"
 
         side = "long" if str(th.direction).lower() == _T.UP else "short"
         now_ms = int(time.time() * 1000)
@@ -6569,7 +6895,7 @@ class DecisionEngine:
         book_qty = float(_filled_qty)
         if book_qty <= 0:
             logger.error("[挂单] %s 查单成交量为 %r，不落账", th.thesis_id, book_qty)
-            return
+            return "unknown"
         if book_qty > qty + 1e-9:
             # 理论上不可能：我们这单的量不可能超过账户净量。
             # 出现就是数据不自洽，宁可停手也不写一个超量。
@@ -6578,7 +6904,7 @@ class DecisionEngine:
             self.db.log_risk("pending_fill_qty_inconsistent",
                              "%s: own=%.6f net=%.6f"
                              % (th.thesis_id, book_qty, qty))
-            return
+            return "unknown"
         # 我这一份的成交价：账户均价里混着人工仓的成本，能查到就用自己的均价
         entry = float(getattr(th, "order_price", 0.0) or 0.0) or entry
         # ★★ 开仓手续费必须记真实值（2026-11-24 统一口径）。
@@ -6611,7 +6937,7 @@ class DecisionEngine:
             logger.error("[挂单] %s 成交落账失败：%s", th.thesis_id, e, exc_info=True)
             self.db.log_risk("pending_fill_book_error",
                              "%s: %s" % (th.thesis_id, str(e)[:200]))
-            return
+            return "unknown"
 
         # ★ 加仓：**系统仓**同向就累加，绝不碰 `adopted_pos`（人工仓）。
         #
@@ -6662,7 +6988,7 @@ class DecisionEngine:
                     "挂单成交方向与现有系统仓相反：%s，需人工核查" % th.thesis_id)
             except Exception:
                 pass
-            return
+            return "unknown"
         else:
             self.pos = {"side": side, "qty": book_qty, "entry": entry,
                         "stop": stop, "target": target, "entry_ts": now_ms,
@@ -6709,6 +7035,7 @@ class DecisionEngine:
             % (self.tcfg.symbol, side, book_qty, entry),
             "止损 %.2f｜止盈 %.2f\n形态：%s\n预期：%s"
             % (stop, target, th.kind, th.thesis_id))
+        return "booked"
 
     @staticmethod
     def _to_pending_bars(seq) -> list:

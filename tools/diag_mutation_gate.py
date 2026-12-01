@@ -686,6 +686,16 @@ MUTATIONS = [
         "「不再刷屏」不能变成「不再报告」",
         "tests/test_account_gateway_wiring.py",
     ),
+    (
+        "事件_本地事件ts默认0_落库变1970",
+        "ai_trader/account/events.py",
+        "    _ts = int(ts or 0) or int(_t.time() * 1000)\n",
+        "    _ts = int(ts or 0)\n",
+        "★ 上线后真实出现过：调用方漏传 ts 就落成 ts=0，界面证据带显示"
+        "1970 年、时间轴对它毫无意义。一次漏传 = 一次静默的数据损坏，"
+        "所以缺省语义必须是「现在」",
+        "tests/test_account_mirror.py",
+    ),
 ]
 
 

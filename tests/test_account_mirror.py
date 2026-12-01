@@ -292,3 +292,20 @@ def test_用途推断只用于显示():
     assert provenance.guess_purpose("AI-pend-1") == "开仓"
     assert provenance.guess_purpose("AI-SL-1") == "止损"
     assert provenance.guess_purpose("aos_x") == "人工"
+
+def test_本地事件不传ts也不落到1970():
+    """★ 2026-12-01 上线后发现：`local_event` 的 `ts` 默认 0，
+    调用方一漏传就落库成 `ts=0` —— 界面证据带显示 1970 年，
+    时间轴对它毫无意义。
+
+    一次漏传就是一次静默的数据损坏，所以缺省语义改成「现在」。
+    """
+    import time
+
+    from ai_trader.account import events as EV
+
+    ev = EV.local_event(EV.LEDGER_DRIFT, "x")
+    assert ev.ts > 0, "本地事件没传 ts 就落成 0（1970）"
+    assert abs(ev.ts - int(time.time() * 1000)) < 10_000
+    # 显式传入必须被尊重（既有调用方全靠它）
+    assert EV.local_event(EV.LEDGER_DRIFT, "x", ts=12345).ts == 12345

@@ -280,11 +280,21 @@ def from_margin_call(msg: Dict[str, Any]) -> Optional[AccountEvent]:
 
 def local_event(kind: str, text: str, payload: Optional[Dict[str, Any]] = None,
                 ts: int = 0, client_id: str = "") -> AccountEvent:
-    """本地生成的事件（心跳、失联、分歧、守卫触发）。
+    """本地生成的事件（心跳、失联、分歧、守卫触发、一致性矛盾）。
 
     这些**不在交易所报文里**，但它们是账户视角最重要的信息 ——
     「什么都没发生」和「我们不知道发生了什么」必须能分开。
+
+    ★ `ts` 缺省取**当前时间**，不再是 0（2026-12-01 上线后发现）。
+      第一版默认 0，而调用方很容易漏传 —— 于是 `ts=0` 落库，
+      界面证据带上显示 1970 年，时间轴对它毫无意义。
+      一次漏传就是一种静默的数据损坏，所以把「不传」的语义从
+      「1970」改成「现在」：本地事件的时刻**永远是它被生成的那一刻**，
+      没有任何合法场景需要它是 0。
+      （既有调用方全都显式传 ts，行为不变。）
     """
-    return AccountEvent(kind=kind, ts=int(ts or 0), client_id=client_id,
+    import time as _t
+    _ts = int(ts or 0) or int(_t.time() * 1000)
+    return AccountEvent(kind=kind, ts=_ts, client_id=client_id,
                         reason="", payload=dict(payload or {}), text=text,
                         seq=0)

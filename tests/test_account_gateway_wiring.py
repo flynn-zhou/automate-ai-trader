@@ -532,55 +532,100 @@ def _svc_with_drift(tmp_path, ledger=None, alive=None):
 
 
 def test_漂移扫描能发现未留痕单(tmp_path):
-    """交易所上有、账本里没有 = 归属风险（09:00 红线的输入）。"""
+    """交易所上有、账本里没有 = 归属风险（09:00 红线的输入）。
+
+    ★ 用 `emit=False` 看**纯探测结果**：默认的 emit=True 会顺手把这单纳管
+      （见下面那条测试），于是 unknown 立刻归零。两件事必须分开测，
+      否则「探测对不对」会被「纳管了没有」盖住。
+    """
     svc = _svc_with_drift(tmp_path, ledger={}, alive=["MANUAL-1"])
-    out = svc.verify_invariants()
+    out = svc.verify_invariants(emit=False)
     assert out["unknown"] == ["MANUAL-1"]
     assert not out["ok"]
 
 
-def test_漂移扫描只报一次_不刷屏(tmp_path):
-    """★ 上线后发现：用户挂一张手工单 → 每 45 秒一条事件，一天 1900+ 条。
+def test_未留痕单会被纳管成人工单_但归属判据不变(tmp_path):
+    """★ 用户要求：「交易所上还有 1 张未留痕外来单，是我挂的，
+    你要把我的单子同步进系统」。
+
+    纳管的红线：**必须以 MANUAL 登记，不能变成我方单**。
+    登记成 SYSTEM 等于把用户的单认成自己的 —— 系统从此会以主人的身份
+    去撤它、改它，比看不见更危险（§13.2 裁决 C：止损归用户）。
+    """
+    svc = _svc_with_drift(tmp_path, ledger={}, alive=["MANUAL-1"])
+    out = svc.verify_invariants()               # emit=True → 会纳管
+    assert out["manual_registered"] == ["MANUAL-1"]
+    assert out["unknown"] == [], "纳管之后它就不该再算漂移"
+
+    row = svc.store.ledger_row("MANUAL-1")
+    assert row, "没纳管 —— 账户视角里缺一张真实存在、真实占保证金的单"
+    assert row["origin"] == "MANUAL", (
+        "外来单被登记成 %r —— 归属判据被污染，系统会把用户的单当自己的"
+        % (row["origin"],))
+    assert "MANUAL-1" not in (svc.store.ledger_ids() or set()), (
+        "`ledger_ids()` 是归属判据，人工单绝不能出现在里面")
+
+    kinds = [e["kind"] for e in svc.recent(50)]
+    assert "ORDER_ADOPTED_MANUAL" in kinds, "纳管必须留痕，否则是静默改账"
+
+
+def test_纳管之后不重复登记也不刷屏(tmp_path):
+    """纳管是一次性的：第二轮开始它已经在账本里了。"""
+    svc = _svc_with_drift(tmp_path, ledger={}, alive=["MANUAL-1"])
+    svc.verify_invariants()
+    for _ in range(4):
+        out = svc.verify_invariants()
+        assert out["manual_registered"] == []
+        assert out["unknown"] == []
+    n = len([e for e in svc.recent(50) if e["kind"] == "ORDER_ADOPTED_MANUAL"])
+    assert n == 1, "同一次纳管被反复上报（%d 条）" % n
+
+
+def test_幽灵单只报一次_不刷屏(tmp_path):
+    """★ 上线后发现：每 45 秒一条事件，一天 1900+ 条。
 
     这是本项目反复付代价的形状：一个**正常状态**被报成告警，人很快学会
     无视它，之后真出事没人看。所以只在漂移特征变化时发。
+
+    这里必须用 `ghost`（账本说活、交易所没有）—— 未留痕单会被纳管，
+    纳管之后就不算漂移了，用它测去重测不到东西。
     """
-    svc = _svc_with_drift(tmp_path, ledger={}, alive=["MANUAL-1"])
+    svc = _svc_with_drift(tmp_path, ledger={"AI-g1": "NEW"}, alive=[])
     svc.verify_invariants()
     n1 = len([e for e in svc.recent(50) if e["kind"] == "LEDGER_DRIFT"])
     for _ in range(5):                      # 再扫 5 轮，什么都没变
         svc.verify_invariants()
     n2 = len([e for e in svc.recent(50) if e["kind"] == "LEDGER_DRIFT"])
-    assert n2 == n1 == 1, "同一个漂移被反复上报（%d → %d）" % (n1, n2)
+    assert n2 == n1 == 1, "同一个幽灵单被反复上报（%d → %d）" % (n1, n2)
 
 
-def test_漂移变化时会重新报(tmp_path):
+def test_幽灵单变化时会重新报(tmp_path):
     """去重不能让新的问题被静默吞掉。"""
-    svc = _svc_with_drift(tmp_path, ledger={}, alive=["MANUAL-1"])
+    svc = _svc_with_drift(tmp_path, ledger={"AI-g1": "NEW"}, alive=[])
     svc.verify_invariants()
-    svc.mirror.apply_orders([
-        {"client_id": "MANUAL-1", "status": "NEW", "symbol": "BTCUSDT"},
-        {"client_id": "MANUAL-2", "status": "NEW", "symbol": "BTCUSDT"},
-    ])
+    svc.store.ledger_upsert(client_id="AI-g2", origin="SYSTEM",
+                            purpose="engine", thesis_id="", symbol="BTCUSDT",
+                            side="BUY", otype="LIMIT", qty=1.0, price=1.0,
+                            stop_price=0.0, reduce_only=False,
+                            status="NEW", ts=1, raw={})
     svc.verify_invariants()
     n = len([e for e in svc.recent(50) if e["kind"] == "LEDGER_DRIFT"])
-    assert n == 2, "漂移集合变了（多了 MANUAL-2）却没有再报"
+    assert n == 2, "幽灵单集合变了（多了 AI-g2）却没有再报"
 
 
-def test_漂移恢复后清空签名(tmp_path):
+def test_幽灵单恢复后清空签名(tmp_path):
     """恢复正常 → 下次再出现必须重新报，不能因为「报过」而永久静默。
 
-    ★ 这里必须用**同一张单**（MANUAL-1）再出现。用另一张单会被
-      「签名不同所以必发」这条路径救回来 —— 变异门禁当场抓到过：
-      写成 MANUAL-9 时，把「恢复后清空签名」删掉，测试照样绿。
-      而真实场景恰恰是「同一张手工单出现、消失、又出现」。
+    ★ 这里必须用**同一张单**再出现。用另一张单会被「签名不同所以必发」
+      这条路径救回来 —— 变异门禁当场抓到过：写成另一张单时，把
+      「恢复后清空签名」删掉，测试照样绿。
+      而真实场景恰恰是「同一张单出现、消失、又出现」。
     """
-    svc = _svc_with_drift(tmp_path, ledger={}, alive=["MANUAL-1"])
+    svc = _svc_with_drift(tmp_path, ledger={"AI-g1": "NEW"}, alive=[])
     svc.verify_invariants()
-    svc.mirror.apply_orders([])             # 单没了 → 恢复正常
+    svc.store.ledger_set_status("AI-g1", "CANCELED")   # 账本闭合了 → 恢复正常
     svc.verify_invariants()
-    svc.mirror.apply_orders([{"client_id": "MANUAL-1", "status": "NEW",
-                              "symbol": "BTCUSDT"}])   # 同一张单又出现
+    svc.store.ledger_set_status("AI-g1", "NEW")        # 同一张单又变回活单
     svc.verify_invariants()
     texts = [e["text"] for e in svc.recent(50) if e["kind"] == "LEDGER_DRIFT"]
     assert len(texts) == 2, (

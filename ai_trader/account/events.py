@@ -50,6 +50,10 @@ ACCOUNT_DIVERGENCE = "ACCOUNT_DIVERGENCE"
 ORDER_CONFLICT = "ORDER_CONFLICT"
 #: 账本与交易所的漂移（周期性不变量扫描的结论）
 LEDGER_DRIFT = "LEDGER_DRIFT"
+#: 未留痕单被纳管：交易所上有、账本里没有的单登记成人工单。
+#: ★ 不进 RISK_KINDS：这是「我们看得更清楚了」，不是「出事了」。
+#:   用户自己挂单是完全正常的行为，把它染成红色会训练人忽略红色。
+ORDER_ADOPTED_MANUAL = "ORDER_ADOPTED_MANUAL"
 
 #: 会造成真实资金变化、必须在视觉上显著的 kind
 RISK_KINDS = frozenset({MARGIN_CALL, STREAM_GAP, POLL_STALE, LOOP_DIED,

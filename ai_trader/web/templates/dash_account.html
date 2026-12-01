@@ -16,6 +16,28 @@
 
   <canvas id="acct-canvas" aria-label="账户数据流场：核心=权益，轨道=挂单，河流=事件"></canvas>
 
+  {# ⛔ 硬停带：必须比页面上任何东西都显眼（2026-12-01 用户要求：
+     「硬停后的状态放在 web 端显眼的位置，让我能容易看到」）。
+
+     为什么它排在 stale 带**之上**、而且更粗：
+       · stale = 「数据旧了」，眼睛能看到数字在动，人能自己判断要不要等；
+       · 硬停 = 「系统不交易了」，屏幕上一切看起来都正常 ——
+         数字是新的、挂单还在、心跳还在跳，唯一看不见的就是
+         「所有新开仓都被拒了」。用户当天正是**通过交易停摆**才发现的。
+
+     ★ 硬停是一个**状态**，不是一次事件。只在它发生时推一条飞书通知，
+       人错过了就再也看不见。所以这一格每拍都按当前值重画，
+       且解除方式直接写在脸上（不需要去翻文档）。 #}
+  <div id="acct-halt-band" class="acct-hide" role="alert">
+    <div class="halt-top">
+      <span id="acct-halt-title">⛔ 系统已硬停</span>
+      <span id="acct-halt-kind" class="halt-kind"></span>
+    </div>
+    <div id="acct-halt-reason" class="halt-reason"></div>
+    <div id="acct-halt-meta" class="halt-meta"></div>
+    <div id="acct-halt-fix" class="halt-fix"></div>
+  </div>
+
   {# stale 红带：只在 snapshot.stale 为真时出现。
      stream_degraded 不算 stale（降级≠失联，SPEC §6.2 / §7.3），只在状态行显示。 #}
   <div id="acct-stale-band" class="acct-hide" role="alert">

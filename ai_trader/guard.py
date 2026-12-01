@@ -832,6 +832,32 @@ class Guard:
         self._event("manual_position_adopted", detail, alert=True,
                     title="已接管人工持仓（不硬停）")
 
+    def manual_position_closed(self, detail: str) -> None:
+        """用户手工**平仓**（全部或部分）被账面对齐：记事件 + 通知，不硬停。
+
+        ★ 2026-12-01（用户裁决）。这条是 `manual_position_adopted` 的对称项，
+          而它此前不存在 —— 于是同一个用户行为、同一个 §13.2 约定，
+          两个方向待遇相反：
+
+              手工开仓（仓变大）→ 接管、记事件、继续交易   ← 早就修过
+              手工平仓（仓变小）→ position_mismatch() 永久硬停  ← 一直如此
+
+          用户原话：「这个硬停还有必要吗？这个不就是账户模块范围内的职责吗」。
+          他说得对，而且不止是职责归属问题 —— 硬停的实际效果比「保护」更糟：
+          持仓还挂在交易所上跑，系统却不再管它了（止损/止盈全停摆）。
+          「账到底有多少」是账户模块的事实问题，不该用「停止交易」来回答。
+
+        ★ 判据在引擎侧，且**必须先分清来源**才允许走这里：
+          解释这笔减少的成交里必须全是系统外的（用户手单）。
+          只要有一笔是我们自己的（AI- 账本里登记过）→ 那是我们漏了成交回报
+          → 仍然 `position_mismatch()` 硬停，一条都不许放过。
+          查不到/凑不出差额 → 也是硬停（宁可停，也不猜）。
+
+        ★ 这条同样**不动 `halted_hard`**：若已有别的硬停，照旧生效。
+        """
+        self._event("manual_position_closed", detail, alert=True,
+                    title="已对齐人工平仓（不硬停）")
+
     def executor_halt(self, detail: str, recovered: bool = False) -> None:
         """执行器熔断的状态跳变。
 

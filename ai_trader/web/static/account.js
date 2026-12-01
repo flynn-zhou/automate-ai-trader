@@ -142,6 +142,10 @@
        `/api/account/state` 的 `gateway.conflicts` 校正（页面先开、
        事件已滚走时也能显示真实总数）。 */
     conflictCount: 0,
+    /* 无人值守闸的状态（硬停/临时限制）。由 account_hello 首帧与
+       account_beat 节拍共同更新 —— 两路都要，缺一路就会出现
+       「页面打开了一阵子还是没显示硬停」。 */
+    guard: { known: false },
     stale: false, staleReason: "", staleSince: 0, streamDegraded: false,
     frozen: false, degraded: false,
     bandOpen: false, eqOpen: false, sideOpen: false,
@@ -436,6 +440,10 @@
       var srv = num(msg.gateway.conflicts, 0);
       if (srv > S.conflictCount) S.conflictCount = srv;
     }
+    /* 硬停状态：**直接赋值**而不是 max/合并 —— 它是状态，会解除。
+       用 max 之类的合并就会导致「解除之后横幅还挂着」，
+       那比不显示更糟（人会以为系统还停着，于是不去看真实原因）。 */
+    if (msg.guard && typeof msg.guard === "object") S.guard = msg.guard;
     hudDirty = true;
   }
 
@@ -1265,6 +1273,87 @@
         staleBand.classList.add("acct-hide");
       }
     }
+    renderHaltBand();
+  }
+
+  /* ====================================================== 硬停横幅
+     用户要求：「硬停后的状态放在 web 端显眼的位置，让我能容易看到」。
+
+     ★ 为什么必须**每帧重画**而不是「收到一次通知就画一次」：
+       硬停是一个持续**状态**。只在它发生时推一条消息，人错过了就再也
+       看不见 —— 而屏幕上的数字会继续正常跳动，看起来一切正常。
+       用户当天正是靠「怎么不成交了」才发现自己被硬停的。
+
+     ★ 为什么 `known === false` 时不是隐藏而是显示「未知」：
+       拿不到闸状态时隐藏横幅，等于把「我看不见」伪装成「没事」。
+       这正是本项目反复付代价的那类错误（把一个侧面信号的缺失
+       当成好消息）。 */
+  function renderHaltBand() {
+    var band = $("acct-halt-band");
+    if (!band) return;
+    var g = S.guard || {};
+    var halted = !!g.known && (g.halted_hard === true);
+    var temp = !!g.known && (g.temp_block === true) && !halted;
+    var root = $("acct-root");
+    if (root) {
+      if (halted || temp) root.classList.add("acct-halt-mode");
+      else root.classList.remove("acct-halt-mode");
+    }
+    if (!halted && !temp) {
+      band.classList.add("acct-hide");
+      return;
+    }
+    band.classList.remove("acct-hide");
+    var kindEl = $("acct-halt-kind");
+    var titleEl = $("acct-halt-title");
+    setText(titleEl, halted ? "⛔ 系统已硬停 —— 所有新开仓被拒绝"
+                             : "⏸ 临时限制 —— 新开仓被暂时拒绝");
+    setText(kindEl, "kind=" + (g.halt_kind || (halted ? "?" : "temp")));
+    var reason = g.halt_reason || g.block_reason ||
+      (halted ? "（闸没有给出 halt_reason —— 这本身是个缺陷）" : "");
+    setText($("acct-halt-reason"), reason);
+
+    /* 元信息：从什么时候开始、自动解除还剩多久。
+       ★ release_in_days === null 且是硬停 → 「不会自动解除」，
+         与「等 30 天自己好」是两种完全相反的处理方式，必须说清。 */
+    var meta = [];
+    if (g.halt_ts) {
+      var d = new Date(num(g.halt_ts, 0));
+      meta.push("自 " + d.toLocaleString());
+      meta.push("已停 " + fmtDur((Date.now() - num(g.halt_ts, 0)) / 1000));
+    }
+    if (halted) {
+      if (g.release_in_days === null || g.release_in_days === undefined) {
+        meta.push("不会自动解除");
+      } else {
+        meta.push("冷却期还剩 " + fx(num(g.release_in_days, 0), 2) + " 天");
+      }
+    }
+    setText($("acct-halt-meta"), meta.join(" · "));
+
+    var fixEl = $("acct-halt-fix");
+    if (fixEl) {
+      if (halted && (g.halt_kind === "mismatch")) {
+        /* 账实不符：不能一点就解 —— 它意味着「我们不知道真实敞口」，
+           自动/随手放行等于赌没人动过仓位。所以先说清要先做什么。 */
+        fixEl.innerHTML = "先核对：本地账 vs 交易所持仓（<code>/api/account/state</code> 看 snapshot）· " +
+          "确认后解除：<code>POST /api/guard/reset</code> 或飞书复位";
+      } else if (halted) {
+        fixEl.innerHTML = "解除：<code>POST /api/guard/reset</code>（冷却期内也可人工复位）";
+      } else {
+        fixEl.innerHTML = "临时限制会自行到期，无需操作";
+      }
+    }
+  }
+
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(num(sec, 0)));
+    var d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600);
+    var m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (d > 0) return d + "天" + h + "小时";
+    if (h > 0) return h + "小时" + m + "分";
+    if (m > 0) return m + "分" + s + "秒";
+    return s + "秒";
   }
 
   function staleSeconds() {
@@ -1764,9 +1853,15 @@
         /* 后端在 account 服务没起来时会推 {snapshot:{}, recent:[], disabled:true}：
            通道是通的，但没有账户视角。这件事要说出来，不能让画面empty得像在等数据。 */
         S.disabled = !!msg.disabled;
+        if (msg.guard && typeof msg.guard === "object") S.guard = msg.guard;
+        if (msg.gateway && typeof msg.gateway === "object") {
+          var _srv0 = num(msg.gateway.conflicts, 0);
+          if (_srv0 > S.conflictCount) S.conflictCount = _srv0;
+        }
         applySnapshot(msg.snapshot);
         ingestRecent(msg.recent);
         setConn("已连接", true);
+        hudDirty = true;      /* 首帧就把硬停横幅画出来，不等下一拍 */
       } else if (msg.type === "account_snapshot") {
         applySnapshot(msg.snapshot);
       } else if (msg.type === "account_event") {

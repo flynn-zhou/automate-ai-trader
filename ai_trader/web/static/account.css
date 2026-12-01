@@ -65,8 +65,58 @@ main {
 .chip2.warn { border-color: #5c4a20; color: var(--acct-amber); }
 .chip2.bad { border-color: #5c2229; color: var(--acct-red); }
 
-/* ---------------- stale 红带 ---------------- */
-#acct-stale-band {
+/* ---------------- 硬停带（最高优先级） ----------------
+   用户要求：「硬停后的状态放在 web 端显眼的位置，让我能容易看到」。
+
+   为什么它必须比 stale 红带更重：
+     stale = 数据旧了，数字本身在提示你，人能自己决定要不要等；
+     硬停 = 系统不交易了，而**屏幕上一切看起来都正常**（数字是新的、
+            挂单还在、心跳还在跳），唯一看不见的就是「新开仓全被拒」。
+     用户当天正是通过「交易怎么不成交了」才发现的。
+
+   实现取向：不靠动画吸引注意力（动画会被广告盲区过滤掉），
+   靠**位置 + 色块 + 大字 + 常驻**：它占住画面最上沿，且不会被
+   任何交互收起来。 */
+#acct-halt-band {
+  position: absolute; left: 0; right: 0; top: 0; z-index: 12;
+  padding: 10px 16px 11px; font-size: 13px; line-height: 1.45;
+  color: #fff2f4; border-bottom: 2px solid #ff5566;
+  background: linear-gradient(90deg, #3a0008, #7a1220 45%, #3a0008);
+  box-shadow: 0 6px 26px rgba(255,60,80,.35);
+}
+#acct-halt-band .halt-top {
+  display: flex; align-items: baseline; gap: 12px;
+}
+#acct-halt-band #acct-halt-title {
+  font-size: 17px; font-weight: 700; letter-spacing: 1.2px; color: #fff;
+}
+#acct-halt-band .halt-kind {
+  font-size: 11px; letter-spacing: .6px; color: #ffc2c8;
+  border: 1px solid #a33340; border-radius: 3px; padding: 1px 7px;
+}
+#acct-halt-band .halt-reason {
+  margin-top: 4px; color: #ffe3e6; font-size: 12.5px; word-break: break-all;
+}
+#acct-halt-band .halt-meta {
+  margin-top: 3px; color: #ffb0ba; font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+#acct-halt-band .halt-fix {
+  margin-top: 5px; color: #ffd9de; font-size: 11.5px;
+}
+#acct-halt-band .halt-fix code {
+  background: rgba(0,0,0,.35); border: 1px solid #a33340;
+  border-radius: 3px; padding: 0 5px; color: #fff;
+}
+/* 硬停带出现时把 HUD/状态行整体推下去，绝不压字 */
+#acct-root.acct-halt-mode #acct-hud,
+#acct-root.acct-halt-mode #acct-status { top: 118px; }
+/* 同时有 stale 与硬停：stale 红带顺延到硬停带下面 */
+#acct-root.acct-halt-mode #acct-stale-band { top: 108px; }
+#acct-root.acct-halt-mode.acct-stale-mode #acct-hud,
+#acct-root.acct-halt-mode.acct-stale-mode #acct-status { top: 148px; }
+
+/* ---------------- stale 红带 ---------------- */#acct-stale-band {
   position: absolute; left: 0; right: 0; top: 0; z-index: 6;
   display: flex; gap: 12px; align-items: baseline;
   padding: 6px 14px; font-size: 12px; letter-spacing: .4px;

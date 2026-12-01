@@ -36,6 +36,21 @@ from . import provenance
 from .mirror import AccountMirror, _now_ms
 from .poller import AccountPoller, make_fetch
 from .store import AccountStore
+
+# 人工单的归属标记。★ 必须与 `provenance.SYSTEM` 分开：
+# `ledger_ids()` 只认 SYSTEM，它就是全系统的归属判据。
+_ORIGIN_MANUAL = provenance.MANUAL
+
+
+def _count_manual(ledger) -> int:
+    """账本里还活着的人工单张数（给看板显示用）。"""
+    n = 0
+    for row in (ledger or {}).values():
+        if str(row.get("origin") or "") != _ORIGIN_MANUAL:
+            continue
+        if str(row.get("status") or "").upper() in CN.ALIVE_CONFIRMED:
+            n += 1
+    return n
 from .stream import UserDataWS
 from .watchdog import LoopGuard, supervise
 
@@ -191,11 +206,40 @@ class AccountService:
         ghost = sorted(ledger_alive - ex_alive)
         unknown = sorted(ex_alive - ledger_alive)
         alive = sorted(ledger_alive & ex_alive)
+
+        # ★★ 把未留痕的外来单**纳管**（2026-12-01，用户要求）。
+        #
+        #   用户原话：「交易所上还有 1 张未留痕外来单，是我挂的，
+        #   你要把我的单子同步进系统，我回头会撤单再挂单」。
+        #
+        #   改造前这张单只是被"看见"（unknown 计数 +1），系统对它一无所知：
+        #   不知道是谁的、不能撤（没有凭证）、不参与任何判断。于是「账户视角」
+        #   缺了真实存在的一张单 —— 而它正占着保证金。
+        #
+        #   现在登记成 `origin=MANUAL`：
+        #     · 归属判据不变 —— `ledger_ids()` 只返回 origin='SYSTEM'，
+        #       所以登记之后它**仍然不是我方单**（撤它照样要 ConcelWarrant，
+        #       止损照样不动用户的）。
+        #     · 但它进了系统视野：能查、能显示、能算占用、能被一致性判据看见。
+        #
+        #   ★ 为什么不是"一律登记成 SYSTEM"：那等于把用户的单认成自己的，
+        #     从此系统会以主人的身份去撤、去改 —— 比看不见更危险。
+        registered = []
+        if emit:
+            registered = self._register_manual_orders(unknown, f)
+            if registered:
+                # 刚登记完，这一轮它们已经从 unknown 变成"账本已知"了。
+                # 不重算的话会先报一次"不一致"，下一轮才好 —— 那条假告警
+                # 会让人以为系统把用户的单弄丢了。
+                unknown = [c for c in unknown if c not in registered]
+
         out = {"ghost": ghost, "unknown": unknown, "alive": alive,
+               "manual_registered": registered,
                "ok": not ghost and not unknown}
         self.stats = getattr(self, "stats", {}) or {}
         self.stats["drift_ghost"] = len(ghost)
         self.stats["drift_unknown"] = len(unknown)
+        self.stats["manual_orders"] = _count_manual(f.ledger) + len(registered)
 
         # ★★ 只在漂移**特征变化**时发事件（2026-12-01 上线后发现）。
         #
@@ -223,6 +267,66 @@ class AccountService:
                      "amt": 0.0}))
             except Exception:
                 logger.debug("[账户] 漂移事件落库失败", exc_info=True)
+        return out
+
+    def _register_manual_orders(self, unknown, facts) -> List[str]:
+        """把「交易所上有、账本里没有」的单登记成 `origin=MANUAL`。
+
+        ★ 为什么 must 是 MANUAL 而不是 SYSTEM：
+          `ledger_ids()` 只返回 SYSTEM，它就是全系统的归属判据。
+          登记成 SYSTEM 等于把用户的单认成自己的 —— 系统从此会以主人的
+          身份去撤它、改它。那比"看不见"危险得多（§13.2 裁决 C：
+          用户的止损归用户，系统不碰）。
+
+        ★ 为什么必须登记（而不是只 +1 计数）：
+          一张真实的单占着真实保证金、真实名义额。账户模块号称"账户视角"，
+          却看不见它，那么所有基于账户的估算都是错的 —— 而它不会报错。
+        """
+        snap = {}
+        try:
+            snap = self.mirror.snapshot() or {}
+        except Exception:
+            snap = {}
+        by_cid = {}
+        for o in (snap.get("orders") or ()):
+            c = str(o.get("client_id") or o.get("cid") or "")
+            if c:
+                by_cid[c] = o
+        out: List[str] = []
+        for cid in (unknown or ()):
+            o = by_cid.get(cid) or {}
+            try:
+                self.store.ledger_upsert(
+                    cid,
+                    origin=_ORIGIN_MANUAL,
+                    purpose="人工",
+                    thesis_id="",
+                    symbol=str(o.get("symbol") or ""),
+                    side=str(o.get("side") or ""),
+                    otype=str(o.get("otype") or o.get("type") or ""),
+                    qty=abs(float(o.get("qty") or 0.0)),
+                    price=float(o.get("price") or 0.0),
+                    stop_price=float(o.get("stop_price") or 0.0),
+                    reduce_only=bool(int(o.get("reduce_only") or 0)),
+                    status=str(o.get("status") or "NEW"),
+                    ts=_now_ms(),
+                    raw={"from": "drift_scan", "order": o})
+                out.append(cid)
+            except Exception:
+                logger.debug("[账户] 登记外来单失败 %s", cid, exc_info=True)
+        if out:
+            logger.info("[账户] 已把 %d 张人工单纳管（origin=MANUAL，"
+                        "归属判据不变）：%s", len(out), out[:5])
+            try:
+                self.dispatch(EV.local_event(
+                    EV.ORDER_ADOPTED_MANUAL,
+                    "ORDER_ADOPTED_MANUAL 交易所上有 %d 张未留痕单，已按人工单"
+                    "登记进账户账本（撤销仍需要凭证）：%s"
+                    % (len(out), out[:5]),
+                    {"client_ids": out[:50], "amt": 0.0},
+                    client_id=out[0] if out else ""))
+            except Exception:
+                logger.debug("[账户] 人工单纳管事件落库失败", exc_info=True)
         return out
 
     def recent(self, limit: int = P.EVENT_REPLAY_ON_CONNECT) -> List[Dict[str, Any]]:
@@ -432,6 +536,37 @@ class AccountService:
             stats[k] = v
         return {"snapshot": snap, "stats": stats,
                 "gateway": dict(getattr(self, "_gw_stats", None) or {}),
+                "guard": self.guard_status(),
                 "stream_connected": bool(self.stream and self.stream.connected),
                 "stream_reconnects": (self.stream.reconnects if self.stream else 0),
                 "poller_rounds": self.poller.rounds}
+
+    def guard_status(self) -> Dict[str, Any]:
+        """无人值守闸的状态（硬停/临时限制）。
+
+        ★ 为什么要接进账户页（2026-12-01 用户要求）：
+          「硬停后的状态放在 web 端显眼的位置，让我能容易看到」。
+
+          在此之前，硬停的唯一可见入口是 `/api/guard` 和飞书通知 ——
+          而通知会滚走、`/api/guard` 要另外去敲。用户是**通过交易停摆
+          才发现**自己被硬停的（当天实际发生），这不合逻辑：
+          一个会停止整个系统的东西，必须出现在他每天看的那一页上。
+
+        ★ 用 provider 注入而不是让 AccountService 认识 Guard：
+          账户模块是「账户事实」的模块，Guard 是「决策闸」的模块。
+          让前者 import 后者会把两个域焊在一起（分层退化的开始）。
+          这里只接受一个**取快照的可调用对象**，与 `_gw_stats` 同一手法。
+
+        ★ 任何异常都返回 `{"known": False}` 而不是抛：这一格的用途是
+          「让我看见」，它自己坏掉不该把整个账户页打成 500。
+        """
+        fn = getattr(self, "guard_provider", None)
+        if fn is None:
+            return {"known": False}
+        try:
+            st = dict(fn() or {})
+        except Exception:                                   # noqa: BLE001
+            logger.debug("[账户] 读闸状态失败", exc_info=True)
+            return {"known": False}
+        st["known"] = True
+        return st

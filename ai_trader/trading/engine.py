@@ -1952,6 +1952,123 @@ class DecisionEngine:
             done += 1
         return done
 
+    async def _align_manual_shrink(self, shrink_qty: float, used, why: str) -> bool:
+        """交易所比本地账**少**，且差额全由系统外成交解释 → 按真实成交把本地账对齐。
+
+        返回 True = 已对齐（调用方继续跑，**不硬停**）；
+        返回 False = 对不上/写不下去（调用方必须照旧硬停）。
+
+        ★ 2026-12-01（用户裁决 A）。为什么不是"直接放行"：
+          放行而不改账，本地还记着那笔已经不在的仓，止损会打在一个不存在的量上
+          —— 那是另一种造假。必须**先对齐到真实**，才有资格继续交易。
+
+        ★ 为什么按 `used`（交易所成交流水）算价，而不是用现价：
+          这些成交是真实发生过的，带真实价格和手续费。用现价是编，
+          编出来的盈亏看起来像真的，比不记更危险（仓库里的老账）。
+
+        ★ 平仓价未知时**传 0**：`_settle_close` 会用入场价占位、盈亏记 0，
+          并因此不污染边际统计。这条兜底本来就有，不是我新造的。
+
+        ★ 归属顺序：先吃 `adopted_pos`（用户自己那部分），再吃 `pos`。
+          理由：手工单是用户下的，他平掉的首先是他自己的仓；
+          系统仓由系统自己管，不该被用户的动作悄悄改小。
+          两个来源都吃完还不够 → 剩下的差额另有来源 → 返回 False 交给硬停。
+        """
+        try:
+            shrink_qty = abs(float(shrink_qty))
+        except Exception:                                   # noqa: BLE001
+            return False
+        if shrink_qty <= 1e-12:
+            return False
+
+        # ---- 1. 从真实成交里算加权平仓价与手续费（成交自带，不编）----
+        _wsum = 0.0
+        _wq = 0.0
+        _fee_all = 0.0
+        _last_ts = 0
+        for f in (used or ()):
+            try:
+                q = abs(float(f.get("qty") or 0.0))
+                p = float(f.get("price") or 0.0)
+                c = abs(float(f.get("commission") or 0.0))
+                ts = int(f.get("ts") or 0)
+            except Exception:                               # noqa: BLE001
+                continue
+            if q <= 0:
+                continue
+            if ts > _last_ts:
+                _last_ts = ts
+            if p > 0:
+                _wsum += p * q
+                _wq += q
+            _fee_all += c
+        exit_px = (_wsum / _wq) if (_wq > 0 and _wsum > 0) else 0.0
+        exit_ts = _last_ts or int(time.time() * 1000)
+
+        # ---- 2. 按 adopted → pos 顺序把差额平掉 ----
+        left = shrink_qty
+        done = 0.0
+        for _which in ("adopted", "pos"):
+            if left <= 1e-12:
+                break
+            _slot = getattr(self, "adopted_pos" if _which == "adopted" else "pos")
+            if not _slot:
+                continue
+            _have = abs(float(_slot.get("qty") or 0.0))
+            if _have <= 1e-12:
+                continue
+            take = min(_have, left)
+            # 手续费按实际吃掉的比例摊：一笔成交可能同时平了别的仓，
+            # 整笔记进来会高估这部分的成本（与 `_close_from_user_trades` 同口径）。
+            _fee_part = _fee_all * (take / shrink_qty)
+            try:
+                self._settle_close(
+                    _slot, take, exit_px, _fee_part,
+                    "实盘对账：交易所比本地账少（人工平仓，按成交流水对齐）",
+                    exit_ts=exit_ts, mfe_mae=False,
+                    symbol=self.tcfg.symbol,
+                    paper=int(_slot.get("paper") or 0),
+                    strategy=getattr(self.tcfg, "strategy", ""))
+            except Exception as e:                          # noqa: BLE001
+                logger.error("[对账] 按成交对齐人工平仓写账失败（不猜，退回硬停）：%s",
+                             e, exc_info=True)
+                return False
+            _rest = sum(abs(float(l.get("qty") or 0.0))
+                        for l in (_slot.get("lots") or ()))
+            # ★ `_settle_close` 平光时只 pop 掉 `lots`，**不清 `pos["qty"]`**
+            #   （清槽是调用方的责任，见 L2053 那支的 `self.pos = None`）。
+            #   所以这里必须用 lots 求和判"还剩多少"，直接读 qty 会读到旧值。
+            if _rest <= 1e-12:
+                if _which == "adopted":
+                    self.adopted_pos = None
+                else:
+                    self.pos = None
+            left -= take
+            done += take
+
+        if left > 1e-9:
+            # 槽里的量比差额还小 —— 这笔减少另有来源，绝不当成人工平仓糊过去
+            logger.error("[对账] 人工平仓只对齐了 %.6f，差额还剩 %.6f（来源不明）",
+                         done, left)
+            return False
+
+        detail = ("%s｜已按交易所成交流水对齐：平掉本地 %.6f @ %s"
+                  "（%d 笔成交，费 %.4f），不硬停"
+                  % (why, done,
+                     ("%.2f" % exit_px) if exit_px > 0 else "价未知(按入场价占位)",
+                     len(used or ()), _fee_all))
+        logger.warning("[对账] %s —— 按 §13.2 约定视为人工平仓，**不硬停**", detail)
+        try:
+            self.db.log_risk("manual_position_closed", detail[:300])
+        except Exception:                                   # noqa: BLE001
+            logger.error("人工平仓事件落库失败（账已对齐，继续）", exc_info=True)
+        if self.guard is not None:
+            try:
+                self.guard.manual_position_closed(detail)
+            except Exception:                               # noqa: BLE001
+                logger.error("人工平仓的通知通道失败（账已对齐，继续）", exc_info=True)
+        return True
+
     async def _classify_position_delta(self, delta: float):
         """查交易所成交，判这次错配是「人工仓」还是「我们丢了成交回报」。
 
@@ -2307,7 +2424,7 @@ class DecisionEngine:
             #   （本地账减到 0 是"被平掉"，不是"要接管"，语义没有中间地带。）
             if db_qty != 0 and (delta * ex_qty < 0 or abs(ex_qty) < 1e-9):
                 # 交易所比本地账**少**：有人（或强平）平掉了一部分，而我们的账
-                # 还记着全额。不知道平了多少、什么价平的 → 不许猜。
+                # 还记着全额。
                 _msg = ("实盘对账：交易所比本地账少 %.6f（本地 %+.6f / 交易所 %+.6f），"
                         "疑似部分被平，需人工核查" % (abs(delta), db_qty, ex_qty))
                 logger.critical(_msg)
@@ -2315,6 +2432,42 @@ class DecisionEngine:
                     self.db.log_risk("position_shrunk_externally", _msg[:300])
                 except Exception:
                     pass
+                # ★★ 2026-12-01（用户裁决 A）：**硬停之前必须先问「这笔减少是谁造成的」**。
+                #
+                #   用户原话：「有一个持仓不一致硬停正在挡住所有开仓，这个还有必要吗？
+                #   这个不就是账户模块范围内的职责吗？」
+                #
+                #   他指出的不对称是真实存在的：同一个函数里，手工**开仓**早就有
+                #   来源分流（`_classify_position_delta` → PROV_MANUAL → 接管、
+                #   记事件、继续交易），而手工**平仓**在这里直接被硬停 + return，
+                #   连问都不问。§13.2 说「用户会持续在手机上下单，这是约定好的
+                #   正常工作方式」—— 下单和平仓是同一个动作的两半。
+                #
+                #   而且硬停的实际效果比"保护"更糟：持仓还挂在交易所上跑，
+                #   系统却不再管它（止损/止盈全停摆），同时所有新开仓被挡死。
+                #   「账到底有多少」是账户模块的事实问题，不该用「停止交易」回答。
+                #
+                #   但**不能一律放行**：如果解释这笔减少的成交里有我们自己的单，
+                #   那是我们漏了成交回报 —— 必须照旧硬停。查不到差额来源
+                #   （执行器不支持成交历史 / 网络失败 / 凑不出量）同样硬停。
+                #   `_classify_position_delta` 的 docstring 就写着这三个保守决定。
+                _prov_s, _used_s = await self._classify_position_delta(delta)
+                if _prov_s == PROV_MANUAL:
+                    if await self._align_manual_shrink(abs(delta), _used_s, _msg):
+                        return
+                    # 对齐不了（槽里没有 lot / 量对不上）→ 不许猜，落到下面的硬停
+                    logger.error("[对账] 差额来源是人工平仓，但本地账无法按成交对齐，"
+                                 "照旧硬停（不猜）")
+                elif _prov_s == PROV_OURS:
+                    logger.critical("[对账] 这笔减少里有**我们自己的单**成交 —— "
+                                    "我们漏了成交回报，必须硬停")
+                    try:
+                        self.db.log_risk(
+                            "position_shrunk_by_own_fill",
+                            ("解释差额 %+.6f 的成交里有已登记的我方单（%d 笔）"
+                             % (delta, len(_used_s or ())))[:300])
+                    except Exception:
+                        pass
                 if self.guard is not None:
                     try:
                         self.guard.position_mismatch(_msg)

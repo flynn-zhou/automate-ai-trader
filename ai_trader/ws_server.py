@@ -94,6 +94,11 @@ class BoardServer:
             # 模块没开也要能连上：界面显示「账户模块未启用」比白屏好
             await ws.send_json({"type": "account_hello",
                                 "snapshot": {}, "recent": [],
+                                # 明确说「不知道」而不是省掉这个字段：
+                                # 省掉会让前端停在初始值上，而初始值一旦被写成
+                                # 默认"没硬停"，就是拿"没数据"冒充"没事"。
+                                "guard": {"known": False},
+                                "gateway": {},
                                 "disabled": True})
             async for _ in ws:
                 pass
@@ -103,6 +108,14 @@ class BoardServer:
         try:
             await ws.send_json({"type": "account_hello",
                                 "snapshot": acct.snapshot(),
+                                # ★ 硬停状态要在**首帧**就有（2026-12-01）。
+                                #   只放在节拍里的话，一个已经停了很久的系统
+                                #   在页面打开后最多要等一拍（1 秒）才显示横幅 ——
+                                #   而且节拍只在**队列空闲**时发，开仓动作多的时候
+                                #   可能很久不空闲。这条信息不能靠"等一拍"。
+                                "guard": acct.guard_status(),
+                                "gateway": dict(
+                                    getattr(acct, "_gw_stats", None) or {}),
                                 "recent": acct.recent(P.EVENT_REPLAY_ON_CONNECT)})
             while True:
                 if q is None:
@@ -126,7 +139,13 @@ class BoardServer:
                                         #   打开得晚就永远显示 0，而「0 条矛盾」
                                         #   与「你来得太晚」在界面上长得一模一样。
                                         "gateway": dict(
-                                            getattr(acct, "_gw_stats", None) or {})})
+                                            getattr(acct, "_gw_stats", None) or {}),
+                                        # ★ 闸状态（硬停/临时限制）跟着节拍下发：
+                                        #   用户要求「硬停后的状态放在 web 端显眼
+                                        #   的位置」。硬停是**状态**不是事件 ——
+                                        #   只在它发生时推一条通知，人错过了就
+                                        #   再也看不见了。必须每拍都带当前值。
+                                        "guard": acct.guard_status()})
                     continue
                 if ws.closed:
                     break

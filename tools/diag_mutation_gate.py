@@ -696,6 +696,118 @@ MUTATIONS = [
         "所以缺省语义必须是「现在」",
         "tests/test_account_mirror.py",
     ),
+    (
+        "人工平仓_硬停前不问来源",
+        "ai_trader/trading/engine.py",
+        "                _prov_s, _used_s = await self._classify_position_delta(delta)\n",
+        "                _prov_s, _used_s = PROV_UNKNOWN, ()\n",
+        "★ 用户裁决 A：硬停前必须先问来源。取消这一步 → 用户手工平仓又变成永久硬停"
+        "（当天所有新开仓被挡死就是这个原因）",
+        "tests/test_manual_close_no_halt.py",
+    ),
+    (
+        "人工平仓_我方单也当人工平仓",
+        "ai_trader/trading/engine.py",
+        "                elif _prov_s == PROV_OURS:\n",
+        "                elif False:\n",
+        "安全阀：这笔减少里有我们自己的成交 = 我们漏了成交回报。把它当成用户"
+        "手工平仓 → 把漏账洗白，从此没人知道敞口消失过",
+        "tests/test_manual_close_no_halt.py",
+    ),
+    (
+        "人工平仓_先吃系统仓再吃人工仓",
+        "ai_trader/trading/engine.py",
+        "        for _which in (\"adopted\", \"pos\"):\n",
+        "        for _which in (\"pos\", \"adopted\"):\n",
+        "归属顺序反了 → 用户的动作**悄悄改小系统仓**，策略之后的出场计算"
+        "全建立在错的数量上",
+        "tests/test_manual_close_no_halt.py",
+    ),
+    (
+        "人工平仓_价未知时编一个价",
+        "ai_trader/trading/engine.py",
+        "        exit_px = (_wsum / _wq) if (_wq > 0 and _wsum > 0) else 0.0\n",
+        "        exit_px = (_wsum / _wq) if (_wq > 0 and _wsum > 0) else 1.0\n",
+        "成交流水没有价时编一个价 → 假盈亏看起来像真的，比不记更危险",
+        "tests/test_manual_close_no_halt.py",
+    ),
+    (
+        "人工平仓_量对不上也当人工平仓",
+        "ai_trader/trading/engine.py",
+        "        if left > 1e-9:\n",
+        "        if False:\n",
+        "槽里的量比差额还小 = 这笔减少另有来源，却当成人工平仓糊过去",
+        "tests/test_manual_close_no_halt.py",
+    ),
+    (
+        "纳管_把人工单登记成SYSTEM",
+        "ai_trader/account/service.py",
+        "                    origin=_ORIGIN_MANUAL,\n",
+        "                    origin=provenance.SYSTEM,\n",
+        "★ 用户的手工单被登记成 SYSTEM → 归属判据被污染，系统从此会以主人的"
+        "身份去撤用户的单、改用户的止损",
+        "tests/test_account_gateway_wiring.py",
+    ),
+    (
+        "纳管_不登记只看一眼",
+        "ai_trader/account/service.py",
+        "            registered = self._register_manual_orders(unknown, f)\n",
+        "            registered = []\n",
+        "回到改造前：未留痕单只是被 +1 计数，账户视角里缺一张真实占着"
+        "保证金的单（而它不会报错）",
+        "tests/test_account_gateway_wiring.py",
+    ),
+    (
+        "硬停横幅_读不到闸状态当成没事",
+        "ai_trader/account/service.py",
+        "        fn = getattr(self, \"guard_provider\", None)\n        if fn is None:\n            return {\"known\": False}\n",
+        "        fn = getattr(self, \"guard_provider\", None)\n        if fn is None:\n            return {\"known\": True, \"halted_hard\": False}\n",
+        "★ 读不到闸状态时返回 halted_hard=False，等于拿「我没有数据」冒充"
+        "「系统没停」—— 用户会以为可以交易",
+        "tests/test_account_halt_banner.py",
+    ),
+    (
+        "硬停横幅_provider异常把整页打掉",
+        "ai_trader/account/service.py",
+        "        except Exception:                                   # noqa: BLE001\n            logger.debug(\"[账户] 读闸状态失败\", exc_info=True)\n            return {\"known\": False}\n",
+        "        except Exception:                                   # noqa: BLE001\n            raise\n",
+        "读闸状态失败不该把 /api/account/state 打成 500：那会让人连账户数字"
+        "都看不到，比少一个横幅糟得多",
+        "tests/test_account_halt_banner.py",
+    ),
+    (
+        "硬停横幅_首帧不带",
+        "ai_trader/ws_server.py",
+        "                                \"guard\": acct.guard_status(),\n",
+        "                                \"guard\": {\"known\": False},\n",
+        "首帧就说已知 → 页面要等节拍才知道系统已硬停，而节拍只在队列空闲时才发",
+        "tests/test_account_halt_banner.py",
+    ),
+    (
+        "硬停横幅_解除后不撤掉",
+        "ai_trader/web/static/account.js",
+        "    if (msg.guard && typeof msg.guard === \"object\") S.guard = msg.guard;\n    hudDirty = true;",
+        "    if (msg.guard && msg.guard.halted_hard) S.guard = msg.guard;\n    hudDirty = true;",
+        "硬停解除后横幅一直挂着 → 人会以为系统还停着，不去看真实原因",
+        "tests/test_account_halt_banner.py",
+    ),
+    (
+        "硬停横幅_不接进账户页数据",
+        "ai_trader/account/service.py",
+        "                \"guard\": self.guard_status(),\n",
+        "                \"guard\": {\"known\": False},\n",
+        "/api/account/state 不带 guard → 页面拿不到闸状态，横幅永远不出现",
+        "tests/test_account_halt_banner.py",
+    ),
+    (
+        "硬停横幅_main不注入provider",
+        "ai_trader/main.py",
+        "                account.guard_provider = engine.guard.snapshot\n",
+        "                pass\n",
+        "★ 函数写好了但没人调（本仓库老账）：生产上 guard_status() 永远"
+        "known=False，横幅永远不出现，而用户以为系统没停",
+        "tests/test_account_halt_banner.py",
+    ),
 ]
 
 

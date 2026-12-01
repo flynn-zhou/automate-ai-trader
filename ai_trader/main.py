@@ -652,6 +652,15 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
                 # 网关和镜像都已经是可用的，不存在「先读后挂」的窗口。
                 engine.account = account
                 account._gw_stats = gw.stats
+                # ★ 闸状态接进账户页（2026-12-01 用户要求）：
+                #   「硬停后的状态放在 web 端显眼的位置，让我能容易看到」。
+                #   以前硬停只出现在飞书通知（会滚走）和 `/api/guard`
+                #   （要另外去敲）—— 用户是**通过交易停摆才发现**自己被
+                #   硬停的，这不合理。一个能停掉整个系统的东西，
+                #   必须出现在他每天看的那一页上。
+                #   只注入一个取快照的函数：账户模块不认识 Guard，
+                #   两个域不焊在一起（同 `_gw_stats` 的手法）。
+                account.guard_provider = engine.guard.snapshot
                 # ★ 装配链断言：保护层必须还在链上。
                 _chain, _ok = _describe_ex_chain(engine.ex)
                 logger.info("[账户] 订单网关已接管执行器：%s", _chain)

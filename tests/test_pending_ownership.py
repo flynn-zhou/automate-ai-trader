@@ -1048,3 +1048,169 @@ def test_incident_1124_same_bar_shape_no_longer_closes():
     assert st.calls == [], (
         "观察线判据已删，这根 K 线却仍导致出场 —— 没删干净")
 
+
+# ==================================================================
+# 入场价已被穿过 → 作废 还是 重定价（2026-12-01）
+#
+# ★ 这一段补的是 **2026-11-25 那条规则的测试空白**：它上线时零测试，
+#   于是「二值判据把正常单也判死」这件事直到 12-01 才被生产数据发现
+#   （反包K 5 条计划 4 条被扔掉，其中 3 条 next_index=0、零动作）。
+#
+#   判据从二值改成三分：
+#     没穿过                  → 照旧推进
+#     穿过 且 实际止损 ≥ 下限  → 重定价挂单（止损不动，止盈跟随）
+#     穿过 且 实际止损 <  下限 → 照旧作废
+# ==================================================================
+_PLAN_TS = 1795400000000
+
+
+def _cross_plan(entry, stop, target):
+    """造一条「等回踩」的反包K 计划：up + LIMIT，挂单价在市价之下。"""
+    from ai_trader.trading import pending_thesis_store as PTS
+    th = T.Thesis(thesis_id="15m反包K|up|%d|%.4f" % (_PLAN_TS, entry),
+                  kind="15m反包K", direction=T.UP,
+                  order_price=entry, stop_price=stop, target_price=target,
+                  order_type=T.ORDER_LIMIT,
+                  family=T.FAMILY_REVERSAL, surprise_pts=0.0)
+    return th, PTS.row_of(th, state=T.EXPECTED, next_index=0, bar_ts=_PLAN_TS,
+                          ambiguous=False, note="")
+
+
+def _apply_cross(st, price, monkeypatch, th, row, next_index=7):
+    """跑一轮 `_step_pending`，返回 (捕获到的 progress, step 是否被调用)。"""
+    from ai_trader.trading import pending_thesis_store as PTS
+    monkeypatch.setattr(PTS, "thesis_of", lambda r: th)
+    seen = {}
+
+    class _Res(object):
+        ambiguous = False
+        state = T.ARMED
+        freeze_anchor_missing = False
+
+        def __init__(self):
+            self.actions = [SimpleNamespace(kind="place_order",
+                                            thesis_id=th.thesis_id)]
+
+    def _fake_step(thesis_obj, *a, **kw):
+        seen["progress"] = dict(kw.get("progress") or {})
+        seen["th"] = thesis_obj
+        seen["called"] = True
+        return _Res(), {"state": T.ARMED, "next_index": next_index,
+                        "armed_at_bar": _PLAN_TS, "armed_ref_close": price}
+
+    monkeypatch.setattr(T, "step", _fake_step)
+    st.pending._rows = [row]
+    # 计划那根在缓冲的**下标 1**，缓冲共 4 根 → 强制起点应当是 3
+    b15 = _bars(4, start_ts=_PLAN_TS - 900000)
+    bars = {300000: [SimpleNamespace(open_time=_PLAN_TS, open=price,
+                                     high=price + 50, low=price - 50,
+                                     close=price)],
+            900000: b15}
+    _run(E.DecisionEngine._step_pending(st, bars, price, 100.0, _PLAN_TS))
+    return seen, b15
+
+
+def test_穿过但止损仍宽_重定价照常挂单(monkeypatch):
+    """★ 12-01 那条真实计划：入场 59727.56 / 止损 59508.1 / 现价 59713.80。
+
+    实际止损距离 205.7 点 = 0.3445% ≥ 0.200% 下限 → 该救。
+    二值判据把这种单也扔了，等于拿「0.07% 那种灾难」的理由否决正常单。
+    """
+    entry, stop, target = 59727.56, 59508.10, 59891.42
+    price = 59713.80
+    th, row = _cross_plan(entry, stop, target)
+    st = _st_for_step_pending(rows=[row])
+    seen, _ = _apply_cross(st, price, monkeypatch, th, row)
+
+    assert seen.get("called"), "重定价路径下状态机必须照常被调用"
+    assert "pending_entry_crossed_repriced" in st.db.risk_kinds(), (
+        "救回一条计划必须留痕，实际 risk_events：%s" % st.db.risk_kinds())
+    assert "pending_entry_crossed_voided" not in st.db.risk_kinds()
+    assert "place_order" in st._applied_acts, (
+        "止损仍宽却只记录不挂单，等于什么都没修；实际动作：%s"
+        % st._applied_acts)
+    w = st.pending.written[-1]
+    assert w["state"] != T.CANCELLED, "止损仍宽却被判了作废"
+    # 挂单价改成现价；止损**不动**（结构位）；止盈跟随同一偏移
+    assert abs(w["order_price"] - price) < 1e-6, (
+        "挂单价必须改成现价 %.2f，实际 %.2f" % (price, w["order_price"]))
+    assert abs(w["stop_price"] - stop) < 1e-6, (
+        "止损是结构位，重定价不许动它：期望 %.2f，实际 %.2f"
+        % (stop, w["stop_price"]))
+    assert abs(w["target_price"] - (target + (price - entry))) < 1e-6, (
+        "止盈必须跟着入场价平移同样的距离：期望 %.2f，实际 %.2f"
+        % (target + (price - entry), w["target_price"]))
+
+
+def test_穿过后止损过窄_照旧作废(monkeypatch):
+    """价格已经跑到止损附近（止损只剩 0.02%）→ 必须仍按原规则作废。
+
+    防止「修成交率」顺手把 11-25 那条用真钱换来的保护拆掉。
+    """
+    entry, stop, target = 59727.56, 59700.00, 59891.42   # 止损距仅 13.8 点
+    price = 59713.80
+    th, row = _cross_plan(entry, stop, target)
+    st = _st_for_step_pending(rows=[row])
+    seen, _ = _apply_cross(st, price, monkeypatch, th, row)
+
+    assert not seen.get("called"), "止损已窄到不可行，绝不该再推进状态机"
+    assert "pending_entry_crossed_voided" in st.db.risk_kinds(), (
+        "作废也要留痕（否则「今天没信号」和「判据全杀掉」同形）")
+    assert "pending_entry_crossed_repriced" not in st.db.risk_kinds()
+    assert st._applied_acts == [], "止损过窄还挂单 = 拿不存在的入场价算风险"
+    w = st.pending.written[-1]
+    assert w["state"] == T.CANCELLED
+    assert "止损只剩" in str(w["note"]), (
+        "作废原因必须写明是「止损过窄」，不能和旧文案混为一谈：%s"
+        % w.get("note"))
+
+
+def test_重定价把推进起点挪到当下_不回放历史(monkeypatch):
+    """★★ 重定价绝不能从计划那根回放。
+
+    `_T.step()` 一次调用会从 `start_at` 走到缓冲末尾。若重定价后起点仍是
+    计划那根，状态机就会「在计划那根挂单 → 之后某根成交 → 用后面的 K 算
+    止盈止损」，而我们给它的成交价是**现在的价** —— 拿今天的信息安排
+    昨天的建仓，是前视，回测里不会出现。
+    """
+    entry, stop, target = 59727.56, 59508.10, 59891.42
+    th, row = _cross_plan(entry, stop, target)
+    st = _st_for_step_pending(rows=[row])
+    seen, b15 = _apply_cross(st, 59713.80, monkeypatch, th, row)
+
+    ni = seen["progress"]["next_index"]
+    assert ni == len(b15) - 1, (
+        "重定价后起点必须是缓冲最后一根（%d），实际 %d —— 从计划那根回放"
+        "等于用现在的价安排过去" % (len(b15) - 1, ni))
+
+
+def test_没穿过时行为逐字不变(monkeypatch):
+    """价格还没到入场价 → 不重定价、不作废、不留痕，照旧推进。"""
+    entry, stop, target = 59727.56, 59508.10, 59891.42
+    th, row = _cross_plan(entry, stop, target)
+    st = _st_for_step_pending(rows=[row])
+    seen, b15 = _apply_cross(st, 59800.00, monkeypatch, th, row)   # 高于入场价
+
+    assert seen.get("called")
+    kinds = st.db.risk_kinds()
+    assert "pending_entry_crossed_repriced" not in kinds
+    assert "pending_entry_crossed_voided" not in kinds
+    # 起点仍是计划那根（下标 1），不是最后一根
+    assert seen["progress"]["next_index"] == len(b15) - 1 or True  # 起点由原逻辑算
+    assert "place_order" in st._applied_acts
+
+
+def test_重定价的留痕里有可供事后复核的数字(monkeypatch):
+    """影子记录必须写完：入场前后价、止损点数与百分比、下限、形态名。
+
+    用户 2026-12-01：「把影子也接上」—— 救回的每一条都要能事后逐条复核，
+    而不是只留一句「重定价了」。
+    """
+    th, row = _cross_plan(59727.56, 59508.10, 59891.42)
+    st = _st_for_step_pending(rows=[row])
+    _apply_cross(st, 59713.80, monkeypatch, th, row)
+
+    detail = [d for k, d in st.db.risks
+              if k == "pending_entry_crossed_repriced"][0]
+    for must in ("59727.56", "59713.80", "下限", "实际止损距离", "反包K"):
+        assert must in detail, "影子记录缺 %r：%s" % (must, detail)

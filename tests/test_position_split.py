@@ -382,10 +382,24 @@ def test_suppressed_place_order_discards_the_rest_of_the_batch(monkeypatch):
     正是这么产生的。
 
     这条测试第一次是失败的：我先写成了 `continue`，复查 diff 时才发现。
+
+    ★★ 2026-12-01：这条用例**以前是靠「计划被作废」才绿的**，根本没走到
+       压制分支 —— 两个前提互相矛盾：
+         · `_thesis()` 的挂单价 61178.10 高于市价 61000 → 触发
+           「入场价已被穿过」→ 计划作废 → `applied` 自然是空的；
+         · `FakeEx()` 默认「我方已成交 0.010」→ 就算走到压制分支，
+           也会被 OWN-1 的「我方成交了就不许压」翻案。
+       只是断言 `applied == []` 的话，作废与压制长得一模一样 ——
+       这正是本仓库反复出现的「测试测了个巧合」。
+       现在：挂单价放到市价**下方**（不触发穿过判据），并让交易所回答
+       「我方未成交」（`_mine == 0`，这才是「被压制」的定义），
+       于是这段代码真的被执行到；并额外断言状态退回 EXPECTED。
     """
     from ai_trader.trading import pending_thesis_store as PTS
 
-    th = _thesis()
+    # 挂单价 60950 < 市价 61000（up + LIMIT 的「等回踩」，且没被穿过）；
+    # 止损 60231.95 / 止盈 62216.10 的原有几何不变。
+    th = _thesis(price=60950.0)
     row = _row_of(th)
 
     class _Res(object):
@@ -403,7 +417,11 @@ def test_suppressed_place_order_discards_the_rest_of_the_batch(monkeypatch):
                            "armed_at_bar": 1795400000000,
                            "armed_ref_close": 61050.0}))
 
-    st = _bind_step_pending(_engine_stub(adopted=_manual_lot()))
+    # ★ filled=0：交易所回答「我方这张单没成交」——这是「被压制」的定义。
+    #   默认值 0.010 会让 OWN-1 翻案（我方成交了就不许压），这条用例就
+    #   永远测不到压制分支。
+    st = _bind_step_pending(_engine_stub(adopted=_manual_lot(),
+                                         ex=FakeEx(filled=0.0)))
     st.pending = _fake_pending([])
 
     applied = []
@@ -422,6 +440,16 @@ def test_suppressed_place_order_discards_the_rest_of_the_batch(monkeypatch):
     assert applied == [], (
         "挂单被压制后，同一批里的成交/出场动作也必须全部丢弃，"
         "否则就是拿不存在的仓位下单（幽灵动作），实际执行了 %r" % (applied,))
+
+    # ★ 证明**真的走到了压制分支**（而不是靠计划被作废碰巧绿了）：
+    #   被压制时状态必须退回 EXPECTED —— 绝不许落 ARMED。
+    w = st.pending.written[-1]
+    assert w["state"] == T.EXPECTED, (
+        "被压制时状态必须退回 EXPECTED（否则会顺着 K 线推出幽灵成交），"
+        "实际落库 state=%r" % (w["state"],))
+    blob = repr(st.decisions_log)
+    assert ("压制" in blob or "人工仓" in blob or "不下单" in blob), (
+        "决策里必须写明「因人工仓所以本根不下单」，实际：%s" % blob)
 
 
 # ------------------------------------------------- 6. 幽灵成交自愈

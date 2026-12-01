@@ -40,6 +40,63 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 #:   就会被判定为存活 —— 也就是那行代码其实没人守。
 MUTATIONS = [
     (
+        "压制_只跳过挂单不丢弃整批",
+        "ai_trader/trading/engine.py",
+        '                        "[挂单] %s 丢弃本批剩余的 %d 个动作'
+        '（它们都以该挂单存在为前提）",\n'
+        '                        tid, len(res.actions) - len(placed) - 1)\n'
+        '                    break\n',
+        '                        "[挂单] %s 丢弃本批剩余的 %d 个动作'
+        '（它们都以该挂单存在为前提）",\n'
+        '                        tid, len(res.actions) - len(placed) - 1)\n'
+        '                    continue\n',
+        "被压制时只跳过 place_order、后面同批的成交/出场照跑 → "
+        "拿一个不存在的仓位下单（11-24 那 15 条幽灵动作）。"
+        "★ 这条变异在 2026-12-01 之前是**存活**的：那个测试当时靠"
+        "「计划被作废」碰巧变绿，从没走到这段代码",
+        "tests/test_position_split.py",
+    ),
+    (
+        "挂单_穿过就作废_退回二值",
+        "ai_trader/trading/engine.py",
+        '                        if _stop_pct >= _floor:',
+        '                        if False:',
+        "「入场价已被穿过」退回 2026-11-25 的二值判据 → 止损仍宽的正常单"
+        "被一起扔掉，反包K 再次一条都成交不了（实测 4/5 计划被误杀）",
+        "tests/test_pending_ownership.py",
+    ),
+    (
+        "挂单_重定价不挪推进起点",
+        "ai_trader/trading/engine.py",
+        '                            _force_start = max(0, len(b15) - 1) '
+        'if b15 else 0',
+        '                            _force_start = None',
+        "重定价后仍从计划那根回放 → 拿**现在的价**去安排过去的成交，"
+        "是前视，回测里不会出现；这类错只体现在收益虚高，永不报错",
+        "tests/test_pending_ownership.py",
+    ),
+    (
+        "挂单_重定价不挪止盈",
+        "ai_trader/trading/engine.py",
+        '                                             target_price=_new_target)',
+        '                                             target_price=float(\n'
+        '                                                 getattr(th, "target_price",\n'
+        '                                                         0.0) or 0.0))',
+        "重定价只改挂单价、止盈留在旧位置 → 止盈距离与策略定义的"
+        "「0.6×振幅」脱钩，R 倍数静默漂移",
+        "tests/test_pending_ownership.py",
+    ),
+    (
+        "名字_跨作用域借用",
+        "ai_trader/trading/engine.py",
+        '                _now_s = int(time.time() * 1000 // 1000)',
+        '                _now_s = int(now_ms // 1000)',
+        "把 2026-11-25 那个 `now_ms` 放回去（它属于隔壁函数）→ "
+        "每道闸的拒绝原因统计在「有信号的轮次」静默全丢；"
+        "这一条同时验证「未定义名门禁」真的会咬人",
+        "tests/test_no_undefined_names.py",
+    ),
+    (
         "裁决C_清零_删除",
         "ai_trader/trading/engine.py",
         '        if stop > 0:\n            pos["stop"] = 0.0\n',

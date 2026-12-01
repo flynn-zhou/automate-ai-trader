@@ -13,7 +13,7 @@ import hashlib
 import logging
 import os
 import time
-from typing import Any, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from ..trade_db import (TradeDB, ADOPT_REASON, reconcile_orders,
                         order_cid, split_own_orders)
@@ -78,6 +78,11 @@ from .policy import (  # noqa: E402  （放在常量区，与上面的说明成�
     MAX_ADDS as POLICY_MAX_ADDS,
     MAX_PARTIALS as POLICY_MAX_PARTIALS,
     SAFETY_MULTIPLE as POLICY_SAFETY_MULTIPLE,
+    # ★ 2026-12-01：挂单期「入场价已被穿过」的处置用它做唯一判据。
+    #   为什么必须引用而不是在这里写 0.002：这个数的语义是「止损再窄
+    #   就付不起手续费、保证金也不可行」，是全项目唯一的可行性下限。
+    #   在这里写一份字面量，就等于让「能不能安全开仓」有了两个答案。
+    MIN_STOP_PCT_ENGULF as POLICY_MIN_STOP_PCT_ENGULF,
 )
 
 #: `policy` 模块本身（用于启动时打一行当前口径）。
@@ -4054,7 +4059,16 @@ class DecisionEngine:
                 self.db.log_risk("pending_no_plan",
                                  "bar_ts=%s %s" % (cur15, _why[:400]))
             elif stats:
-                _now_s = int(now_ms // 1000)
+                # ★ 2026-12-01 修：这里原来写 `now_ms`，而 `_pending_harvest`
+                #   的签名是 `(b15, b5=None)` —— **这个作用域里根本没有 now_ms**。
+                #   外层那个 `except` 把它吞成一行「记录拒绝原因失败」，
+                #   于是**只要本轮有新计划产出，每道闸的拒绝原因统计就全丢**。
+                #
+                #   讽刺的是它上面那段注释（2026-11-28）声明要防的正是
+                #   「禁止静默过滤」—— 而这条路径自己静默失败了。
+                #   无新计划那条分支是好的（它不用 now_ms），所以只有
+                #   「有信号的那些轮次」看不到统计，而这个错位更容易漏。
+                _now_s = int(time.time() * 1000 // 1000)
                 if _now_s - int(getattr(self, "_plan_stats_ts", 0) or 0) >= 3600:
                     self._plan_stats_ts = _now_s
                     _top = sorted(stats.items(), key=lambda kv: -kv[1])[:8]
@@ -5258,6 +5272,26 @@ class DecisionEngine:
                 #   里的声明时刻不变（见 `_pending_plan_ts`）。
                 _plan_ts = self._pending_plan_ts(row)
 
+                #: ★★ 2026-12-01：重定价之后的**推进起点**。
+                #:
+                #:   `None` = 照旧从计划那根开始走（原行为）。
+                #:   数字 = 强制从这根开始，**跳过计划那根到当前之间的所有 K**。
+                #:
+                #:   为什么重定价必须强制挪起点：`_T.step()` 的 `start_at` 是
+                #:   「计划那根」，一次调用会把从那里到缓冲末尾的 K **全部走完**。
+                #:   如果只是把挂单价改成现价再让它从计划那根回放，状态机就会
+                #:   「在计划那根挂单 → 在之后的某根成交 → 用后面的 K 算止盈止损」——
+                #:   而我们给它的成交价是**现在的价**。那等于拿今天的信息去
+                #:   安排昨天的建仓，是彻头彻尾的前视，回测里根本不会出现。
+                #:
+                #:   正确语义：这条计划已经过期作废了，我们现在**重新在当下建仓**。
+                #:   所以起点就是当下这一根，后面的 K 爱怎么走怎么走。
+                #:
+                #:   ★ 必须在「入场价已被穿过」那段**之前**初始化：那一段会赋值，
+                #:     声明放在后面会被 `= None` 覆盖掉（我第一次就写反了，
+                #:     被 `test_重定价把推进起点挪到当下_不回放历史` 当场抓住）。
+                _force_start: Optional[int] = None
+
                 # ★★★ 幽灵成交自愈（2026-11-24）。
                 #
                 #   生产库里有一条 `state=FILLED` 但 `filled_ts=0`、
@@ -5342,14 +5376,14 @@ class DecisionEngine:
                     _briefs.append("幽灵成交已按 CANCELLED 终结")
                     continue
 
-                # ★★ 入场价已被穿过 → 这条预期作废（2026-11-25 交易域审查）。
+                # ★★ 入场价已被穿过 → 先算「还安不安全」，再决定作废还是重定价。
                 #
-                #   三条形态都是「等价格**回到**这个位置再进」（限价/止损单），
+                #   三条形态原本都是「等价格**回到**这个位置再进」（限价/止损单），
                 #   前提是价格还没到过那儿。可一旦状态机被冻住（见下面游标
                 #   那段），计划会在 EXPECTED 里躺几十个小时 —— 期间价格早就
                 #   穿过去了。
                 #
-                #   这时再挂出去是什么后果，实测算得出来：
+                #   这时直接挂出去是什么后果，实测算得出来：
                 #     本地 4 条预期挂单价 60221.10 / 60447.90 / 59892.90，
                 #     而当时市价 59329.60 —— 多头限价挂在市价**上方**。
                 #     限价买单一挂出**立刻按市价成交**，可止损还是按原计划
@@ -5357,7 +5391,31 @@ class DecisionEngine:
                 #     开仓即爆仓。这不是「滑点」，是拿一个已经不存在的
                 #     入场价在算风险。
                 #
-                #   判据是**二值事实**，不是可调阈值：价格有没有穿过入场价。
+                #   ★★ 2026-12-01：第一版是**二值**判据（穿过了就作废），
+                #     上线后实测反包K 5 条计划 4 条被这么扔掉，其中 3 条
+                #     `next_index=0` 且零动作 —— 从没进过状态机。查下去发现
+                #     反包K 的入场价是 `开盘 + 0.9×实体`，只比收盘低约 18 点
+                #     （0.03%），而计划要到信号 K 收盘后**一个 5m 周期**才被采集，
+                #     期间任何正常波动都穿过它。
+                #
+                #     但「穿过」不等于「危险」：以 12-01 那条算，
+                #     现价 59713.80、止损 59508.1 → 实际止损距离 205.7 点
+                #     = **0.345%**，远高于 0.200% 可行性下限，挂出去完全安全。
+                #     二值判据把这种情况也判死，是拿「0.07% 那种灾难」的
+                #     理由去否决「0.345% 这种正常」的单。
+                #
+                #   所以改成三段，判据仍然是**二值事实**（价格有没有穿过），
+                #   只是穿过后再问一次「实际止损还有多宽」：
+                #     · 没穿过                → 照旧推进（行为逐字不变）
+                #     · 穿过 且 实际止损 ≥ 下限 → **重定价**：挂单价改成现价，
+                #                                止盈按同一偏移跟着走，
+                #                                止损**不动**（它是结构位，D6）
+                #     · 穿过 且 实际止损 <  下限 → 照旧作废（原保护完整保留）
+                #
+                #   为什么重定价是安全的：仓位仍是 `风险U ÷ 止损%`，
+                #   止损距离变小 → 名义略增，但**单笔风险恒等于配置值**。
+                #   风险口径没变，变的只是「入场价」这个已经不存在的数。
+                #
                 #   方向复用 `triggers_when_price_falls`（全仓唯一来源），
                 #   不在这里按 side/direction 另写一份。
                 if (str(row.get("state") or "") == "EXPECTED"
@@ -5365,28 +5423,104 @@ class DecisionEngine:
                     _crossed = (price < where_px) if th.triggers_when_price_falls \
                         else (price > where_px)
                     if _crossed:
-                        logger.warning(
-                            "[挂单] %s 入场价 %.2f 已被穿过（现价 %.2f）→ "
-                            "「等价格回到这里」的前提不成立，计划作废",
-                            tid, where_px, price)
-                        try:
-                            self.db.log_risk(
-                                "pending_entry_crossed",
-                                "%s: 入场价 %.2f，现价 %.2f，"
-                                "挂出去会立即成交且止损只剩 %.3f%%"
-                                % (tid, where_px, price,
-                                   abs(where_px - float(th.stop_price))
-                                   / where_px * 100.0))
-                        except Exception:
-                            pass
-                        _row = dict(row)
-                        _row["state"] = "CANCELLED"
-                        _row["note"] = ("入场价已被穿过：计划那根之后价格"
-                                        "已越过 %.2f，不再具备「等回踩」的前提"
-                                        % where_px)
-                        self.pending.upsert_thesis(_row)
-                        _briefs.append("%s 入场价已被穿过 → 计划作废" % tid[:12])
-                        continue
+                        _stop_px = float(getattr(th, "stop_price", 0.0) or 0.0)
+                        _stop_dist = abs(price - _stop_px)
+                        _stop_pct = (_stop_dist / price) if price > 0 else 0.0
+                        _floor = float(POLICY_MIN_STOP_PCT_ENGULF)
+                        # ★ 影子记录：无论救回还是作废，都把「本来会怎样」
+                        #   写进 risk_events，事后可以逐条复核这个判据到底
+                        #   救回了什么货色。用户 2026-12-01：「把影子也接上」。
+                        #   与影子模式（shadow=True 只记录不拦）不同 ——
+                        #   这里是**真的会执行**，影子是并行的观察记录。
+                        _shadow = (
+                            "入场价 %.2f 已被穿过（现价 %.2f）；"
+                            "实际止损距离 %.2f 点 = %.4f%%（下限 %.4f%%）；"
+                            "形态 %s"
+                            % (where_px, price, _stop_dist, _stop_pct * 100.0,
+                               _floor * 100.0, str(getattr(th, "kind", ""))))
+                        if _stop_pct >= _floor:
+                            # ---- 重定价：能救就救 ----
+                            import dataclasses as _dc
+                            _delta = price - where_px
+                            _new_target = (float(getattr(th, "target_price", 0.0)
+                                                 or 0.0) + _delta)
+                            _old_th = th
+                            th = _dc.replace(th, order_price=float(price),
+                                             target_price=_new_target)
+                            where_px = float(price)
+                            # 起点挪到当下（见 `_force_start` 的注释）：
+                            # 不回放计划那根之后的历史，避免用现在的价
+                            # 去安排过去的成交。
+                            _force_start = max(0, len(b15) - 1) if b15 else 0
+                            # 重定价之后几何必须仍然自洽（止损在挂单价
+                            # 的正确一侧、止盈在另一侧）。不自洽说明价格已经
+                            # 跑到止损另一边或穿过止盈 —— 那不是「回踩」，是
+                            # 「setup 已经走完了」，只能作废。
+                            try:
+                                th.validate()
+                            except Exception as _e:      # noqa: BLE001
+                                th = _old_th
+                                _stop_pct = 0.0
+                                _force_start = None
+                                _why_geo = str(_e)
+                            else:
+                                _why_geo = ""
+                            if not _why_geo:
+                                logger.warning(
+                                    "[挂单] %s 入场价 %.2f 已被穿过（现价 %.2f），"
+                                    "但实际止损仍有 %.3f%%（≥ 下限 %.3f%%）"
+                                    "→ 重定价后照常挂单｜%s",
+                                    tid, float(_old_th.order_price), price,
+                                    _stop_pct * 100.0, _floor * 100.0,
+                                    _shadow)
+                                try:
+                                    self.db.log_risk(
+                                        "pending_entry_crossed_repriced",
+                                        "%s: 挂单价 %.2f→%.2f，止盈跟随偏移 "
+                                        "%.2f→%.2f，止损不动 %.2f（%s）"
+                                        % (tid, float(_old_th.order_price),
+                                           float(th.order_price),
+                                           float(_old_th.target_price),
+                                           float(th.target_price), _stop_px,
+                                           _shadow))
+                                except Exception:
+                                    pass
+                                _briefs.append(
+                                    "%s 入场价已被穿过但止损仍宽 → 重定价挂单"
+                                    % tid[:12])
+                                # ★ 关键：**不 continue**，让它继续走完状态机
+                                #   正常推进（落库、挂单、留痕都由原路径负责）。
+                            else:
+                                _stop_pct = 0.0     # 落到下面的作废分支
+                        if _stop_pct < _floor:
+                            logger.warning(
+                                "[挂单] %s 入场价 %.2f 已被穿过（现价 %.2f）→ "
+                                "「等价格回到这里」的前提不成立，计划作废｜%s"
+                                "｜实际止损距离过窄，挂出去会拿一个不存在的"
+                                "入场价在算风险", tid, where_px, price, _shadow)
+                            try:
+                                self.db.log_risk(
+                                    "pending_entry_crossed_voided",
+                                    "%s: 入场价 %.2f，现价 %.2f，"
+                                    "实际止损只剩 %.3f%% < 下限 %.3f%%（%s）"
+                                    % (tid, where_px, price,
+                                       _stop_pct * 100.0, _floor * 100.0,
+                                       _shadow))
+                            except Exception:
+                                pass
+                            _row = dict(row)
+                            _row["state"] = "CANCELLED"
+                            _row["note"] = ("入场价已被穿过：计划那根之后价格"
+                                            "已越过 %.2f，且实际止损只剩 "
+                                            "%.3f%%（下限 %.3f%%），"
+                                            "不再具备「等回踩」的前提"
+                                            % (where_px, _stop_pct * 100.0,
+                                               _floor * 100.0))
+                            self.pending.upsert_thesis(_row)
+                            _briefs.append(
+                                "%s 入场价已被穿过 → 计划作废（止损过窄）"
+                                % tid[:12])
+                            continue
 
                 # ★★ 首次推进：起点必须是这条 thesis 自己的那根计划 K。
                 #
@@ -5444,6 +5578,10 @@ class DecisionEngine:
                         _persist_next = 0
                         _start = _nb
                     prog["next_index"] = _start
+                if _force_start is not None:
+                    # 重定价：从当下这一根开始，绝不回放计划那根之后的历史。
+                    prog = dict(prog)
+                    prog["next_index"] = int(_force_start)
                 res, newp = _T.step(th, b15, book, progress=prog,
                                     entry_bars=b5, kbar=kbar_view,
                                     # ★★ FREEZE-1 收尾（2026-11-26）：

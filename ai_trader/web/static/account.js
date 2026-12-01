@@ -64,7 +64,8 @@
   var elFps = $("acct-fps"), elParts = $("acct-particles"), elDegrade = $("acct-degrade");
   var elChips = {
     conn: $("acct-chip-conn"), stale: $("acct-chip-stale"),
-    stream: $("acct-chip-stream"), beat: $("acct-chip-beat"), gap: $("acct-chip-gap")
+    stream: $("acct-chip-stream"), beat: $("acct-chip-beat"), gap: $("acct-chip-gap"),
+    conflict: $("acct-chip-conflict")
   };
   var hud = {
     equity: $("acct-equity"), avail: $("acct-avail"), balance: $("acct-balance"),
@@ -137,6 +138,10 @@
   var S = {
     snap: emptySnap(), hasSnap: false,
     lastSeq: 0, gapCount: 0, unknownMsg: 0,
+    /* 一致性矛盾计数：从 `ORDER_CONFLICT` 事件累加，也从
+       `/api/account/state` 的 `gateway.conflicts` 校正（页面先开、
+       事件已滚走时也能显示真实总数）。 */
+    conflictCount: 0,
     stale: false, staleReason: "", staleSince: 0, streamDegraded: false,
     frozen: false, degraded: false,
     bandOpen: false, eqOpen: false, sideOpen: false,
@@ -232,6 +237,11 @@
     if (seq > 0) S.lastSeq = seq;
 
     if (rec.kind === "BALANCE_CHANGED") applyBalanceEvent(rec);
+    /* 一致性矛盾累计。★ 只从事件累加是「活着的时候」的视角；
+       页面后开（事件已滚走）要靠 `/api/account/state` 的
+       `gateway.conflicts` 校正 —— 两处都不许单独成立，
+       否则「界面显示 0 条矛盾」可能只是「你打开得晚」。 */
+    if (rec.kind === "ORDER_CONFLICT" && !seeding) S.conflictCount++;
     applyEventToOrbit(rec);
     pushRec(rec);
     spawnRibbon(rec, !!seeding);
@@ -418,6 +428,14 @@
 
   function applyBeat(msg) {
     S.beat = { ts: num(msg.ts, Date.now()), stats: (msg.stats && typeof msg.stats === "object") ? msg.stats : {} };
+    /* 矛盾计数以服务端为准（含页面打开之前发生过的）。
+       ★ 取 max 而不是直接赋值：事件累加与节拍校正两条路都在跑，
+         较小的那个一定是「还没收到」而不是「变少了」——
+         这个数是单调累计量，不可能下降。 */
+    if (msg.gateway && typeof msg.gateway === "object") {
+      var srv = num(msg.gateway.conflicts, 0);
+      if (srv > S.conflictCount) S.conflictCount = srv;
+    }
     hudDirty = true;
   }
 
@@ -1209,6 +1227,19 @@
         setText(elChips.gap, "GAP " + S.gapCount + " 段 seq 不连续");
       } else {
         elChips.gap.className = "chip2 acct-hide";
+      }
+    }
+    /* 一致性矛盾常驻计数：系统请求的操作与账户事实对不上。
+       ★ 为什么不跟其它 chip 合并：这不是「连接坏了」也不是「数据旧了」，
+         而是「我们对账户的认知和现实不一致」—— 处置方式完全不同
+         （前者重连/等待，后者要去查是哪条意图错了）。 */
+    if (elChips.conflict) {
+      var cf = num(S.conflictCount, 0);
+      if (cf > 0) {
+        elChips.conflict.className = "chip2 bad";
+        setText(elChips.conflict, "矛盾 " + cf);
+      } else {
+        elChips.conflict.className = "chip2 acct-hide";
       }
     }
     if (elChips.beat) {

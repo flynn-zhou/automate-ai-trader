@@ -420,6 +420,35 @@ class BoundaryExecutor:
     def __getattr__(self, name):
         return getattr(self._inner, name)
 
+    def __setattr__(self, name, value):
+        """属性写回**内层**执行器（2026-12-01 审查发现）。
+
+        ★ 这个代理原来只有 `__getattr__`，没有 `__setattr__`。于是
+          「代理套代理」时（订单网关包在边界外面，见 `main.py`），
+          `setattr(gateway, "pos_side", v)` 只会落在**代理对象**上：
+          真实执行器永远收不到，而读的时候经 `__getattr__` 又能读到 ——
+          看起来一切正常，直到某个直接读 `executor.<attr>` 的地方
+          拿到缺省值。
+
+          这类「写到一个层、读却穿过所有层」的组合缺陷不会有任何报错，
+          只会表现为「某个字段偶尔是旧的」。所以写必须一路走到底。
+
+        ★ 构造期的私有字段（`_inner` / `_boundary` / …）仍然写自己，
+          否则 `__init__` 会把它们写到执行器上去污染对方。
+        """
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+            return
+        target = object.__getattribute__(self, "_inner")
+        seen = set()
+        while True:
+            inner = getattr(target, "_inner", None)
+            if inner is None or id(target) in seen:
+                break
+            seen.add(id(target))
+            target = inner
+        setattr(target, name, value)
+
     @property
     def inner(self):
         return self._inner

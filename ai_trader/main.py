@@ -280,6 +280,29 @@ def kbar_lines_for(cfg):
     return _build
 
 
+def _describe_ex_chain(ex) -> tuple:
+    """沿 `_inner` 把出站链走一遍，返回 `(描述文本, 是否含生产边界)`。
+
+    ★ 为什么需要它（2026-12-01）：这个仓库有**两层**执行器代理 ——
+      生产边界（拦风险）和订单网关（留痕）。谁包谁、有没有被覆盖，
+      在代码里不显眼，而 2026-12-01 审查发现网关把边界**整个挤掉**过：
+      `OrderGateway(executor)` 用原始执行器重新赋值，边界代理就不在链上了。
+
+      这类错误没有任何运行时症状（下单照样成功），所以必须让它在**启动时
+      说出来**：一行日志告诉你链上有谁，一个布尔告诉你能不能就这么跑。
+    """
+    parts, seen, cur = [], set(), ex
+    has_boundary = False
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        name = type(cur).__name__
+        parts.append(name)
+        if "Boundary" in name:
+            has_boundary = True
+        cur = getattr(cur, "_inner", None)
+    return " → ".join(parts), has_boundary
+
+
 async def run(cfg, seconds: int = 0, with_web: bool = True,
               feed_only: bool = False) -> None:
     """主循环。
@@ -429,6 +452,8 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
         # 或永远不平仓。库里的 (thesis, bar_ts, kind) 还是动作幂等的键。
         pending_store = PendingThesisStore(base + "_pending.db")
         lines = kbar_lines_for(cfg)
+        #: 生产边界是否**本该**在出站链上。装配完成后据此断言（见挂载处）。
+        _boundary_expected = False
         if str(getattr(cfg.trading, "strategy", "")).lower() == "pending":
             logger.warning("挂单策略：%s（%s）",
                            "只出计划不挂单（dry-run）" if cfg.trading.pending_dry_run
@@ -462,14 +487,23 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
                 # 用户 2026-11-30 裁决：「单日亏损最大 60%」
                 # ★ 与 guard.py 的当日亏损闸取同一个数（policy 是唯一载体）
                 max_daily_loss_pct=_DAILY_PCT,
-                #: ★ 上限生效前必须先跑影子期：只记录不拦。
-                #:   观察 shadow_hits 合理后再改 False 强制生效。
-                shadow=True,
+                #: 用户 2026-12-01 裁决：「修好后直接启用」。
+                #:
+                #: ★ 之前是 `shadow=True`（只记录不拦）。改成强制是因为
+                #:   审查发现这条链路曾经**整段被挤掉**（网关用原始执行器
+                #:   覆盖了 `engine.ex`，边界代理被丢掉，见下面的挂载处）——
+                #:   一个从没真正接进链路的保护，再跑影子期也只是在观察
+                #:   「不存在的东西」。现在链路修好了，且装配链有启动断言，
+                #:   所以直接强制生效。
+                #:   两个上限都是用户自己裁决过的数（50× / 60%），
+                #:   不是代码替用户拍的。
+                shadow=False,
                 kill_path=default_kill_path(),
             ))
             logger.info("[边界] %s", boundary.describe())
             logger.info("[边界] 停手方法：创建 %s（内容写原因），"
                         "不需要重启、不需要连数据库", boundary.cfg.kill_path)
+            _boundary_expected = bool(boundary.cfg.active())
             engine = DecisionEngine(cfg, feed, executor, tdb, guard=guard,
                                     settings=settings, pending_store=pending_store,
                                     pending_lines=lines, pending_kbar=kbar_view,
@@ -486,7 +520,17 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
                                     pending_lines=lines, pending_kbar=kbar_view,
                                     pending_source=plan_source)
         engine.attach()
-        await engine.reconcile_live()
+        # ★★ `reconcile_live()` 被移到了账户/网关挂载**之后**（2026-12-01）。
+        #
+        #   原来它在这里（attach 之后、账户服务还不存在时）。后果：
+        #   接管路径会挂保护单（`_maintain_adopted_protection`），而那批单
+        #   既没有账本记录、也没有 order_ops 流水 —— 启动阶段是唯一
+        #   「一定会动账户」却完全不留痕的窗口。
+        #
+        #   移到挂载之后还有个更重要的理由：对账本来就应该**看得见账户**
+        #   （持仓/挂单的真实视图），而账户镜像要等 `AccountService.start()`。
+        #   先对账再启动账户，等于让对账靠现查 REST 重新形成一份看法 ——
+        #   正是 SPEC §4.1 那条铁律不许的事。
         # ★ BUS-A：把出站拦截链打出来。
         #
         # 为什么值得占一行启动日志：这套架构的核心主张是「拦截是有序的、
@@ -506,9 +550,15 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
     # 1x 趋势策略下名义额 = 权益，只要交易所杠杆 >= 1x 就不会出事，
     # 所以这个 bug 至今没暴露；但一旦把 trend_leverage 调到 2x/3x，
     # 实际杠杆就和配置不一致了——要么开仓被拒，要么风险敞口超出预期。
-    if cfg.trading.mode == "live" and hasattr(executor, "set_leverage"):
+    #
+    # ★ 2026-12-01 审查：这里原来写的是 `executor.set_leverage(...)` ——
+    #   直接握**原始执行器**，于是它永远绕过订单网关（账本里查不到这次
+    #   杠杆变更）**和**生产边界（改杠杆同样会改变风险）。而引擎其它地方
+    #   都走 `self.ex`。同一个东西两个变量名，只有一处会被包进去。
+    #   现在只认 `engine.ex`：它才是「系统对账户的唯一出口」。
+    if cfg.trading.mode == "live" and hasattr(engine.ex, "set_leverage"):
         try:
-            await executor.set_leverage(engine._plan_leverage())
+            await engine.ex.set_leverage(engine._plan_leverage())
         except Exception as e:
             # 设不上就大声记一笔，但不要因此拒绝启动：
             # 杠杆没设成不等于不能交易（1x 时尤其如此）。
@@ -578,24 +628,84 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
         #   ★ 只在账户服务活着时包：包了但账本写不进去，等于给自己加一层
         #     看不出收益的转发。account 为 None 时引擎拿到的还是原执行器，
         #     `engine.account is None` 也让它走原来的 REST 现查 —— 回退是完整的。
+        #   ★★★ 包的是 `engine.ex`，**不是** `executor`（2026-12-01 审查发现）。
+        #
+        #     原来写的是 `OrderGateway(executor, ...)` —— 而 `engine.ex` 在
+        #     `DecisionEngine.__init__` 里已经可能是 `BoundaryExecutor(executor)`
+        #     （生产边界启用时）。用原始 executor 重新赋值，等于把**边界代理
+        #     整个从链上摘掉**：KILL 文件、名义额上限、当日亏损闸全部失效，
+        #     而且是在 live + 账户服务起得来 这唯一真正会动真钱的组合下。
+        #
+        #     这个缺陷靠测试发现不了：纸面模式 `boundary=None`，`account=None`，
+        #     两条都要在才会暴露。所以除了改正，还加了启动断言（下面那段）——
+        #     以后再有类似的装配顺序变化，**启动就直接失败**，而不是静默丢保护。
         if account is not None and engine is not None and executor is not None:
             try:
-                engine.ex = OrderGateway(
-                    executor, account.store, on_event=account.dispatch,
-                    purpose_of=lambda cid, kw: provenance.guess_purpose(cid))
-                # `attach()` 在第 488 行就调过了（那时账户服务还不存在），
+                _before = engine.ex
+                gw = OrderGateway(
+                    _before, account.store, on_event=account.dispatch,
+                    purpose_of=lambda cid, kw: provenance.guess_purpose(cid),
+                    facts_provider=account.facts)
+                engine.ex = gw
+                # `attach()` 早就调过了（那时账户服务还不存在），
                 # 所以这里补挂。写在网关之后：决策第一次读账户视图时，
                 # 网关和镜像都已经是可用的，不存在「先读后挂」的窗口。
                 engine.account = account
-                logger.info("[账户] 订单网关已接管执行器：所有下单/撤单/改杠杆"
-                            "都会写入 order_ledger 与 order_ops")
+                account._gw_stats = gw.stats
+                # ★ 装配链断言：保护层必须还在链上。
+                _chain, _ok = _describe_ex_chain(engine.ex)
+                logger.info("[账户] 订单网关已接管执行器：%s", _chain)
+                logger.info("[账户] 所有下单/撤单/改杠杆都会写入"
+                            " order_ledger 与 order_ops")
+                if _boundary_expected and not _ok:
+                    # 边界本该在链上却找不到 —— 这是「保护被静默摘掉」的形状，
+                    # 必须让启动失败，而不是带着没有边界的引擎去交易。
+                    raise RuntimeError(
+                        "装配链里找不到生产边界（%s）—— 拒绝在无边界的情况下启动"
+                        % _chain)
             except Exception as e:
-                logger.error("[账户] 网关挂载失败（继续用原执行器）：%s", e)
+                logger.error("[账户] 网关挂载失败：%s", e)
+                raise
+        # ★ 首次对账放在**网关与账户都就绪之后**（2026-12-01 移动）。
+        #
+        #   改造前它在 `attach()` 之后、账户服务之前 —— 于是：
+        #     · 接管路径挂出的保护单没有账本记录、没有 order_ops 流水；
+        #     · 对账看不到账户镜像，只能现查 REST，等于让对账自己
+        #       又形成一份账户看法（违反 SPEC §4.1 的铁律）。
+        #   现在：网关在线 → 留痕完整；镜像在线 → 对账读的是唯一答案。
         threading.Thread(target=_start_flask,
                          args=(cfg, feed, store, engine, tdb, journal, guard,
                                settings, range_db, asyncio.get_event_loop()),
                          kwargs={"account": account},
                          daemon=True, name="flask").start()
+
+    # ★ 首次对账放在**网关与账户都就绪之后**（2026-12-01 移动）。
+    #
+    #   改造前它在 `attach()` 之后、账户服务之前 —— 于是：
+    #     · 接管路径挂出的保护单没有账本记录、没有 order_ops 流水；
+    #     · 对账看不到账户镜像，只能现查 REST，等于让对账自己
+    #       又形成一份账户看法（违反 SPEC §4.1 的铁律）。
+    #   现在：网关在线 → 留痕完整；镜像在线 → 对账读的是唯一答案。
+    #
+    #   ★★ 这一块必须在 `if with_web` **之外**（第一版移错了地方，
+    #     被 `tests/test_live_startup_e2e.py` 当场抓住）：
+    #     启动对账是交易链路的不变量，和「有没有开网页」毫无关系。
+    #     放进 with_web 里，`with_web=False` 启动就再也不会对账 ——
+    #     而那种场景恰恰最需要它（无人值守、没有界面可供发现异常）。
+    #     这类「把一个不变量挂到无关条件上」的错，读代码毫无违和感，
+    #     只有真跑一遍 with_web=False 才会暴露。
+    if engine is not None and not feed_only:
+        try:
+            await engine.reconcile_live()
+        except Exception as e:
+            # 对账失败不能让系统起不来（它自己有硬停逻辑兜底），
+            # 但必须吵：账实不符时静默启动比不启动更危险。
+            logger.error("[对账] 启动对账失败（继续运行，请人工核查）：%s",
+                         e, exc_info=True)
+            try:
+                tdb.log_risk("startup_reconcile_failed", str(e)[:200])
+            except Exception:
+                pass
 
     stop = asyncio.Event()
 

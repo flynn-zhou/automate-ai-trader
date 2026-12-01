@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import hashlib
+import inspect
 import logging
 import os
 import time
@@ -646,6 +647,36 @@ async def pending_own_fill_fee(ex, thesis_id) -> float:
         logger.warning("[挂单] %s 查开仓手续费失败：%s", thesis_id, e)
         return 0.0
     return fee
+
+
+def _accepts_kw(fn, name: str) -> bool:
+    """这个可调用对象接不接受关键字参数 `name`。
+
+    ★ 为什么需要它（2026-12-01）：账户网关给 `place_order` / `cancel_order`
+      增加了几个**声明性**参数（`thesis_id` / `reason` / `warrant`）——
+      一致性判定要靠它们知道「这笔动作属于哪条计划、为什么撤」。
+
+      但引擎面对的执行器不止一种：`LiveExecutor`（经网关）、`PaperExecutor`、
+      以及一大堆测试替身。硬传新参数会让后两类直接 `TypeError` ——
+      而它们本来就与「账户视角」无关。
+
+      ★ 为什么不是 `try/except TypeError`：那会把执行器内部的真实类型错误
+        也一起吞掉（本仓库为此吃过亏：防护只包了一半 try）。签名探测只回答
+        「这个名字在不在参数表里」，不碰执行逻辑，也不吞任何异常。
+    """
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind is inspect.Parameter.VAR_KEYWORD:
+            return True          # **kwargs：什么都接
+    return name in sig.parameters
+
+
+def _kw_if_accepted(fn, **candidates):
+    """只把执行器真正接受的声明性参数递过去。"""
+    return {k: v for k, v in candidates.items() if _accepts_kw(fn, k)}
 
 
 def _make_boundary_executor(executor, boundary, engine):
@@ -7318,7 +7349,10 @@ class DecisionEngine:
                     qo = await qfn(client_id=cid)
                 if qo is not None and not getattr(qo, "working", True):
                     continue                    # 已经成交/不在了
-                ok = await self.ex.cancel_order(client_id=cid)
+                ok = await self.ex.cancel_order(
+                    client_id=cid,
+                    **_kw_if_accepted(self.ex.cancel_order,
+                                      reason="leverage", warrant=warrant))
                 if ok:
                     n += 1
                     logger.info("[挂单] %s 已撤外来占位单 %s（为降杠杆腾保证金）",
@@ -7392,7 +7426,9 @@ class DecisionEngine:
                 if qo is not None and not getattr(qo, "working", True):
                     continue
                 ok = await self.ex.cancel_order(
-                    client_id=cid, order_id=str(getattr(o, "order_id", "") or ""))
+                    client_id=cid, order_id=str(getattr(o, "order_id", "") or ""),
+                    **_kw_if_accepted(self.ex.cancel_order,
+                                      reason="margin", warrant=warrant))
             except Exception as e:
                 logger.warning("[挂单] %s 撤外来挂单 %s 失败：%s", tid, cid, e)
                 failed += 1
@@ -7553,8 +7589,27 @@ class DecisionEngine:
         _stop_px = None if otype == "LIMIT" else float(intent.entry)
         order, err = await self.ex.place_order(
             api_side, qty, order_type=otype, price=intent.entry,
-            stop_price=_stop_px, client_id=intent.client_id)
+            stop_price=_stop_px, client_id=intent.client_id,
+            # ★ `thesis_id` 必须显式传（2026-12-01）：账户网关要靠它判
+            #   「同一计划是否已经有活单」。以前网关读一个从不被赋值的
+            #   `_thesis_hint`，于是账本的 thesis_id 列永远是空。
+            #   ★ 用签名探测递参：纸面执行器与测试替身没有这个概念，
+            #     硬传会 TypeError，而那与「账户视角」无关。
+            **_kw_if_accepted(self.ex.place_order, thesis_id=tid))
         if err:
+            # ★ 冲突拒绝与交易所失败必须分开记（用户 2026-12-01 要求
+            #   「矛盾的判断结果出来」）。两者处置完全不同：
+            #   交易所失败 → 退避重试有意义；
+            #   被自己的一致性校验拦下 → 重试只会得到同一个矛盾，
+            #   要去查「为什么意图和事实对不上」。
+            from ..account import consistency as _CN
+            if _CN.is_reject(err):
+                logger.error("[挂单] %s 被账户一致性校验拒绝：%s", tid, err)
+                self.db.log_risk("pending_place_conflict", "%s: %s" % (tid, err[:220]))
+                self._push("【矛盾】这笔开仓被一致性校验拦下",
+                           "%s\n%s" % (tid, err[:300]),
+                           key="pending_place_conflict", min_gap_s=3600)
+                return False, None, str(err)
             logger.error("[挂单] %s 下单失败：%s", tid, err)
             self.db.log_risk("pending_place_failed", "%s: %s" % (tid, err[:220]))
             self._push("【拒单】下单失败", "%s\n%s" % (tid, err[:300]),
@@ -7581,7 +7636,8 @@ class DecisionEngine:
         if fn is None:
             logger.warning("[挂单] %s 需要撤单，但执行器不支持撤单", tid)
             return
-        ok = await fn(client_id=cid)
+        ok = await fn(client_id=cid,
+                      **_kw_if_accepted(fn, reason="state"))
         if ok:
             logger.info("[挂单] %s 已撤单（%s）", tid, getattr(act, "reason", ""))
         else:

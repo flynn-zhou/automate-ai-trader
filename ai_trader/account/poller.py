@@ -76,11 +76,15 @@ class AccountPoller:
     def __init__(self, fetch: Callable[[], Any], mirror: AccountMirror,
                  interval_s: float = P.POLL_INTERVAL_S,
                  on_event: Optional[Callable[[EV.AccountEvent], None]] = None,
+                 on_poll_ok: Optional[Callable[[], None]] = None,
                  sleep: Optional[Callable[[float], Any]] = None) -> None:
         self._fetch = fetch
         self.mirror = mirror
         self._interval = float(interval_s)
         self._on_event = on_event
+        #: 每轮成功后的后置钩子（不变量扫描）。与 `on_event` 分开：
+        #: 那个是「这一轮产生了什么事件」，这个是「这一轮之后的全局自检」。
+        self._on_poll_ok = on_poll_ok
         self._sleep = sleep or asyncio.sleep
         self.task: Optional[asyncio.Task] = None
         self.rounds = 0
@@ -128,6 +132,14 @@ class AccountPoller:
         # 变化时推会让安静时段完全没有采样点。前端的处理是如实显示
         # 「采样点不足」而不是插值补点 —— 所以采样必须由这里真实地给。
         self.mirror.publish()
+        # ★ 每轮成功后做一次「账本 vs 交易所」不变量扫描（2026-12-01）。
+        #   放在 publish 之后：扫描要用刚刚生效的挂单视图，否则它比的是
+        #   上一轮的现实 —— 那会把「刚刚成交」误报成漂移。
+        if self._on_poll_ok is not None:
+            try:
+                self._on_poll_ok()
+            except Exception:
+                logger.debug("[账户] 轮询后置钩子失败", exc_info=True)
         return True
 
     # -------------------------------------------------------------- 分歧

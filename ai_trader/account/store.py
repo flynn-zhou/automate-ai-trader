@@ -23,6 +23,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from dataclasses import replace
 from typing import Any, Dict, List, Optional, Set
 
@@ -169,6 +170,79 @@ class AccountStore:
                 "SELECT client_id FROM order_ledger WHERE origin='SYSTEM'"
             ).fetchall()
         return {str(r[0]) for r in rows if r[0]}
+
+    def ledger_row(self, client_id: str) -> Dict[str, Any]:
+        """一张单的账本记录（没有则返回 `{}`，不抛）。
+
+        ★ 返回 `{}` 而不是 None：一致性判定里「账本里没有」是一个**正常分支**
+          （外来单/手单），调用方不该为它写 None 检查。
+        """
+        if not client_id:
+            return {}
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT client_id, origin, purpose, thesis_id, symbol, side,"
+                " otype, qty, price, stop_price, reduce_only, status,"
+                " created_ts, observed_ts, updated_ts"
+                " FROM order_ledger WHERE client_id=?", (str(client_id),)
+            ).fetchone()
+        if not r:
+            return {}
+        return {"client_id": r[0], "origin": r[1], "purpose": r[2],
+                "thesis_id": r[3], "symbol": r[4], "side": r[5],
+                "otype": r[6], "qty": float(r[7] or 0.0),
+                "price": float(r[8] or 0.0), "stop_price": float(r[9] or 0.0),
+                "reduce_only": bool(r[10]), "status": r[11],
+                "created_ts": int(r[12] or 0), "observed_ts": int(r[13] or 0),
+                "updated_ts": int(r[14] or 0)}
+
+    def ledger_view(self, limit: int = 500) -> Dict[str, Dict[str, Any]]:
+        """账本的轻量视图：`client_id -> {status, thesis_id, side, reduce_only, origin}`。
+
+        一致性判定只需要这几个字段，不必整行取（回写状态时也不该连带改别的）。
+
+        ★ `origin` 必须在里面（2026-12-01 自测抓到）：撤单红线要判
+          「这张单是不是我方的」——少了 origin，网关就会把我方单当成
+          人工单，于是**撤自己的单也会被凭证闸拦死**。那种误拦比漏拦更糟：
+          撤不掉就腾不出保证金、也平不掉仓。
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT client_id, status, thesis_id, side, reduce_only, origin"
+                " FROM order_ledger ORDER BY updated_ts DESC LIMIT ?",
+                (int(limit),)).fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            out[str(r[0])] = {"status": str(r[1] or ""),
+                              "thesis_id": str(r[2] or ""),
+                              "side": str(r[3] or ""),
+                              "reduce_only": bool(r[4]),
+                              "origin": str(r[5] or "")}
+        return out
+
+    def ledger_set_status(self, client_id: str, status: str, *,
+                          ts: int = 0) -> bool:
+        """只改状态的窄口子（成交/撤单/过期回写用）。
+
+        ★ 为什么单开一个方法而不是复用 `ledger_upsert`：
+          upsert 会把 qty/price 等字段一起覆盖。成交回写只带一个状态，
+          若走 upsert，那些没传的字段会被写成 0/空 —— 账本里的
+          「这张单多大、什么价」就被一次状态更新抹掉了。
+
+        ★ 只对**已存在的行**生效（UPDATE 不插入）：账本里没有的 id
+          （外来单/手单）不该因为我们观察到一个成交就凭空建一条 SYSTEM 行。
+          归属是「我记不记得自己发过」，不是「我见过它成交」。
+        """
+        if not client_id or not status:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE order_ledger SET status=?, updated_ts=?"
+                " WHERE client_id=?",
+                (str(status), int(ts or 0) or int(time.time() * 1000),
+                 str(client_id)))
+            self._conn.commit()
+            return int(cur.rowcount or 0) > 0
 
     def ledger_upsert(self, client_id: str, *, origin: str = "SYSTEM",
                       purpose: str = "", thesis_id: str = "", symbol: str = "",

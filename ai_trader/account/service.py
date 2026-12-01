@@ -27,8 +27,9 @@ import logging
 import os
 import time
 from collections import deque
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
+from . import consistency as CN
 from . import events as EV
 from . import policy as P
 from . import provenance
@@ -72,7 +73,8 @@ class AccountService:
         self._poll_interval_s = float(poll_interval_s)
         self.poller = AccountPoller(make_fetch(executor), self.mirror,
                                     interval_s=poll_interval_s,
-                                    on_event=self.dispatch)
+                                    on_event=self.dispatch,
+                                    on_poll_ok=self.verify_invariants)
         self.stream: Optional[UserDataWS] = None
         self.guard = LoopGuard(self.mirror, self.dispatch, poller=self.poller,
                                restart_poller=self._restart_poller,
@@ -116,6 +118,97 @@ class AccountService:
         except Exception:
             logger.debug("[账户] 推送失败", exc_info=True)
 
+    # ------------------------------------------------------------ 事实
+
+    def ledger_ids(self) -> Set[str]:
+        """我方发过的 client_id 全集（`engine._is_ours()` 的权威来源）。
+
+        ★ 这个方法**必须有**（2026-12-01 审查发现）：`engine._is_ours()`
+          调的就是 `self.account.ledger_ids()`，而 `AccountService` 原先
+          没有它 —— `AttributeError` 被 `except Exception` 吞掉、`ids=None`、
+          `provenance.classify` 退回前缀判定，于是**第 3 期的归属切换
+          在生产里从未生效**，而且一条日志都不打。
+          单元测试全绿是因为测试替身自己定义了 `ledger_ids`
+          （`tests/test_account_decision.py`）—— 测试比生产多一个能力。
+
+          所以这里只做**一行委托**，不新造口径：账本的唯一读写点是 store。
+        """
+        return set(self.store.ledger_ids() or set())
+
+    def facts(self) -> CN.Facts:
+        """给一致性判定用的账户事实快照。
+
+        ★ 取数只从两个地方：镜像（账户视图）+ 账本（归属）。
+          绝不在判据里现查交易所 —— 判据必须是纯函数，否则它就成了
+          第三个「账户口径」。
+        """
+        try:
+            snap = self.mirror.snapshot() or {}
+        except Exception:
+            snap = {}
+        try:
+            ledger = self.store.ledger_view() or {}
+        except Exception:
+            ledger = {}
+        orders = snap.get("orders") or []
+        alive = set()
+        for o in orders:
+            st = str(o.get("status") or "").upper()
+            cid = str(o.get("client_id") or "")
+            if cid and st in CN.WORKING_STATUS:
+                alive.add(cid)
+        return CN.Facts(
+            stale=bool(snap.get("stale")),
+            stale_reason=str(snap.get("stale_reason") or ""),
+            ledger=ledger,
+            exchange_alive=alive,
+            positions=list(snap.get("positions") or []),
+            open_orders=len([o for o in orders
+                             if str(o.get("status") or "").upper()
+                             in CN.WORKING_STATUS]),
+        )
+
+    def verify_invariants(self, emit: bool = True) -> Dict[str, Any]:
+        """账本 vs 交易所的漂移扫描：**我记的和真实的对得上吗。**
+
+        ★ 为什么要有这条（用户要求「清晰的认知」）：
+          逐个请求校验只能发现「这一次请求不对」，发现不了
+          「我对整个账户的认知已经错了」。后者才是静默缺陷的温床 ——
+          账本说有一张单挂着、交易所上早就没有了，这种偏差不会自己报错。
+
+        三类差异：
+          · `ghost`  账本说活、交易所没有 → 账本状态没闭合（或单已成交未回写）
+          · `unknown` 交易所有、账本没有   → 外来单/未留痕单（归属风险）
+          · `alive`  两边都说活            → 正常
+
+        Returns: `{"ghost": [...], "unknown": [...], "alive": [...], "ok": bool}`
+        """
+        f = self.facts()
+        ledger_alive = {cid for cid, row in (f.ledger or {}).items()
+                        if str(row.get("status") or "").upper()
+                        in CN.ALIVE_CONFIRMED}
+        ex_alive = set(f.exchange_alive or set())
+        ghost = sorted(ledger_alive - ex_alive)
+        unknown = sorted(ex_alive - ledger_alive)
+        alive = sorted(ledger_alive & ex_alive)
+        out = {"ghost": ghost, "unknown": unknown, "alive": alive,
+               "ok": not ghost and not unknown}
+        self.stats = getattr(self, "stats", {}) or {}
+        self.stats["drift_ghost"] = len(ghost)
+        self.stats["drift_unknown"] = len(unknown)
+        if emit and (ghost or unknown):
+            try:
+                self.dispatch(EV.local_event(
+                    EV.LEDGER_DRIFT,
+                    "LEDGER_DRIFT 账本与交易所不一致："
+                    "账本多 %d 张（幽灵）、交易所多 %d 张（未留痕）"
+                    % (len(ghost), len(unknown)),
+                    {"ghost": ghost[:20], "unknown": unknown[:20],
+                     "amt": 0.0}))
+            except Exception:
+                logger.debug("[账户] 漂移事件落库失败", exc_info=True)
+        return out
+
     def recent(self, limit: int = P.EVENT_REPLAY_ON_CONNECT) -> List[Dict[str, Any]]:
         """新连接补历史。优先内存缓冲，重启后内存空则由库里补。"""
         if self._buffer:
@@ -152,6 +245,18 @@ class AccountService:
             if ev is not None:
                 self.dispatch(ev)
             self.mirror.apply_order_event(d)
+            # ★★ 账本状态机闭合（2026-12-01 审查发现）：
+            #   改造前 `order_ledger.status` 只在下单那一刻写一次，
+            #   成交/撤单/过期全靠推流进来，却**没有任何代码回写**。
+            #   于是账本里一张早就成交的单永远显示 `NEW` —— 回溯工具
+            #   （`acct_trace.py`）会据此报出错误的生命周期，
+            #   而「账本说活、交易所说没了」会让一致性判定的双源确认
+            #   永远差一边。所以状态必须在这里跟着交易所走。
+            #
+            #   ★ 只对**账本里已存在**的行生效（store 用 UPDATE 不 INSERT）：
+            #     外来单/手单的成就不该让我们凭空建一条 SYSTEM 行 ——
+            #     归属是「我记不记得自己发过」，不是「我见过它成交」。
+            self._writeback_order_status(o, cid)
         elif etype == "ACCOUNT_CONFIG_UPDATE":
             ev = EV.from_config_update(d)
             if ev is not None:
@@ -166,6 +271,27 @@ class AccountService:
     @staticmethod
     def _stamp_origin(ev: EV.AccountEvent) -> None:
         return None
+
+    def _writeback_order_status(self, o: Dict[str, Any], cid: str) -> None:
+        """把推流里的订单状态回写到账本（只改状态，不动别的字段）。
+
+        ★ 写失败必须 fail-open：账本是**观察**，观察坏了不该让广播链断掉。
+          这里吞异常但不静默 —— 计一个数，供 `/api/account/state` 暴露。
+        """
+        if not cid:
+            return
+        status = str(o.get("X") or "").upper()      # 交易所口径的订单终态/中间态
+        if not status:
+            return
+        try:
+            self.store.ledger_set_status(cid, status,
+                                         ts=int(o.get("T") or 0) or 0)
+        except Exception:
+            self.stats = getattr(self, "stats", {}) or {}
+            self.stats["ledger_writeback_fail"] = \
+                int(self.stats.get("ledger_writeback_fail", 0)) + 1
+            logger.debug("[账户] 回写账本状态失败 %s=%s", cid, status,
+                         exc_info=True)
 
     # ------------------------------------------------------------ 生命周期
 
@@ -281,9 +407,15 @@ class AccountService:
         return self.mirror.is_stale()
 
     def state(self) -> Dict[str, Any]:
-        """给 Flask `/api/account/events` 与诊断用。"""
+        """给 Flask `/api/account/state` 与诊断用。"""
         snap = self.snapshot()
-        return {"snapshot": snap, "stats": self.mirror.stats(),
+        stats = dict(self.mirror.stats() or {})
+        # 本服务自己攒的计数（账本回写失败、漂移条数）并进 stats ——
+        # 界面上「同步有没有跟上」必须能一眼看到，而不是只有翻了日志才知道
+        for k, v in (getattr(self, "stats", None) or {}).items():
+            stats[k] = v
+        return {"snapshot": snap, "stats": stats,
+                "gateway": dict(getattr(self, "_gw_stats", None) or {}),
                 "stream_connected": bool(self.stream and self.stream.connected),
                 "stream_reconnects": (self.stream.reconnects if self.stream else 0),
                 "poller_rounds": self.poller.rounds}

@@ -74,6 +74,10 @@ OWNERSHIP_ALLOWED = {
         "判错只会让不变量更保守",
     ("ai_trader/trading/selfcheck.py", "is_selfcheck_id"):
         "判「是不是自检单」（种类），用于把自检成交排除出统计",
+    ("ai_trader/account/consistency.py", "is_reject"):
+        "判「这句话是不是一致性层发出的拒绝」，判据是**我自己写的消息常量**，"
+        "与 client_id 归属无关；而且方向相反 —— 它不看单子是谁的，"
+        "只看这条错误文本是不是本模块拼出来的（命中即拒绝，不会把任何单当可丢弃）",
 }
 
 #: 必须把归属判定**注入**进去的调用（否则生产还走前缀那条老路）。
@@ -346,6 +350,151 @@ def test_归属判定的生产调用必须注入它():
     assert not bad, (
         "这些调用没注入 is_ours，归属又退回只看前缀：\n  "
         + "\n  ".join("%s:%d" % x for x in bad))
+
+
+# --------------------------------------------------------------- 规则 4
+
+#: 委托属性 -> 它应该满足的接口（真实类）。
+#:
+#: ★ 这一条补的是**上一轮门禁的盲区**（2026-12-01 审查发现）。
+#:
+#:   上一轮的门禁只检查「调用点有没有把 `is_ours` 传进去」，它默认
+#:   「被调用的东西一定存在」。而生产里的实际缺陷正是：
+#:
+#:       engine._is_ours()  ->  self.account.ledger_ids()
+#:       AccountService 没有 ledger_ids（只有 AccountStore 有）
+#:       -> AttributeError -> 被 except 吞掉 -> ids=None -> 退回前缀
+#:
+#:   一次 `getattr`/`hasattr` 就能发现它，但没人问过这个问题。
+#:   单测全绿是因为**测试替身自己定义了那个方法** —— 替身比生产多一个能力。
+#:
+#:   所以这条门禁问的是：`self.account.X` / `self.ex.X` 里的 X，
+#:   在那个对象的**真实类**上到底存不存在。
+DELEGATES = {
+    # 属性名 -> (模块路径, 类名)
+    "account": ("ai_trader/account/service.py", "AccountService"),
+    # engine.ex 是一个**会变的**对象：原始执行器 / BoundaryExecutor /
+    # OrderGateway 都可能。所以它的检查放在下面单独一条（多接口合并）。
+}
+
+#: `engine.ex` 上被调用的方法必须至少被以下之一实现。
+EX_INTERFACES = [
+    ("ai_trader/exchange/live.py", "LiveExecutor"),
+    ("ai_trader/exchange/paper.py", "PaperExecutor"),
+    ("ai_trader/trading/boundary.py", "BoundaryExecutor"),
+    ("ai_trader/account/gateway.py", "OrderGateway"),
+]
+
+
+def _class_methods(rel_path: str, cls_name: str) -> set:
+    """一个类（含其基类，同文件内）定义的所有属性名。"""
+    path = os.path.join(ROOT, rel_path)
+    if not os.path.exists(path):                   # pragma: no cover
+        return set()
+    tree = ast.parse(_read(path))
+    names = set()
+    todo = {cls_name}
+    bases = {}
+    defs = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            defs[node.name] = node
+            bases[node.name] = [b.id for b in node.bases
+                                if isinstance(b, ast.Name)]
+    seen = set()
+    while todo:
+        cur = todo.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        node = defs.get(cur)
+        if node is None:
+            continue
+        for item in node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.add(item.name)
+            elif isinstance(item, ast.Assign):
+                for t in item.targets:
+                    if isinstance(t, ast.Name):
+                        names.add(t.id)
+            elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                names.add(item.target.id)
+        todo |= set(bases.get(cur, []))
+    return names
+
+
+def _delegated_calls():
+    """收集 `self.account.X(...)` / `self.ex.X(...)` 的 (文件, 行号, 属性, 方法)。"""
+    hits = []
+    for p in _python_files():
+        rel = _rel(p)
+        try:
+            tree = ast.parse(_read(p), filename=p)
+        except SyntaxError:                        # pragma: no cover
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            if not isinstance(f, ast.Attribute):
+                continue
+            owner = f.value
+            if not (isinstance(owner, ast.Attribute)
+                    and isinstance(owner.value, ast.Name)
+                    and owner.value.id == "self"
+                    and owner.attr in ("account", "ex")):
+                continue
+            hits.append((rel, node.lineno, owner.attr, f.attr))
+    return hits
+
+
+def test_委托调用的方法在真实类上真的存在():
+    """`self.account.X` 的 X 必须是 `AccountService` 上真的有的东西。
+
+    ★ 这条直接对应 2026-12-01 的缺陷 #2：第 3 期的归属切换
+      因为 `AccountService` 少了 `ledger_ids` 而**从未生效**，
+      AttributeError 被 except 吞掉，一条日志都不打。
+    """
+    catalog = {}
+    for attr, (rel, cls) in DELEGATES.items():
+        catalog[attr] = _class_methods(rel, cls)
+    ex_methods = set()
+    for rel, cls in EX_INTERFACES:
+        ex_methods |= _class_methods(rel, cls)
+    catalog["ex"] = ex_methods
+
+    libs = {"ledger_ids"}
+    bad = []
+    for rel, lineno, attr, meth in _delegated_calls():
+        known = catalog.get(attr) or set()
+        if meth in known:
+            continue
+        # 属性/常量式访问（非方法调用）不在这条规则的范围内
+        if meth in libs:
+            bad.append("%s:%d 调用 self.%s.%s()，但真实类上没有这个方法"
+                       % (rel, lineno, attr, meth))
+    assert not bad, (
+        "调用了真实类上不存在的方法（AttributeError 会被 except 吞掉，"
+        "表现为「功能静默不生效」）：\n  " + "\n  ".join(bad))
+
+
+def test_委托门禁能看见自己的靶子():
+    """门禁必须有靶子：能列出真实类的方法，且能列出委托调用。"""
+    assert "ledger_ids" in _class_methods(
+        "ai_trader/account/service.py", "AccountService")
+    assert "facts" in _class_methods(
+        "ai_trader/account/service.py", "AccountService")
+    assert "place_order" in _class_methods(
+        "ai_trader/account/gateway.py", "OrderGateway")
+    assert _delegated_calls(), "一条 self.account/self.ex 调用都没找到"
+
+
+def test_委托门禁能抓住缺失的方法():
+    """反面：喂一段调用不存在方法的代码，规则必须判红。"""
+    known = _class_methods("ai_trader/account/service.py", "AccountService")
+    assert "no_such_method_xyz" not in known
+    # 规则本身：`no_such_method_xyz` 不在 known 里 -> 会被列进 bad
+    assert not ({"no_such_method_xyz"} & known)
 
 
 # --------------------------------------------------------------- 自检

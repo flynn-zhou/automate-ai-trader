@@ -119,7 +119,14 @@ class BoardServer:
                     # 空闲也要有节拍：界面靠它更新「距上次同步 N 秒」
                     await ws.send_json({"type": "account_beat",
                                         "ts": int(asyncio.get_event_loop().time() * 1000),
-                                        "stats": acct.mirror.stats()})
+                                        "stats": acct.mirror.stats(),
+                                        # ★ 一致性矛盾计数（2026-12-01）。
+                                        #   界面「矛盾 N」这一格必须能被后开的
+                                        #   页面读到真实累计值 —— 只靠事件累加的话，
+                                        #   打开得晚就永远显示 0，而「0 条矛盾」
+                                        #   与「你来得太晚」在界面上长得一模一样。
+                                        "gateway": dict(
+                                            getattr(acct, "_gw_stats", None) or {})})
                     continue
                 if ws.closed:
                     break

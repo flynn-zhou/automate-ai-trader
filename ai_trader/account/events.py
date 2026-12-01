@@ -44,10 +44,17 @@ POLL_STALE = "POLL_STALE"
 LOOP_DIED = "LOOP_DIED"
 LOOP_SILENT = "LOOP_SILENT"
 ACCOUNT_DIVERGENCE = "ACCOUNT_DIVERGENCE"
+#: 一致性矛盾：系统请求的操作与账户事实对不上（撤一张不存在的单、
+#: 同一计划重复挂单……）。单独一个 kind，不并进上面任何一个 ——
+#: 「我们和现实不一致」与「循环死了」是两种病，处置完全不同。
+ORDER_CONFLICT = "ORDER_CONFLICT"
+#: 账本与交易所的漂移（周期性不变量扫描的结论）
+LEDGER_DRIFT = "LEDGER_DRIFT"
 
 #: 会造成真实资金变化、必须在视觉上显著的 kind
 RISK_KINDS = frozenset({MARGIN_CALL, STREAM_GAP, POLL_STALE, LOOP_DIED,
-                        LOOP_SILENT, ACCOUNT_DIVERGENCE})
+                        LOOP_SILENT, ACCOUNT_DIVERGENCE, ORDER_CONFLICT,
+                        LEDGER_DRIFT})
 
 
 @dataclass(frozen=True)

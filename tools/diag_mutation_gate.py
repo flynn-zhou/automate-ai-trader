@@ -186,11 +186,12 @@ MUTATIONS = [
         "ai_trader/account/gateway.py",
         "        self._ledger(cid, provenance.SYSTEM, purpose, sym, side, order_type,\n"
         "                     float(qty or 0), price, stop_price, bool(reduce_only),\n"
-        "                     status=\"SENDING\")\n",
+        "                     status=\"SENDING\", thesis_id=tid)\n",
         "",
         "进程崩在 HTTP 请求中间时账本里一条痕迹都没有 ——"
-        "而那张单**已经挂在交易所上了**，正是最需要知道它存在的时候",
-        "tests/test_account_gateway.py",
+        "而那张单**已经挂在交易所上了**，正是最需要知道它存在的时候。"
+        "（2026-12-01 网关重构后这条变异的锚点变了：现在预写行带 thesis_id）",
+        "tests/test_account_gateway_wiring.py",
     ),
     (
         "账户_轮询超时用巡检节拍算_每轮正常轮询都误报",
@@ -487,6 +488,183 @@ MUTATIONS = [
         "「改成跟反包K一致的倍数」，派生关系一旦断掉，这个数就重新"
         "变成没人验算的孤立数字",
         "tests/test_boundary_wiring.py",
+    ),
+    # ---------------- 2026-12-01 账户模块接入审查 ----------------
+    (
+        "装配_网关包原始执行器_把生产边界挤掉",
+        "ai_trader/main.py",
+        "                _before = engine.ex\n",
+        "                _before = executor\n",
+        "网关用**原始执行器**而不是 `engine.ex` 重新赋值 → 生产边界代理"
+        "整个从链上消失：KILL 文件、名义额上限、当日亏损闸全部失效。"
+        "而且只在 live + 账户服务起得来这一个组合下发生（测试默认纸面、"
+        "account=None），所以单测永远绿。用户原话："
+        "「系统要增删改查单子必须走账户模块」",
+        "tests/test_account_gateway_wiring.py",
+    ),
+    (
+        "装配_边界代理只读不写_属性落在代理上",
+        "ai_trader/trading/boundary.py",
+        "        target = object.__getattribute__(self, \"_inner\")\n"
+        "        seen = set()\n",
+        "        object.__setattr__(self, name, value)\n"
+        "        return\n"
+        "        target = object.__getattribute__(self, \"_inner\")\n"
+        "        seen = set()\n",
+        "代理套代理时属性只写在**代理对象**上 → 真实执行器收不到，"
+        "而读的时候经 __getattr__ 又读得到：写一份、读穿全层，"
+        "表现为「某个字段偶尔是旧的」，永远不报错",
+        "tests/test_account_gateway_wiring.py",
+    ),
+    (
+        "归属_服务少一个ledger_ids_切换静默失效",
+        "ai_trader/account/service.py",
+        "    def ledger_ids(self) -> Set[str]:\n",
+        "    def _ledger_ids_renamed(self) -> Set[str]:\n",
+        "`AccountService` 少一个 `ledger_ids` → `engine._is_ours()` 抛 "
+        "AttributeError 被 except 吞掉 → ids=None → 退回 AI- 前缀。"
+        "第 3 期的归属切换**从未生效**且一条日志都不打。"
+        "单测绿是因为替身自己定义了这个方法（测试比生产多一个能力）",
+        "tests/test_account_single_source.py",
+    ),
+    (
+        "账本_成交不回写状态_单子永远NEW",
+        "ai_trader/account/service.py",
+        "            self._writeback_order_status(o, cid)\n",
+        "            pass\n",
+        "推流收到成交/撤单却不回写账本状态 → 账本里一张早就成交的单"
+        "永远显示 NEW，回溯工具据此报出错误生命周期；"
+        "而「账本说活、交易所说没了」会让一致性判定的双源确认永远差一边",
+        "tests/test_account_gateway_wiring.py",
+    ),
+    (
+        "账本_回写用upsert_抹掉订单参数",
+        "ai_trader/account/store.py",
+        "                \"UPDATE order_ledger SET status=?, updated_ts=?\"\n",
+        "                \"UPDATE order_ledger SET status=?, updated_ts=?, qty=0, price=0\"\n",
+        "状态回写顺手把 qty/price 也写掉 → 账本里的「这张单多大、什么价」"
+        "被一次状态更新抹平。回写只该改状态",
+        "tests/test_account_gateway_wiring.py",
+    ),
+    (
+        "矛盾_重复下单不拦_同一条计划挂两张",
+        "ai_trader/account/consistency.py",
+        "        if confirmed:\n",
+        "        if False:\n",
+        "同一个 thesis 已有活单（且交易所确认）仍放行 → 同一条计划"
+        "挂两张单，各占一份保证金、各自触发。用户原话："
+        "「已经挂了一单，再审挂一单之类的」",
+        "tests/test_account_consistency.py",
+    ),
+    (
+        "矛盾_只有账本说活就拦_一次漂移永久不成交",
+        "ai_trader/account/consistency.py",
+        "    if cid and facts.ledger_confirmed_alive(cid) and cid in (facts.exchange_alive or set()):\n",
+        "    if cid and facts.ledger_confirmed_alive(cid):\n",
+        "★ 反过来错：把「只有账本说活」也当成重复证据 → 成交后账本没回写"
+        "状态（漂移）会让策略**永远开不出仓**。用户接受方案时特别提醒："
+        "「这里容易出 bug，导致下单不成交！」"
+        "误拦的代价是策略失去成交，且没有任何告警能说清",
+        "tests/test_account_consistency.py",
+    ),
+    (
+        "矛盾_SENDING当重复证据_一次超时变永久不成交",
+        "ai_trader/account/consistency.py",
+        "ALIVE_CONFIRMED = frozenset({\"NEW\", \"PARTIALLY_FILLED\", \"SENT\"})\n",
+        "ALIVE_CONFIRMED = frozenset({\"NEW\", \"PARTIALLY_FILLED\", \"SENT\", \"SENDING\"})\n",
+        "把 SENDING（写好了账本但不知道交易所收没收到）当成重复证据 → "
+        "一次网络超时后的重试被自己永久拦住。"
+        "「一次抖动变成永久不成交」比多挂一张单糟得多",
+        "tests/test_account_consistency.py",
+    ),
+    (
+        "矛盾_视图陈旧照样开仓_陈旧当正常",
+        "ai_trader/account/consistency.py",
+        "    # ---- 4. 视图陈旧：**已知的坏状态**，增风险一律拦\n"
+        "    if facts.stale:\n",
+        "    # ---- 4. 视图陈旧：**已知的坏状态**，增风险一律拦\n"
+        "    if False:\n",
+        "账户视图陈旧（已知的坏状态）时仍然允许增加风险 → "
+        "拿一份可能是几分钟前的持仓/挂单去开新仓，"
+        "而开仓前所有保证金与单仓判定都基于陈旧事实",
+        "tests/test_account_consistency.py",
+    ),
+    (
+        "矛盾_陈旧时平仓也被拦_平不掉仓是无限风险",
+        "ai_trader/account/consistency.py",
+        "    if reduce_only or stop_price > 0:\n",
+        "    if False:\n",
+        "把减风险单也纳入一致性判定 → 视图陈旧时**平不掉仓**。"
+        "平仓是无限风险，任何「为了安全而拦平仓」的设计都是反的；"
+        "INV-3 的不对称必须硬到底",
+        "tests/test_account_consistency.py",
+    ),
+    (
+        "矛盾_撤人工单不校验凭证_红线后门",
+        "ai_trader/account/consistency.py",
+        "    if is_ours is False:\n",
+        "    if False:\n",
+        "网关层不校验「撤人工单必须带已授权凭证」→ 09:00 事故的"
+        "红线只剩引擎里那两个调用点自律，第三个调用点会静默绕过"
+        "（SPEC §5.7 要求网关层拦）",
+        "tests/test_account_consistency.py",
+    ),
+    (
+        "矛盾_撤单结论不区分_两种事实一句话",
+        "ai_trader/account/gateway.py",
+        "        if v.code == CN.NO_SUCH_ORDER:\n",
+        "        if False:\n",
+        "「本来就不在挂单簿」与「本次撤掉了」用同一句话 → "
+        "系统对现实的认知错了，日志却说一切正常。"
+        "用户点名的那种矛盾必须能被读出来",
+        "tests/test_account_gateway_wiring.py",
+    ),
+    (
+        "矛盾_判定器抛异常就拦_判据坏了不许停摆",
+        "ai_trader/account/gateway.py",
+        "        except Exception:\n"
+        "            self.stats[\"judge_fail\"] = int(self.stats.get(\"judge_fail\", 0)) + 1\n",
+        "        except Exception:\n"
+        "            self.stats[\"judge_fail\"] = int(self.stats.get(\"judge_fail\", 0)) + 1\n"
+        "            return CN.Verdict(CN.BAD_ARGS, CN.BLOCK, \"judge broke\")\n",
+        "判定器自己抛异常时拒绝下单 → 一次判据 bug 就让整个系统停止成交，"
+        "而且看起来像「交易所在拒单」。不对称 3：判据坏了必须放行"
+        "（用户原话：「这里容易出 bug，导致下单不成交」）",
+        "tests/test_account_gateway_wiring.py",
+    ),
+    (
+        "启动_对账挂到web开关上_无人值守不对账",
+        "ai_trader/main.py",
+        "    if engine is not None and not feed_only:\n"
+        "        try:\n"
+        "            await engine.reconcile_live()\n",
+        "    if engine is not None and not feed_only and with_web:\n"
+        "        try:\n"
+        "            await engine.reconcile_live()\n",
+        "★ 第一版真实犯过：把启动对账移进了 `if with_web` 里 → "
+        "`with_web=False` 启动（无人值守、没有界面可比对）时**再也不对账**。"
+        "把一个不变量挂到无关条件上，读代码毫无违和感",
+        "tests/test_live_startup_e2e.py",
+    ),
+    (
+        "启动_改杠杆握原始执行器_绕过网关与边界",
+        "ai_trader/main.py",
+        "            await engine.ex.set_leverage(engine._plan_leverage())\n",
+        "            await executor.set_leverage(engine._plan_leverage())\n",
+        "改杠杆用**原始 executor** → 永远绕过订单网关（账本查不到这次变更）"
+        "和生产边界（改杠杆同样改变风险），而引擎别处都走 self.ex。"
+        "同一个东西两个变量名，只有一处会被包进去",
+        "tests/test_wiring.py",
+    ),
+    (
+        "矛盾_账本视图漏origin_把我方单当人工单",
+        "ai_trader/account/store.py",
+        "                \"SELECT client_id, status, thesis_id, side, reduce_only, origin\"\n",
+        "                \"SELECT client_id, status, thesis_id, side, reduce_only, client_id\"\n",
+        "账本视图不取 origin → 网关把我方单判成人工单 → "
+        "**撤自己的单也被凭证闸拦死**：撤不掉就腾不出保证金、平不掉仓。"
+        "这类误拦比漏拦更糟（自测当场抓到过）",
+        "tests/test_account_gateway_wiring.py",
     ),
 ]
 

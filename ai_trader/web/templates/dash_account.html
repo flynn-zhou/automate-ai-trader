@@ -42,6 +42,11 @@
     <span class="chip2 acct-hide" id="acct-chip-stream">推流降级</span>
     <span class="chip2 acct-hide" id="acct-chip-gap">GAP 0</span>
     <span class="chip2" id="acct-chip-beat">心跳 --</span>
+    {# 一致性矛盾：系统请求的操作与账户事实对不上。
+       单独一个 chip、单独的计数 —— 它既不是「连接坏了」也不是「数据旧了」，
+       而是「我们对账户的认知和现实不一致」。混进任何一个已有 chip 都会
+       让它的含义变糊，而这类问题的处置恰好完全不同。 #}
+    <span class="chip2 acct-hide" id="acct-chip-conflict" title="系统请求与账户事实矛盾的次数（一致性校验）">矛盾 0</span>
   </div>
 
   <div id="acct-meta">

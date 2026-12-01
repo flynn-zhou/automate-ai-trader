@@ -43,14 +43,26 @@ def test_set_leverage_exists_and_is_async():
 
 
 def test_leverage_call_is_fault_tolerant():
-    """设不上杠杆不应导致启动失败（1x 时交易所杠杆无所谓）。"""
+    """设不上杠杆不应导致启动失败（1x 时交易所杠杆无所谓）。
+
+    ★ 2026-12-01 改：调用点从 `executor.set_leverage` 变成
+      `engine.ex.set_leverage`。这不是改测试去迁就代码 —— 反过来：
+      旧写法握的是**原始执行器**，于是改杠杆永远绕过订单网关（账本里
+      查不到）和生产边界（改杠杆同样改变风险），而引擎别处都走 `self.ex`。
+      同一个东西两个变量名，只有一处会被包进去。
+
+      所以这条测试现在钉**两个**事实：容错还在，且必须走唯一出口。
+    """
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     src = open(os.path.join(root, "ai_trader", "main.py"), encoding="utf-8").read()
-    idx = src.find("await executor.set_leverage")
-    assert idx > 0
+    idx = src.find("await engine.ex.set_leverage")
+    assert idx > 0, "改杠杆没走 engine.ex —— 会绕过网关与生产边界"
     # 前后应有 try/except
-    assert "try:" in src[max(0, idx - 300):idx], "调用没有包 try"
+    assert "try:" in src[max(0, idx - 400):idx], "调用没有包 try"
     assert "except" in src[idx:idx + 400], "调用没有兜底 except"
+    # 反面：不许再出现直接握原始执行器的写法
+    assert "await executor.set_leverage" not in src, (
+        "又出现直接用原始 executor 改杠杆 —— 那条路径不留痕、不过边界")
 
 
 def test_clock_offset_check_exists():

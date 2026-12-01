@@ -232,6 +232,27 @@ MUTATIONS = [
         "tests/test_account_mirror.py",
     ),
     (
+        "归属_成交归因不注入账本_退回只看前缀",
+        "ai_trader/trading/engine.py",
+        "        return classify_delta(fills, delta, is_ours=self._is_ours)\n",
+        "        return classify_delta(fills, delta)\n",
+        "对账硬停的归因退回「看名字」—— 网关给我们的单起了别的名字时，"
+        "真漏账会被判成人工单而不硬停（敞口还在，没人知道）",
+        "tests/test_account_single_source.py",
+    ),
+    (
+        "归属_对账认领不注入账本_退回只看前缀",
+        "ai_trader/trading/engine.py",
+        "            own, foreign = split_own_orders(res.get(\"adopted\") or (),\n"
+        "                                            AI_CLIENT_PREFIX,\n"
+        "                                            is_ours=self._is_ours)\n",
+        "            own, foreign = split_own_orders(res.get(\"adopted\") or (),\n"
+        "                                            AI_CLIENT_PREFIX)\n",
+        "补单认领退回只看前缀 —— 账本里有、名字不带 AI- 的我方单"
+        "会被当成外来单「只统计不认领」，从此不参与生命周期管理",
+        "tests/test_account_single_source.py",
+    ),
+    (
         "压制_只跳过挂单不丢弃整批",
         "ai_trader/trading/engine.py",
         '                        "[挂单] %s 丢弃本批剩余的 %d 个动作'

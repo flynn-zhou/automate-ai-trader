@@ -493,8 +493,11 @@ def order_cid(o) -> str:
     return str(_order_cid(order_row(o)) or "")
 
 
-def split_own_orders(rows, prefix: str):
-    """把一批挂单按 `client_id` 前缀分成「我方」和「外来」。返回 (own, foreign)。
+def split_own_orders(rows, prefix: str, is_ours=None):
+    """把一批挂单按归属分成「我方」和「外来」。返回 (own, foreign)。
+
+    `is_ours` 是归属的权威判据（账本，由调用方注入）；`prefix` 只是
+    **没有账本视角时**的过渡线索。两者的区别见 `_cid_is_ours`。
 
     ★ 为什么需要它（2026-11-29，ORD-1）
 
@@ -525,11 +528,36 @@ def split_own_orders(rows, prefix: str):
     own, foreign = [], []
     for r in rows or ():
         cid = order_cid(r)
-        if pfx and cid.startswith(pfx):
+        if _cid_is_ours(cid, pfx, is_ours):
             own.append(r)
         else:
             foreign.append(r)
     return own, foreign
+
+
+def _cid_is_ours(cid: str, prefix: str, is_ours=None) -> bool:
+    """单张挂单的归属判定。**账本优先，前缀是过渡线索。**
+
+    ★ 2026-12-01（第 3 期）：这个函数存在的理由和
+      `engine._fill_is_ours` 完全一样 —— 前缀是**起名习惯**，
+      归属是**事实**。`aos_*` 是用户在 App 上手挂的，`AI-*` 是我们起的，
+      但一个网关完全可以给我们的单起任何名字。
+
+      所以权威是 `order_ledger`（`is_ours` 由调用方注入），
+      前缀只在**没有账本视角时**兜底 —— 那一侧的语义与改造前逐字一致：
+      没有 prefix 就当谁都不是我们的（保守：不认领外来单）。
+    """
+    cid = str(cid or "")
+    if not cid:
+        return False
+    if is_ours is not None:
+        try:
+            if is_ours(cid):
+                return True
+        except Exception:
+            # 归属判定坏了不许放宽：异常时退回前缀线索（过渡期覆盖面最大）
+            pass
+    return bool(prefix) and cid.startswith(prefix)
 
 
 class TradeDB:

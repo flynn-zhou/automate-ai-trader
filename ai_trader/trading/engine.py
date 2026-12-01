@@ -497,14 +497,29 @@ def close_booking(pos: dict, exit_price: float, close_fee: float,
     return gross, fee_total, gross - fee_total
 
 
-def classify_delta(fills, delta: float):
+def classify_delta(fills, delta: float, is_ours=None):
     """把错配差额归成 manual / ours / unknown，返回 ``(结论, 用到的成交)``。
 
-    ★ 判据只有一条：解释差额的成交里有没有 ``AI-`` 前缀。
+    ★ 判据只有一条：解释差额的成交里有没有 **我们的单**。
 
       * 全是系统外的（用户手单）→ manual：§13.2 约定，接管但**不硬停**
       * 只要有一笔是我们自己的 → ours：我们发过单却不知道成交了，必须硬停
       * 凑不出差额 → unknown：宁可停，也不猜
+
+    ★★ 2026-12-01（账户模块第 3 期）：「我们的单」不再由名字判断。
+
+      改造前这一句是 ``str(cid).startswith(AI_CLIENT_PREFIX)`` ——
+      判的是「起名习惯」，不是「归属事实」。用户在 App 上挂的单叫
+      `aos_xxx`，我们的单叫 `AI-xxx`，两边的命名空间由**谁起的名字**决定，
+      跟这张单属于谁没有必然关系（网关可以给我们的单起任何名字）。
+
+      所以归属的唯一权威是 `order_ledger`。`is_ours` 由调用方注入
+      （生产上传 `engine._is_ours`，它账本优先、前缀兜底）。
+
+      ★ 为什么保留 `is_ours=None` 时退回到前缀：
+        这个函数是**纯函数**，测试与历史调用点可以不带它。
+        但生产路径必须带 —— 有测试钉住「生产调用点传了 is_ours」，
+        否则这次改造会变成一个只在文档里成立的改造。
 
     ★ `client_id` 三态（2026-11-25 真钱自检单查出来的）：
 
@@ -528,11 +543,32 @@ def classify_delta(fills, delta: float):
         cid = f.get("client_id")
         if cid is None:
             saw_unknown = True
-        elif str(cid).startswith(AI_CLIENT_PREFIX):
+        elif _fill_is_ours(cid, is_ours):
             return PROV_OURS, used
     if saw_unknown:
         return PROV_UNKNOWN, used
     return PROV_MANUAL, used
+
+
+def _fill_is_ours(client_id, is_ours) -> bool:
+    """单笔成交的归属判定。**归属判定只在这一个地方发生。**
+
+    `is_ours` 是权威（账本）；没有它才退回 `AI-` 前缀这条过渡线索。
+    """
+    cid = str(client_id or "")
+    if not cid:
+        return False
+    if is_ours is not None:
+        try:
+            if is_ours(cid):
+                return True
+        except Exception:
+            # 归属判定坏了就往**保守**那边走：判成「不是我们的」会让
+            # 真漏账不硬停（危险），所以异常时不许直接返回 False ——
+            # 退回到前缀线索，它在过渡期仍然覆盖绝大多数存量单。
+            logger.error("[归属] is_ours 抛异常，退回前缀判定：%s", cid,
+                         exc_info=True)
+    return cid.startswith(AI_CLIENT_PREFIX)
 
 
 async def pending_own_filled_qty(ex, thesis_id) -> Optional[float]:
@@ -1770,7 +1806,8 @@ class DecisionEngine:
             #   （「交易所比本地多出来的单」），过滤属于**认领策略**，
             #   是引擎的决定，不是账本的。账本层保持无知识。
             own, foreign = split_own_orders(res.get("adopted") or (),
-                                            AI_CLIENT_PREFIX)
+                                            AI_CLIENT_PREFIX,
+                                            is_ours=self._is_ours)
             res = dict(res)
             res["adopted"] = own
             out = tdb.apply_order_reconciliation(res)
@@ -1903,7 +1940,7 @@ class DecisionEngine:
         except Exception as e:
             logger.warning("[对账] 查成交历史失败，按未知处理（仍会硬停）：%s", e)
             return PROV_UNKNOWN, []
-        return classify_delta(fills, delta)
+        return classify_delta(fills, delta, is_ours=self._is_ours)
 
     async def _reconcile_positions(self) -> None:
         """实盘启动对账：数据库记的和交易所实际持仓必须一致，不一致以交易所为准。

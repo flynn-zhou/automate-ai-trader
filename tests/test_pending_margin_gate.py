@@ -112,7 +112,13 @@ def _run(coro):
 
 
 def _gate(st, avail_orders=(), ctx=None):
-    ctx = ctx if ctx is not None else {"qty": 0.01}
+    # ★ 2026-12-01：撤人工单现在要先拿到凭证（`cancel_warrant.judge`），
+    #   凭证要看「这一笔自身的风险 / 设定上限」。所以 ctx 必须带上这两个数，
+    #   否则一律按「风险未知 → 不撤」处理（那是正确行为，见
+    #   `test_cancel_warrant.py`，不是这里要测的东西）。
+    #   这里给一对**合规**的数字，让这些用例继续专注守撤单纪律本身。
+    if ctx is None:
+        ctx = {"qty": 0.01, "risk_actual": 8.0, "risk_cap": 8.0}
     return _run(st._gate_pending_margin(_intent(), ctx)), ctx
 
 

@@ -40,6 +40,58 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 #:   就会被判定为存活 —— 也就是那行代码其实没人守。
 MUTATIONS = [
     (
+        "凭证_风险超标也要撤_红线失效",
+        "ai_trader/trading/cancel_warrant.py",
+        "    if r > cap + RISK_EXCESS_TOLERANCE + 1e-9:\n",
+        "    if False:\n",
+        "把「风险超标禁止撤单换仓」的红线删掉 → 又变成"
+        "「为了开一笔自己都说超标的单，去拆用户的多单」"
+        "（2026-12-01 09:00 事故，亏 13.4U）",
+        "tests/test_cancel_warrant.py",
+    ),
+    (
+        "凭证_不差钱也撤_多余动作",
+        "ai_trader/trading/cancel_warrant.py",
+        "    if short <= 1e-9:\n",
+        "    if False:\n",
+        "「够用就不许动我的单」失效 → 不差钱也照样撤，"
+        "而用户的原话正是「不差钱就不撤手工单」",
+        "tests/test_cancel_warrant.py",
+    ),
+    (
+        "凭证_保证金闸不校验_直接撤",
+        "ai_trader/trading/engine.py",
+        '        if warrant is None or not getattr(warrant, "granted", False):\n'
+        '            logger.warning(\n'
+        '                "[挂单] %s 没有撤单凭证，拒绝撤任何外来挂单（need=%.2fU）",\n'
+        '                tid, float(need or 0.0))\n'
+        "            return 0, 0, 0\n",
+        "",
+        "保证金闸这条路不校验凭证 → 撤单回到「没有任何凭什么」的状态",
+        "tests/test_cancel_warrant.py",
+    ),
+    (
+        "凭证_降杠杆不校验_红线的后门",
+        "ai_trader/trading/engine.py",
+        '        if warrant is None or not getattr(warrant, "granted", False):\n'
+        '            logger.warning(\n'
+        '                "[挂单] %s 没有撤单凭证，拒绝为降杠杆撤任何挂单", tid)\n'
+        "            return 0\n",
+        "",
+        "降杠杆这条路不校验凭证 → 红线形同虚设，"
+        "而 09:00 撤掉的第二张单正是从这条路走的",
+        "tests/test_cancel_warrant.py",
+    ),
+    (
+        "凭证_撤单不推送_静默销毁",
+        "ai_trader/trading/engine.py",
+        '            self._push("【撤单】为开仓撤掉了你的人工挂单",\n',
+        '            self._push("【撤单】为开仓撤掉了你的人工挂单",  # noqa\n'
+        '                       ) if False else None and (\n',
+        "撤了用户的人工单却不推送 → 09:00 那次用户 8 小时后才发现",
+        "tests/test_cancel_warrant.py",
+    ),
+    (
         "压制_只跳过挂单不丢弃整批",
         "ai_trader/trading/engine.py",
         '                        "[挂单] %s 丢弃本批剩余的 %d 个动作'

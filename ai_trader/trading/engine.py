@@ -20,6 +20,7 @@ from ..trade_db import (TradeDB, ADOPT_REASON, reconcile_orders,
 from . import features as feat_mod
 from . import expectation
 from . import signals as sig_mod
+from .cancel_warrant import judge as judge_cancel_warrant
 from .events import (GATE_MARGIN, GATE_SINGLE_POSITION, GATE_SIZING,
                      GATE_UNATTENDED, EntryIntent,
                      GateResult)
@@ -6652,6 +6653,20 @@ class DecisionEngine:
         #   两者冲突时选择兜底，就必须让看日志的人知道这一笔真亏的比配置多，
         #   否则「单笔风险 20U」会变成一句假的承诺（实测三引线会到 28.2U）。
         _risk_cfg = float(cfg.capital) * float(cfg.risk_pct) / 100.0
+        # ★★ 2026-12-01：把「这一笔的实际风险 / 设定上限」交给撤单凭证。
+        #
+        #   为什么必须在这里写：撤人工单的红线判据是「本笔风险是否已超设定」，
+        #   而这个数**只有这里算得出来** —— 兜底会改变实际风险，配置里看不到。
+        #   在下游重新估一个就是同一件事两个来源；09:00 那笔单正是
+        #   「这里算出 19.3U、下游压根没用」的形状。
+        #
+        #   实际风险取哪个：兜底生效时取 `pp.risk_at_floor`（真正会亏的那个数），
+        #   否则取 `lp.risk_usd`（计划风险）。两者都不等于配置值，这是重点。
+        if out is not None:
+            out["risk_actual"] = (float(pp.risk_at_floor) if pp.floor_applied
+                                  else float(lp.risk_usd))
+            out["risk_cap"] = float(_risk_cfg)
+            out["risk_floor_applied"] = bool(pp.floor_applied)
         if pp.floor_applied and pp.risk_at_floor > _risk_cfg + 1e-9:
             logger.warning(
                 "[仓位] 兜底使实际风险 %.1fU > 设定 R %.1fU（手数 %.4f 来自兜底）："
@@ -6964,8 +6979,36 @@ class DecisionEngine:
             return GateResult(gate=GATE_MARGIN, ok=True,
                               detail="可用 %.2fU ≥ 需要 %.2fU" % (avail, need))
 
-        # ---- 不够：清掉外来占位单 ----
-        freed, kept_reduce_only, failures = await self._reclaim_margin(tid, need)
+        # ---- 不够：先拿凭证，再清外来占位单 ----
+        #
+        # ★★ 2026-12-01 事故（撤单凭证的由来）：09:00 系统为了挂出自己那张
+        #   SELL 0.02 @59640，把用户两张低位做多单（0.04@56423、0.03@56823）
+        #   在一秒内全撤了；空单随后成交、以 60310.10 平掉，亏 13.4U。
+        #   而**撤单前 1 秒**系统自己刚喊过「兜底使实际风险 19.3U > 设定 R 8.0U」。
+        #
+        #   所以「差钱就撤」这句授权必须补上一条红线：**不许为了一笔自己都说
+        #   超标的单去撤人工单**。该拦的是那笔单，不是用户的单。
+        #   判据只由 `cancel_warrant.judge()` 给一次（两条撤单路径共用）。
+        _cw = judge_cancel_warrant(
+            thesis_id=tid,
+            purpose="挂单开仓（%s）" % (str(ctx.get("kind") or "") or "-"),
+            need_margin=need,
+            avail_margin=avail,
+            risk_u=float(ctx.get("risk_actual") or 0.0),
+            risk_cap_u=float(ctx.get("risk_cap") or 0.0),
+        )
+        if not _cw.granted:
+            logger.error("[挂单] %s 不撤人工单：%s", tid, _cw.deny_reason)
+            self.db.log_risk("cancel_warrant_denied",
+                             "%s: %s" % (tid, _cw.deny_reason))
+            self._push("【不撤单】%s" % _cw.purpose,
+                       "%s\n%s" % (tid, _cw.deny_reason),
+                       key="cancel_warrant_denied", min_gap_s=3600)
+            return GateResult(gate=GATE_MARGIN, ok=False,
+                              detail=_cw.deny_reason)
+
+        freed, kept_reduce_only, failures = await self._reclaim_margin(
+            tid, need, warrant=_cw)
         avail2 = await fn()
         if avail2 >= 0:
             ctx["avail_margin"] = avail2
@@ -7033,10 +7076,15 @@ class DecisionEngine:
         return q * px / lev
 
     async def _clear_foreign_orders(self, tid: str,
-                                    include_own: bool = False) -> int:
+                                    include_own: bool = False,
+                                    warrant=None) -> int:
         """撤掉**全部**外来开仓挂单，只为给"降杠杆"腾出保证金。
 
         Returns: 撤掉的张数。
+
+        ★★ 2026-12-01：`warrant` 是**必须**的，没有已授权凭证就一张都不撤。
+          09:00 那次正是这条路径撤掉了用户的第二张多单（0.03@56823），
+          而它上面没有任何"凭什么"的记录。红线要真管用，这条路径不能是后门。
 
         ★ 与 `_reclaim_margin` 的区别（两者不能合并）：
           `_reclaim_margin` 是**够用即停**——它解决的是"这一单的保证金差多少"，
@@ -7058,6 +7106,10 @@ class DecisionEngine:
         ★ 筛选口径与 `_reclaim_margin` 完全一致（同一件事不能有两套判据）：
           只撤非 `reduce_only` 的单；`include_own=False` 时再排除 `AI-` 前缀。
         """
+        if warrant is None or not getattr(warrant, "granted", False):
+            logger.warning(
+                "[挂单] %s 没有撤单凭证，拒绝为降杠杆撤任何挂单", tid)
+            return 0
         n = 0
         try:
             rows = await self.ex.open_orders()
@@ -7086,7 +7138,7 @@ class DecisionEngine:
                 logger.warning("[挂单] %s 撤单 %s 失败：%s", tid, cid[:24], e)
         return n
 
-    async def _reclaim_margin(self, tid: str, need: float):
+    async def _reclaim_margin(self, tid: str, need: float, warrant=None):
         """撤掉**外来**占位挂单，直到可用保证金够用（或没得撤了）。
 
         Returns:
@@ -7100,7 +7152,17 @@ class DecisionEngine:
         ★ 每撤一张就重读一次可用余额并**立刻停止**：
           撤单是真实动作，多撤一张就是多改变一次账户状态。
           够用即停，不做"一次清空"。
+
+        ★★ 2026-12-01：`warrant` 是**必须**的。
+          没有已授权的凭证 -> 一张都不许撤，直接返回 (0, 0, 0)。
+          这不是防御式编程，是 09:00 那次事故的直接教训：当时这条函数
+          没有任何"凭什么"的记录，事后只能靠翻交易所流水才知道撤了什么。
         """
+        if warrant is None or not getattr(warrant, "granted", False):
+            logger.warning(
+                "[挂单] %s 没有撤单凭证，拒绝撤任何外来挂单（need=%.2fU）",
+                tid, float(need or 0.0))
+            return 0, 0, 0
         freed = 0
         kept_ro = 0
         failed = 0
@@ -7154,8 +7216,17 @@ class DecisionEngine:
                 "[挂单] %s 撤掉外来占位挂单 %s（名义≈%.0fU，"
                 "它把账户保证金占住了，系统无法开仓）", tid, cid, notion)
             self.db.log_risk("pending_foreign_order_cancelled",
-                             "%s: 撤销外来挂单 %s（名义≈%.0fU）"
-                             % (tid, cid, notion))
+                             "%s: 撤销外来挂单 %s（名义≈%.0fU）；凭证 %s"
+                             % (tid, cid, notion, warrant.summary()))
+            # ★★ 2026-12-01：撤了人工单**必须通知**。
+            #   09:00 那次撤了两张单却一条推送都没有，用户 8 小时后
+            #   自己看 App 才发现 —— 「撤了不告诉人」等于偷。
+            #   这里不节流（min_gap_s=0）：每一次撤销都是独立事实，
+            #   而节流会让「撤了三张只报一张」变成新的静默。
+            self._push("【撤单】为开仓撤掉了你的人工挂单",
+                       "%s\n挂单 %s（名义≈%.0fU）\n%s"
+                       % (tid, cid, notion, warrant.summary()),
+                       key="cancel_manual_order", min_gap_s=0)
             if fn_avail is None:
                 break
             cur = await fn_avail()
@@ -7214,15 +7285,42 @@ class DecisionEngine:
                 #       仍降不下来 = 仓自身占的保证金腾不出来（−2028 照旧）。
                 #       此时**不开仓**：止损按更高杠杆的爆仓距离设计，
                 #       开了也没有保护（止损永不触发，先被强平）。
+                # ★★ 2026-12-01：降杠杆这条路径**也要凭证**。
+                #
+                #   09:00 那次是两条路径各撤一张：保证金闸撤了第一张，
+                #   紧接着降杠杆（39x → 21x）撤了第二张。如果只在保证金闸
+                #   加红线，降杠杆这条路就成了绕过红线的后门 —— 而它撤得
+                #   更狠（`_clear_foreign_orders` 是**全清**，不是够用即停）。
+                #
+                #   所以这里用同一个 `judge_cancel_warrant()`：同一个结论，
+                #   两条路径都只能拿它，不许自己再想一遍。
+                _cw_lev = judge_cancel_warrant(
+                    thesis_id=tid,
+                    purpose="降杠杆到 %g 倍（为挂单腾起始保证金）" % lev,
+                    need_margin=float(ctx.get("need_margin") or 0.0),
+                    avail_margin=float(ctx.get("avail_margin") or 0.0),
+                    risk_u=float(ctx.get("risk_actual") or 0.0),
+                    risk_cap_u=float(ctx.get("risk_cap") or 0.0),
+                )
                 if status == "skipped_orders":
-                    n = await self._clear_foreign_orders(tid)
+                    if not _cw_lev.granted:
+                        logger.error("[挂单] %s 不撤人工单降杠杆：%s",
+                                     tid, _cw_lev.deny_reason)
+                        self.db.log_risk("cancel_warrant_denied",
+                                         "%s: %s" % (tid, _cw_lev.deny_reason))
+                        self._push("【不撤单】%s" % _cw_lev.purpose,
+                                   "%s\n%s" % (tid, _cw_lev.deny_reason),
+                                   key="cancel_warrant_denied", min_gap_s=3600)
+                        return False, None, _cw_lev.deny_reason
+                    n = await self._clear_foreign_orders(tid, warrant=_cw_lev)
                     logger.warning(
                         "[挂单] %s 杠杆 %.1f 倍被外来挂单挡住，已撤 %d 张占位单后重设",
                         tid, lev, n)
                     if n:
                         status = await setter(lev)
                 elif status == "skipped_position":
-                    n = await self._clear_foreign_orders(tid, include_own=True)
+                    n = await self._clear_foreign_orders(tid, include_own=True,
+                                                         warrant=_cw_lev)
                     logger.warning(
                         "[挂单] %s 有持仓，杠杆 %.1f 倍需先腾保证金："
                         "已撤 %d 张占保证金挂单（reduceOnly 保护单保留）后重设",

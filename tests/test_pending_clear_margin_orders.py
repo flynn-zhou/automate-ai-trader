@@ -66,8 +66,24 @@ def _engine(orders: List[_Order]):
     return st
 
 
+def _warrant():
+    """一条**已授权**的撤单凭证。
+
+    ★ 2026-12-01：降杠杆这条路径现在也必须带凭证（否则它就成了绕过
+      「风险超标禁止撤单」红线的后门 —— 09:00 撤掉的第二张单正是从这里走的）。
+      这个文件守的是**撤单纪律**（只撤外来 / include_own 口径 / reduceOnly
+      永不撤），所以给它一条合规凭证，让断言继续打在纪律上。
+    """
+    from ai_trader.trading.cancel_warrant import CancelWarrant
+    return CancelWarrant(thesis_id="t1", purpose="降杠杆测试",
+                         need_margin=100.0, avail_margin=10.0,
+                         shortfall=90.0, risk_u=8.0, risk_cap_u=8.0,
+                         granted=True)
+
+
 def _run(st, **kw):
     import asyncio
+    kw.setdefault("warrant", _warrant())
     return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(
         st._clear_foreign_orders("t1", **kw))
 

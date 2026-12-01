@@ -760,3 +760,38 @@ vs `LiveExecutor` 的 REST 结果。不一致写 `account_divergence` + 告警�
 | 4 | 回溯工具 + UI 侧滑与曲线 | 1 天 |
 
 合计约 **9~10 天**。前置已就绪：`CancelWarrant`（`e25f1a5`，已上线）。
+
+## 附：部署检查清单（2026-12-01 实际吃过一次）
+
+部署被漏掉的不是代码，是**资产**。第一次上线 `/account` 返回 200、
+`/api/account/state` 正常、`/ws/account` 也通，但 `account.css` 根本没传上去 ——
+页面**无样式但状态码 200**，两边都不报错。是事后逐个文件比对 md5 才发现的。
+
+根因是验证方法本身：我当时是「列出**我以为**要部署的文件，逐个比对 md5」。
+这个做法只能证明**传了的传对了**，不能证明**该传的都传了**。
+
+改成从引用出发：
+
+```bash
+# 1) 模板与 JS 里所有 /static 引用，逐个查 HTTP 状态
+for f in $(grep -rhoE "/static/[A-Za-z0-9_.-]+" \
+           ai_trader/web/templates ai_trader/web/static/*.js | sort -u); do
+  echo "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090$f)  $f"
+done
+# 2) 代码里所有 import 到的模块，在服务器上真正 import 一次
+.venv/bin/python -c "import ai_trader.main"
+# 3) 账户模块自检
+.venv/bin/python -c "from ai_trader.account import service, gateway, mirror"
+```
+
+固定动作（每次部署）：
+
+1. `chown -R cryptobot:cryptobot ai_trader`
+2. `systemctl restart ai-trader`
+3. 等 60 秒以上（跨过一个完整轮询周期），确认 `active` 且 **ERROR 数为 0**
+4. `/api/account/state`：`stale=false` 且 `stale_reason` 为空
+5. `/ws/account`：收到 `account_hello` → 至少一条 `account_event` → 一条 `account_snapshot`
+6. **静态资产逐个 200**（见上面第 1 条）
+
+★ 「返回 200」不是部署成功的证据。缺失的静态资产、被吞掉的异常、
+   没接上的开关，全都能让一个页面返回 200。

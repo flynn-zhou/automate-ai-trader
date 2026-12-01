@@ -500,6 +500,93 @@ def test_下单崩在HTTP中间_账本仍留痕(env):
         "写成别的就是在替交易所下结论：%r" % (row["status"],))
 
 
+# --------------------------------------------------------------- 漂移扫描
+
+def _svc_with_drift(tmp_path, ledger=None, alive=None):
+    """造一个只关心漂移扫描的服务。"""
+    from types import SimpleNamespace
+
+    from ai_trader.account.service import AccountService
+
+    cfg = SimpleNamespace(
+        store=SimpleNamespace(path=str(tmp_path / "market.db")),
+        market=SimpleNamespace(http_proxy=""))
+    ex = SimpleNamespace()
+
+    async def _req(*a, **k):
+        raise RuntimeError("no network in test")
+    ex._req = _req
+    svc = AccountService(cfg, ex, hub=SimpleNamespace(publish=lambda m: None),
+                         store_path=str(tmp_path / "account.db"),
+                         enable_stream=False)
+    for cid, st in (ledger or {}).items():
+        svc.store.ledger_upsert(client_id=cid, origin="SYSTEM",
+                                purpose="engine", thesis_id="", symbol="BTCUSDT",
+                                side="BUY", otype="LIMIT", qty=1.0, price=1.0,
+                                stop_price=0.0, reduce_only=False,
+                                status=st, ts=1, raw={})
+    svc.mirror.apply_orders([
+        {"client_id": c, "status": "NEW", "symbol": "BTCUSDT"} for c in (alive or [])
+    ])
+    return svc
+
+
+def test_漂移扫描能发现未留痕单(tmp_path):
+    """交易所上有、账本里没有 = 归属风险（09:00 红线的输入）。"""
+    svc = _svc_with_drift(tmp_path, ledger={}, alive=["MANUAL-1"])
+    out = svc.verify_invariants()
+    assert out["unknown"] == ["MANUAL-1"]
+    assert not out["ok"]
+
+
+def test_漂移扫描只报一次_不刷屏(tmp_path):
+    """★ 上线后发现：用户挂一张手工单 → 每 45 秒一条事件，一天 1900+ 条。
+
+    这是本项目反复付代价的形状：一个**正常状态**被报成告警，人很快学会
+    无视它，之后真出事没人看。所以只在漂移特征变化时发。
+    """
+    svc = _svc_with_drift(tmp_path, ledger={}, alive=["MANUAL-1"])
+    svc.verify_invariants()
+    n1 = len([e for e in svc.recent(50) if e["kind"] == "LEDGER_DRIFT"])
+    for _ in range(5):                      # 再扫 5 轮，什么都没变
+        svc.verify_invariants()
+    n2 = len([e for e in svc.recent(50) if e["kind"] == "LEDGER_DRIFT"])
+    assert n2 == n1 == 1, "同一个漂移被反复上报（%d → %d）" % (n1, n2)
+
+
+def test_漂移变化时会重新报(tmp_path):
+    """去重不能让新的问题被静默吞掉。"""
+    svc = _svc_with_drift(tmp_path, ledger={}, alive=["MANUAL-1"])
+    svc.verify_invariants()
+    svc.mirror.apply_orders([
+        {"client_id": "MANUAL-1", "status": "NEW", "symbol": "BTCUSDT"},
+        {"client_id": "MANUAL-2", "status": "NEW", "symbol": "BTCUSDT"},
+    ])
+    svc.verify_invariants()
+    n = len([e for e in svc.recent(50) if e["kind"] == "LEDGER_DRIFT"])
+    assert n == 2, "漂移集合变了（多了 MANUAL-2）却没有再报"
+
+
+def test_漂移恢复后清空签名(tmp_path):
+    """恢复正常 → 下次再出现必须重新报，不能因为「报过」而永久静默。
+
+    ★ 这里必须用**同一张单**（MANUAL-1）再出现。用另一张单会被
+      「签名不同所以必发」这条路径救回来 —— 变异门禁当场抓到过：
+      写成 MANUAL-9 时，把「恢复后清空签名」删掉，测试照样绿。
+      而真实场景恰恰是「同一张手工单出现、消失、又出现」。
+    """
+    svc = _svc_with_drift(tmp_path, ledger={}, alive=["MANUAL-1"])
+    svc.verify_invariants()
+    svc.mirror.apply_orders([])             # 单没了 → 恢复正常
+    svc.verify_invariants()
+    svc.mirror.apply_orders([{"client_id": "MANUAL-1", "status": "NEW",
+                              "symbol": "BTCUSDT"}])   # 同一张单又出现
+    svc.verify_invariants()
+    texts = [e["text"] for e in svc.recent(50) if e["kind"] == "LEDGER_DRIFT"]
+    assert len(texts) == 2, (
+        "同一张单恢复后再次出现没有重新报 —— 去重变成了永久静默")
+
+
 # --------------------------------------------------------------- 撤单措辞
 
 def test_撤一张不存在的单_措辞是矛盾不是撤销(env):

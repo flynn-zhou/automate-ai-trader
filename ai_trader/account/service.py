@@ -196,7 +196,23 @@ class AccountService:
         self.stats = getattr(self, "stats", {}) or {}
         self.stats["drift_ghost"] = len(ghost)
         self.stats["drift_unknown"] = len(unknown)
-        if emit and (ghost or unknown):
+
+        # ★★ 只在漂移**特征变化**时发事件（2026-12-01 上线后发现）。
+        #
+        #   第一版每轮都发。而用户自己挂一张手工单就会让 unknown 恒为 1 ——
+        #   于是每 45 秒一条 LEDGER_DRIFT，一天 1900+ 条。这正是本项目
+        #   反复付出的代价：一个正常状态被报成告警，人很快学会无视它，
+        #   之后真出事时没人看（POLL_STALE 误报、推流降级常年挂着都是同族）。
+        #
+        #   「说一次就够」的信息：这张单我们不知道是谁的。说一次，
+        #   等它变了（多了/少了/换了）再说。恢复正常后清空签名，
+        #   下次再出现会重新报 —— 不会因为「报过」而永久静默。
+        sig = (tuple(ghost), tuple(unknown))
+        changed = sig != getattr(self, "_drift_sig", None)
+        if not ghost and not unknown:
+            self._drift_sig = None
+        if emit and (ghost or unknown) and changed:
+            self._drift_sig = sig
             try:
                 self.dispatch(EV.local_event(
                     EV.LEDGER_DRIFT,

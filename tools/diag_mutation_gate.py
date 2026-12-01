@@ -666,6 +666,26 @@ MUTATIONS = [
         "这类误拦比漏拦更糟（自测当场抓到过）",
         "tests/test_account_gateway_wiring.py",
     ),
+    (
+        "漂移_每轮都报_正常手工单刷成告警",
+        "ai_trader/account/service.py",
+        "        if emit and (ghost or unknown) and changed:\n",
+        "        if emit and (ghost or unknown):\n",
+        "★ 上线后真实出现过：每轮轮询都发 LEDGER_DRIFT，而用户自己挂一张"
+        "手工单就让 unknown 恒为 1 → 每 45 秒一条，一天 1900+ 条。"
+        "「一个正常状态被报成告警」是本项目反复付代价的形状"
+        "（POLL_STALE 误报、推流降级常年挂着同族）",
+        "tests/test_account_gateway_wiring.py",
+    ),
+    (
+        "漂移_恢复正常不清签名_下次出现永久静默",
+        "ai_trader/account/service.py",
+        "        if not ghost and not unknown:\n            self._drift_sig = None\n",
+        "        if False:\n            self._drift_sig = None\n",
+        "去重做过头：恢复正常后不清空签名 → 同一张单再出现时永久静默。"
+        "「不再刷屏」不能变成「不再报告」",
+        "tests/test_account_gateway_wiring.py",
+    ),
 ]
 
 

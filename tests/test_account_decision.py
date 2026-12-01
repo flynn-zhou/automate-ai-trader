@@ -242,7 +242,7 @@ async def test_账户循环静默超过阈值要报出来():
     now = int(time.time() * 1000)
     st = _env(_Ex(), _Mirror(beat=now - P.LOOP_SILENT_MS - 5_000))
     st._push = _push.__get__(st)
-    await st._watch_account_loop()
+    st._watch_account_loop()
     assert "account_loop_silent" in st.db.kinds(), (
         "账户循环静默了却没人报 —— watchdog 死了就没人管兜底了")
     assert st.pushes, "静默是 CRITICAL，必须推送"
@@ -253,7 +253,7 @@ async def test_账户循环心跳正常时不报():
     now = int(time.time() * 1000)
     st = _env(_Ex(), _Mirror(beat=now - 1_000))
     st._push = _push.__get__(st)
-    await st._watch_account_loop()
+    st._watch_account_loop()
     assert st.db.kinds() == []
     assert st.pushes == []
 
@@ -263,8 +263,8 @@ async def test_同一次静默不重复刷():
     now = int(time.time() * 1000)
     st = _env(_Ex(), _Mirror(beat=now - P.LOOP_SILENT_MS - 5_000))
     st._push = _push.__get__(st)
-    await st._watch_account_loop()
-    await st._watch_account_loop()
+    st._watch_account_loop()
+    st._watch_account_loop()
     assert st.db.kinds().count("account_loop_silent") == 1, "同一个故障刷了多条"
 
 
@@ -272,7 +272,7 @@ async def test_同一次静默不重复刷():
 async def test_还没打过心跳时不报_避免启动瞬间误报():
     st = _env(_Ex(), _Mirror(beat=0))
     st._push = _push.__get__(st)
-    await st._watch_account_loop()
+    st._watch_account_loop()
     assert st.db.kinds() == []
 
 
@@ -280,5 +280,67 @@ async def test_还没打过心跳时不报_避免启动瞬间误报():
 async def test_没有账户镜像时静默检查直接跳过():
     st = _env(_Ex(), None)
     st._push = _push.__get__(st)
-    await st._watch_account_loop()
+    st._watch_account_loop()
     assert st.db.kinds() == []
+
+
+# --------------------------------------------------------------- 调用点纪律
+
+def test_静默检查必须是同步函数():
+    """★ 这条是 2026-12-01 那个生产 bug 的化石。
+
+    第一版写成 `async def`，而 `_step` 里调用它时没有 await ——
+    生产里这一整段**从来没跑过**，只留下启动时的一条
+    `RuntimeWarning: coroutine ... was never awaited`。
+
+    而当时 5 个单测全绿，因为它们写的是 `await st._watch_account_loop()`：
+    测试比生产多做了一件事。让测试变绿的原因与它声称守护的行为无关，
+    这就是「假绿测试」。
+
+    所以这里钉死「它不许是协程」：同步函数根本没法被漏 await。
+    """
+    import inspect
+    assert not inspect.iscoroutinefunction(E.DecisionEngine._watch_account_loop), (
+        "静默检查又变成协程了 —— 调用点不带 await，那段会静默不执行")
+
+
+def test_决策循环里确实调用了静默检查():
+    """光有函数不算数：得证明 `_step` 里真的调了它。"""
+    import ast
+    import inspect
+    src = inspect.getsource(E.DecisionEngine._step)
+    tree = ast.parse(_dedent_src(src))
+    calls = [n for n in ast.walk(tree)
+             if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute)
+             and n.func.attr == "_watch_account_loop"]
+    assert calls, "`_step` 里没有调用账户静默检查 —— 守卫死了没人知道"
+
+
+def test_静默检查在_step最前面_不会被任何提前返回跳过():
+    """`_step` 后面有几处会 `return`（拿不到权益、没有价格）。
+
+    「账户循环死了」与有没有价格无关。放在分支之后就会被那些 return
+    跳过 —— 那正是本仓库第 124 轮「防护只包了一半 try」的同族形状。
+    """
+    import ast
+    import inspect
+    src = inspect.getsource(E.DecisionEngine._step)
+    tree = ast.parse(_dedent_src(src))
+    seq = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            seq.append((node.lineno, node.func.attr))
+    seq.sort()
+    idx = [i for i, (_l, a) in enumerate(seq) if a == "_watch_account_loop"][0]
+    before = [a for _l, a in seq[:idx]]
+    assert set(before) <= {"_watch_executor_halt"}, (
+        "静默检查前面已经调用了 %r —— 那些调用一旦提前 return，"
+        "静默检查就被跳过了" % (before,))
+
+
+def _dedent_src(src: str) -> str:
+    """把方法的源码去掉一级缩进，才能嗅探出顶层语句顺序。"""
+    lines = src.splitlines()
+    pad = len(lines[0]) - len(lines[0].lstrip())
+    return "\n".join(l[pad:] for l in lines)

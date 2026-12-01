@@ -2722,8 +2722,24 @@ class DecisionEngine:
         from ..account import provenance as _prov
         return _prov.classify(client_id, ids) == _prov.SYSTEM
 
-    async def _watch_account_loop(self) -> None:
+    def _watch_account_loop(self) -> None:
         """账户循环静默检查：**守卫的守卫**。
+
+        ★ 为什么是**同步**函数（2026-12-01，上线 30 秒就抓到的生产 bug）：
+          第一版写成 `async def`，调用处写的是 `self._watch_account_loop()`
+          没有 await —— 于是生产里这一整段**从来没跑过**，只留下一条
+          `RuntimeWarning: coroutine ... was never awaited`。
+
+          而 **5 个单元测试全绿**，因为它们写的是
+          `await st._watch_account_loop()`：测试比生产多做了一件事，
+          于是「测试通过」与「生产在跑」是两回事。
+
+          这是「假绿测试」的教科书样本：让测试变绿的那个原因，
+          与它声称守护的行为无关。
+
+          根治办法不是去补一个 await（下一个调用点照样可能漏），
+          而是把这个函数改成同步 —— 它本来就没有任何 await，
+          写成协程纯属多余，而「多余」正是漏 await 的土壤。
 
         信任链（SPEC §6.4）：
 

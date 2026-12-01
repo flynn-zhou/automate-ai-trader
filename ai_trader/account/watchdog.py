@@ -78,6 +78,7 @@ class LoopGuard:
                  restart_poller: Optional[Callable[[], Any]] = None,
                  interval_s: float = P.WATCHDOG_INTERVAL_S,
                  heartbeat_s: float = P.HEARTBEAT_INTERVAL_S,
+                 poll_interval_s: float = P.POLL_INTERVAL_S,
                  sleep: Optional[Callable[[float], Any]] = None) -> None:
         self.mirror = mirror
         self._on_event = on_event
@@ -85,6 +86,13 @@ class LoopGuard:
         self._restart_poller = restart_poller
         self._interval = float(interval_s)
         self._heartbeat_s = float(heartbeat_s)
+        # ★ `interval_s`（巡检节拍，10 秒）与 `poll_interval_s`（轮询周期，
+        #   45 秒）是**两个不同的数**，混用会立刻误报 —— 2026-12-01 上线
+        #   30 秒就在生产上抓到了：用 10 秒算超时，阈值变成 30 秒，
+        #   而轮询本身 45 秒才成功一次，于是**每一轮正常轮询都被判成超时**，
+        #   并且因为 45 > 30，`_stale_announced` 反复复位，警报一直刷。
+        #   这是本仓库的老形状：同一概念在两处各自取数。
+        self._poll_interval = float(poll_interval_s)
         self._sleep = sleep or asyncio.sleep
         self._last_beat_written = 0.0
         self._stale_announced = False
@@ -138,7 +146,8 @@ class LoopGuard:
 
         # ---- 形态 2：活着但卡住 ----
         last_ok = getattr(self.mirror, "_last_ok_ts", 0) or 0
-        timeout_ms = int(self._interval * 1000 * P.POLL_TIMEOUT_MULTIPLE)
+        # 超时以**轮询周期**为准（3 倍），不是巡检节拍
+        timeout_ms = int(self._poll_interval * 1000 * P.POLL_TIMEOUT_MULTIPLE)
         if last_ok and (now - last_ok) > max(timeout_ms, int(P.WATCHDOG_INTERVAL_S * 3000)):
             found["poll_timeout"] = True
             self.mirror.mark_stale("poll_timeout")

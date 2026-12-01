@@ -154,6 +154,84 @@ MUTATIONS = [
         "tests/test_account_decision.py",
     ),
     (
+        "账户_静默检查改成协程_调用点漏掉await",
+        "ai_trader/trading/engine.py",
+        "    def _watch_account_loop(self) -> None:\n",
+        "    async def _watch_account_loop(self) -> None:\n",
+        "2026-12-01 生产真实踩过：改成协程而调用处没 await，"
+        "整段静默不执行，只留一条 RuntimeWarning；"
+        "当次 5 个单测全绿是因为它们 `await` 了它 —— 假绿",
+        "tests/test_account_decision.py",
+    ),
+    (
+        "账户_静默检查从决策循环里被删掉",
+        "ai_trader/trading/engine.py",
+        "        self._watch_account_loop()\n",
+        "        pass\n",
+        "函数还在、还正确，但没人调用 —— "
+        "watchdog 死了之后没有任何东西会知道",
+        "tests/test_account_decision.py",
+    ),
+    (
+        "归属_只认前缀不读账本",
+        "ai_trader/account/provenance.py",
+        "    if ledger_ids and cid in ledger_ids:\n",
+        "    if False:\n",
+        "第 3 期的全部主张：归属是**账本事实**而不是**起名习惯**。"
+        "退回只看 `AI-` 前缀，09:00 那种「非我方被当成可丢弃」就会回来",
+        "tests/test_account_mirror.py",
+    ),
+    (
+        "网关_先下单后记账_崩在中间就什么都没有",
+        "ai_trader/account/gateway.py",
+        "        self._ledger(cid, provenance.SYSTEM, purpose, sym, side, order_type,\n"
+        "                     float(qty or 0), price, stop_price, bool(reduce_only),\n"
+        "                     status=\"SENDING\")\n",
+        "",
+        "进程崩在 HTTP 请求中间时账本里一条痕迹都没有 ——"
+        "而那张单**已经挂在交易所上了**，正是最需要知道它存在的时候",
+        "tests/test_account_gateway.py",
+    ),
+    (
+        "账户_轮询超时用巡检节拍算_每轮正常轮询都误报",
+        "ai_trader/account/watchdog.py",
+        "        timeout_ms = int(self._poll_interval * 1000 * P.POLL_TIMEOUT_MULTIPLE)\n",
+        "        timeout_ms = int(self._interval * 1000 * P.POLL_TIMEOUT_MULTIPLE)\n",
+        "2026-12-01 生产真实误报：10 秒巡检节拍被当成 45 秒轮询周期，"
+        "阈值变 30 秒 → 每一轮正常轮询都判超时，警报一直刷，"
+        "人很快学会无视它 —— 这是告警疲劳的起源",
+        "tests/test_account_guard.py",
+    ),
+    (
+        "账户_推流健康只看有没有事件_安静账户常年降级",
+        "ai_trader/account/mirror.py",
+        "        self._stream_ok = True\n\n    def note_stream_down(self) -> None:\n",
+        "        self._stream_ok = False\n\n    def note_stream_down(self) -> None:\n",
+        "2026-12-01 生产暴露：握手成功被当成「还没有事件所以不健康」，"
+        "安静账户界面常年挂着「推流降级」——"
+        "与 POLL_STALE 误报同一个错误：把「安静」当「坏了」",
+        "tests/test_account_mirror.py",
+    ),
+    (
+        "账户_推流断了不判降级_失联与正常看起来一样",
+        "ai_trader/account/mirror.py",
+        "    if not stream_ok and now_ms - int(stream_last_ts or 0) > P.STREAM_STALE_MS:\n",
+        "    if False and now_ms - int(stream_last_ts or 0) > P.STREAM_STALE_MS:\n",
+        "「推流抖了一下」和「账户真的失联」必须分开报："
+        "降级时数据仍然新鲜（延迟从毫秒级退到 45 秒级），"
+        "混成一个就没法分级处置",
+        "tests/test_account_mirror.py",
+    ),
+    (
+        "账户_推流连接成功却不标记健康",
+        "ai_trader/account/stream.py",
+        "                    self.mirror.note_stream_up()\n",
+        "                    pass\n",
+        "握手成功了却不告诉镜像 —— 安静账户永远是「降级」，"
+        "推流真的断了也看不出来（两边同样是 False）",
+        "tests/test_account_mirror.py",
+    ),
+    (
         "压制_只跳过挂单不丢弃整批",
         "ai_trader/trading/engine.py",
         '                        "[挂单] %s 丢弃本批剩余的 %d 个动作'

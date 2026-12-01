@@ -69,12 +69,17 @@ class AccountService:
         self._buffer: deque = deque(maxlen=P.EVENT_BUFFER_MAX)
         self._tasks: List[asyncio.Task] = []
         self.enable_stream = bool(enable_stream)
+        self._poll_interval_s = float(poll_interval_s)
         self.poller = AccountPoller(make_fetch(executor), self.mirror,
                                     interval_s=poll_interval_s,
                                     on_event=self.dispatch)
         self.stream: Optional[UserDataWS] = None
         self.guard = LoopGuard(self.mirror, self.dispatch, poller=self.poller,
-                               restart_poller=self._restart_poller)
+                               restart_poller=self._restart_poller,
+                               # ★ 必须把**轮询周期**传进去：守卫的 `interval_s`
+                               #   是巡检节拍（10 秒），用它算轮询超时会把每一轮
+                               #   正常的 45 秒轮询都判成超时（生产已验证）
+                               poll_interval_s=self._poll_interval_s)
         self.started = False
 
     # ------------------------------------------------------------ 事件

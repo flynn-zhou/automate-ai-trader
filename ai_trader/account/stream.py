@@ -133,6 +133,9 @@ class UserDataWS:
                         self.mirror.note_stream_reconnect()
                     logger.info("[账户] 推流连接中（累计重连 %d 次）", self.reconnects)
                     self.connected = True
+                    # 握手成功即视为推流健康：安静账户一条事件都没有是正常的，
+                    # 不能因此被判成「推流降级」（见 note_stream_up 的注释）
+                    self.mirror.note_stream_up()
                     backoff_idx = 0
                     async for d in self._connector(url, self._proxy):
                         if self._stop:

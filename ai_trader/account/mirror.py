@@ -330,8 +330,32 @@ class AccountMirror:
         self._stream_last_ts = _now_ms()
         self._stream_ok = True
 
+    def note_stream_up(self) -> None:
+        """推流**握手成功**（不代表收到过事件）。
+
+        ★ 为什么必须和 `touch_stream()` 分开（2026-12-01 生产暴露）：
+
+          `touch_stream()` 只在**解析出有效事件**之后调。而一个安静的账户
+          （没有成交、没有资金费、没有挂单变化）本来就一条事件都没有 ——
+          于是「连着但没话说」被算成「推流故障」，界面常年挂着
+          「推流降级」，`stale_reason` 里也写着 `stream_degraded` 而
+          `stale` 是 false。
+
+          这跟 `POLL_STALE` 那次误报是同一个错误：「安静」不等于「坏了」。
+          连接本身是活的，就应该算健康；「多久没事件」只在**连接已断**时
+          才有意义。
+        """
+        self._stream_ok = True
+
     def note_stream_down(self) -> None:
         self._stream_ok = False
+
+    def stream_ok(self) -> bool:
+        """推流是否健康。**连接状态**，不是「最近有没有收到事件」。"""
+        return bool(self._stream_ok)
+
+    def stream_last_ts(self) -> int:
+        return int(self._stream_last_ts)
 
     def note_stream_event(self) -> None:
         self.stream_events_total += 1

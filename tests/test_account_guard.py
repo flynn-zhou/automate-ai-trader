@@ -104,7 +104,31 @@ async def test_形态2_活着但卡住要报poll_timeout():
 
 
 @pytest.mark.asyncio
-async def test_形态2_陈旧只报一次_恢复后复位():
+async def test_轮询超时按轮询周期算_不按巡检节拍算():
+    """★ 2026-12-01 生产真实误报（上线 30 秒）。
+
+    守卫的 `interval_s` 是**巡检节拍**（10 秒），轮询周期是 45 秒。
+    拿 10 秒去算 3 倍超时 = 30 秒阈值，而轮询本身 45 秒才成功一次 ——
+    于是**每一轮正常轮询都被判成超时**，而且 45 > 30 让 `_stale_announced`
+    反复复位，警报一直刷。
+    """
+    col = _Collector()
+    m = AccountMirror()
+    now = 1_700_000_000_000
+    m.note_poll_ok(now - 60_000)          # 60 秒前成功：正常（< 45×3=135）
+    guard = LoopGuard(m, col, poller=SimpleNamespace(task=None),
+                      interval_s=10.0, poll_interval_s=45.0)
+    found = await guard.tick(now_ms=now)
+    assert found["poll_timeout"] is False, (
+        "巡检节拍被当成轮询周期了 —— 65 秒内正常的 45 秒轮询会一直误报")
+    assert EV.POLL_STALE not in col.kinds()
+    # 真的超时（超过 135 秒）仍然要抓
+    m.note_poll_ok(now - 200_000)
+    found = await guard.tick(now_ms=now)
+    assert found["poll_timeout"] is True
+
+
+
     col = _Collector()
     m = AccountMirror()
     now = 1_700_000_000_000

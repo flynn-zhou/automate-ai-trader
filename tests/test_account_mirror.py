@@ -154,6 +154,80 @@ def test_强制置陈旧后快照立刻带原因():
     assert snap["stale"] is True and snap["stale_reason"] == "loop_crashed"
 
 
+# --------------------------------------------------------------- 推流健康
+
+def test_推流连着但没有事件不算降级():
+    """★ 2026-12-01 生产暴露：安静账户被挂了常年的「推流降级」。
+
+    `touch_stream()` 只在解析出事件后调；一个没有成交、没有资金费、
+    没有挂单变化的账户本来一条事件都不会有。把「没有说话」当成「坏了」，
+    界面就永远显示降级 —— 和 `POLL_STALE` 那次误报同一个错误。
+    """
+    now = 500_000
+    m = AccountMirror()
+    m.note_poll_ok(now)
+    m.note_stream_up()                     # 握手成功，但一条事件都没收到
+    stale, why, deg = evaluate_fresh(now_ms=now, last_ok_ts=now,
+                                     interval_s=45, stream_ok=m.stream_ok(),
+                                     stream_last_ts=m.stream_last_ts())
+    assert stale is False and deg is False, (
+        "连着但安静的推流被判成降级（reason=%s）" % why)
+
+
+def test_推流断了才算降级():
+    now = 500_000
+    m = AccountMirror()
+    m.note_stream_up()
+    m.note_stream_down()
+    m._stream_last_ts = now - P.STREAM_STALE_MS - 1
+    stale, why, deg = evaluate_fresh(now_ms=now, last_ok_ts=now,
+                                     interval_s=45, stream_ok=m.stream_ok(),
+                                     stream_last_ts=m.stream_last_ts())
+    assert deg is True and why == "stream_degraded"
+
+
+def test_快照里stale_reason与stale不许自相矛盾():
+    """`stale=false` 而 `stale_reason=stream_degraded` 会让只读其中一个字段的
+    客户端做出相反判断 —— 一个字段不许同时表达两件事。"""
+    m = AccountMirror()
+    now = 1_700_000_000_000
+    m.apply_account({"updateTime": now, "totalWalletBalance": 92.7}, now)
+    m.note_poll_ok(now)
+    m.note_stream_up()
+    snap = m.snapshot(now)
+    assert snap["stale"] is False
+    assert snap["stale_reason"] == "", (
+        "不陈旧却带着陈旧原因（%r）—— 会被读成「有问题」"
+        % snap["stale_reason"])
+
+
+def test_stream连接成功后必须把镜像标记为健康():
+    """光有 `note_stream_up()` 不算数：得证明连接成功那条路径真的调了它。
+
+    ★ 这个断言用 AST 而不是跑真连接：`UserDataWS.run()` 是个永不返回的
+      重连循环，测试里起它会引入一堆时序不确定性。而这里要守的事实很窄 ——
+      「握手成功之后有没有通知镜像」。静态检查足够，且不会假绿
+      （改成 `pass` 或改成 `note_stream_down()` 都会让它红）。
+    """
+    import ast
+    import inspect
+    from ai_trader.account import stream as ST
+    src = inspect.getsource(ST.UserDataWS)
+    tree = ast.parse("\n".join(
+        _strip_one_indent(src).splitlines()))
+    names = [n.func.attr for n in ast.walk(tree)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+    assert "note_stream_up" in names, (
+        "连接成功却没通知镜像 —— 安静账户会永远显示「推流降级」")
+    assert "note_stream_down" in names, "断开时没通知镜像"
+
+
+def _strip_one_indent(src: str) -> str:
+    lines = src.splitlines()
+    pad = min((len(l) - len(l.lstrip())) for l in lines if l.strip())
+    return "\n".join(l[pad:] if l.strip() else l for l in lines)
+
+
 # --------------------------------------------------------------- 推流应用
 
 def test_推流更新要先取旧值再应用_否则差永远是零():

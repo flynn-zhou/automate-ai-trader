@@ -45,6 +45,8 @@
        class="{{ 'on' if request.endpoint == 'decisions_page' }}">决策流</a>
     <a href="{{ url_for('dash.config_page') }}"
        class="{{ 'on' if request.endpoint == 'dash.config_page' }}">仓位配置</a>
+    <a href="{{ url_for('account_page') }}"
+       class="{{ 'on' if request.endpoint == 'account_page' }}">账户流场</a>
     <a href="/?token={{ cfg_token }}" target="_blank">实时看板 ↗</a>
   </nav>
   <span style="margin-left:auto"></span>

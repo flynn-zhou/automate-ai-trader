@@ -92,6 +92,68 @@ MUTATIONS = [
         "tests/test_cancel_warrant.py",
     ),
     (
+        "账户_时间戳倒退不判旧_缓存回放抓不到",
+        "ai_trader/account/mirror.py",
+        "    if l > 0 and n < l:\n        return False, \"data_old\"\n",
+        "    if False:\n        return False, \"data_old\"\n",
+        "形态 3「HTTP 200 但数据是旧的」失去唯一可靠的判据 —— "
+        "而这正是最隐蔽的一类失效（只看 HTTP 码永远是 200）",
+        "tests/test_account_mirror.py",
+    ),
+    (
+        "账户_强制陈旧不粘住_崩溃告警闪一下就消失",
+        "ai_trader/account/mirror.py",
+        "        if self._forced_reason:\n",
+        "        if False:\n",
+        "守卫喊的「强制陈旧」被下一次 snapshot 重新算回正常 → "
+        "「轮询崩了」这条 CRITICAL 只活一瞬间，人根本看不到",
+        "tests/test_account_mirror.py",
+    ),
+    (
+        "账户_推流算作同步成功_轮询死了也看不出来",
+        "ai_trader/account/mirror.py",
+        "    def note_stream_event(self) -> None:\n"
+        "        self.stream_events_total += 1\n"
+        "        self.touch_stream()\n",
+        "    def note_stream_event(self) -> None:\n"
+        "        self.stream_events_total += 1\n"
+        "        self.note_poll_ok()\n",
+        "推流成功被当成「同步成功」→ 轮询静默死掉后账户看起来仍然新鲜，"
+        "形态 1/2 永远抓不到，整个守卫设计归零",
+        "tests/test_account_guard.py",
+    ),
+    (
+        "账户_拉不到挂单就清空视图",
+        "ai_trader/account/poller.py",
+        "        ods = (data or {}).get(\"orders\")\n"
+        "        if ods is not None:\n"
+        "            self.mirror.apply_orders(ods)\n",
+        "        ods = (data or {}).get(\"orders\")\n"
+        "        if True:\n"
+        "            self.mirror.apply_orders(ods)\n",
+        "一次拉取失败被当成「账户上没有挂单」——"
+        "「读不到 ≠ 没有」的又一次翻版",
+        "tests/test_account_guard.py",
+    ),
+    (
+        "账户_状态过期仍开新仓",
+        "ai_trader/trading/engine.py",
+        "            if snap.get(\"stale\"):\n",
+        "            if False:\n",
+        "拿旧账户视图开新风险 —— 明知故犯；"
+        "stale 时拒开仓、放行平仓的不对称策略正是第 2 期的全部意义",
+        "tests/test_account_decision.py",
+    ),
+    (
+        "账户_循环静默不报_守卫死了没人知道",
+        "ai_trader/trading/engine.py",
+        "        if silent <= POLICY_LOOP_SILENT_MS:\n",
+        "        if True:\n",
+        "watchdog 自己死了却没人报 → 兜底和守兜底的一起静默，"
+        "系统拿着越来越旧的视图继续决策",
+        "tests/test_account_decision.py",
+    ),
+    (
         "压制_只跳过挂单不丢弃整批",
         "ai_trader/trading/engine.py",
         '                        "[挂单] %s 丢弃本批剩余的 %d 个动作'

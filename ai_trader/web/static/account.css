@@ -1,0 +1,207 @@
+/* 账户数据流场（docs/SPEC-账户模块.md §7）—— 深色、全屏、无卡片。
+   本文件只放布局与文本层（HUD / 证据带 / 侧栏 / 曲线面板），
+   所有数据可视化（层 0~4）在 account.js 的 Canvas 2D 里；
+   这里不掺任何数值逻辑——两处算同一个数迟早分叉。 */
+
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; overflow: hidden; }
+
+/* dash_base.html 的 main 是「窄栏居中」版式（max-width:1100px + padding），
+   本页要满屏。只在本页覆盖：block head 里的样式天然排在 base 的 <style> 之后。 */
+main {
+  max-width: none; margin: 0; padding: 0;
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+}
+
+:root {
+  --acct-mono: "JetBrains Mono","Cascadia Mono",Consolas,Menlo,monospace;
+  --acct-panel: #0b1119; --acct-line: #1b2530;
+  --acct-txt: #d7e2ee; --acct-dim: #6b7c8f;
+  --acct-cyan: #3fe0d0; --acct-amber: #f0b429; --acct-violet: #8f7bff;
+  --acct-red: #ff5566; --acct-white: #e8f2ff;
+  --band-h: 26px;   /* 证据带当前高度，由 account.js 每帧写入（收/展是动画的） */
+}
+
+#acct-root {
+  position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden;
+  background: radial-gradient(120% 95% at 42% 46%, #0a121b 0%, #05080c 62%, #03050a 100%);
+  font-family: var(--acct-mono); color: var(--acct-txt);
+  -webkit-user-select: none; user-select: none;
+}
+
+#acct-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; transition: filter .45s ease; }
+/* stale 时抽走 40% 饱和度：整幅画面的「颜色权威」下降，但文字层（DOM）不受影响，
+   证据带的精确性不能被视觉态连坐。 */
+#acct-canvas.acct-stale { filter: saturate(60%); }
+
+.acct-hide { display: none !important; }
+
+/* ---------------- 顶部 HUD（数值全部来自 snapshot 字段） ---------------- */
+#acct-hud {
+  position: absolute; left: 14px; top: 10px; z-index: 4;
+  display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap;
+  font-size: 12px; pointer-events: none; text-shadow: 0 0 10px #04070b;
+  max-width: calc(100% - 360px);
+}
+#acct-hud .hud-k { color: var(--acct-dim); letter-spacing: 1.4px; font-size: 10.5px; }
+#acct-hud .hud-v { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+#acct-hud .hud-v.up { color: var(--acct-cyan); }
+#acct-hud .hud-v.down { color: var(--acct-amber); }
+#acct-hud .hud-v.dim { color: var(--acct-dim); font-weight: 500; }
+#acct-hud .hud-sep { width: 1px; height: 13px; background: var(--acct-line); margin: 0 5px; align-self: center; }
+
+#acct-status {
+  position: absolute; right: 14px; top: 10px; z-index: 4;
+  display: flex; gap: 7px; flex-wrap: wrap; justify-content: flex-end;
+  font-size: 11px; pointer-events: none; max-width: 46%;
+}
+.chip2 {
+  padding: 2px 9px; border-radius: 999px; white-space: nowrap;
+  border: 1px solid var(--acct-line); background: rgba(11,17,25,.74);
+  color: var(--acct-dim); font-variant-numeric: tabular-nums;
+}
+.chip2 b { color: var(--acct-txt); font-weight: 600; }
+.chip2.ok { border-color: #1d4a45; color: var(--acct-cyan); }
+.chip2.warn { border-color: #5c4a20; color: var(--acct-amber); }
+.chip2.bad { border-color: #5c2229; color: var(--acct-red); }
+
+/* ---------------- stale 红带 ---------------- */
+#acct-stale-band {
+  position: absolute; left: 0; right: 0; top: 0; z-index: 6;
+  display: flex; gap: 12px; align-items: baseline;
+  padding: 6px 14px; font-size: 12px; letter-spacing: .4px;
+  color: #ffd9de; border-bottom: 1px solid var(--acct-red);
+  background: linear-gradient(90deg, #2a0a10, #54121b 42%, #2a0a10);
+  animation: acct-stale-pulse 1.7s ease-in-out infinite;
+}
+#acct-stale-band #acct-stale-extra { color: #ff9aa4; font-size: 11px; }
+@keyframes acct-stale-pulse {
+  0%, 100% { box-shadow: inset 0 -2px 10px rgba(255,85,102,.12); }
+  50%      { box-shadow: inset 0 -3px 24px rgba(255,85,102,.52); }
+}
+/* 红带出现时把 HUD/状态行推下去，避免压字 */
+#acct-root.acct-stale-mode #acct-hud,
+#acct-root.acct-stale-mode #acct-status { top: 36px; }
+
+/* ---------------- 角落小字：fps / 粒子数 / 降级 ---------------- */
+#acct-meta {
+  position: absolute; right: 12px; bottom: calc(var(--band-h) + 6px); z-index: 4;
+  display: flex; gap: 10px; align-items: center;
+  font-size: 10.5px; color: #4c5c6d; pointer-events: none; text-shadow: 0 0 8px #04070b;
+}
+#acct-meta #acct-degrade { color: var(--acct-amber); }
+#acct-meta #acct-hint { color: #3f4d5c; }
+
+#acct-toast {
+  position: absolute; left: 50%; bottom: calc(var(--band-h) + 22px); transform: translateX(-50%);
+  z-index: 8; padding: 5px 14px; border-radius: 4px; font-size: 11.5px;
+  background: rgba(10,17,25,.94); border: 1px solid #2b4a63; color: var(--acct-cyan);
+  pointer-events: none;
+}
+
+/* ---------------- 权益曲线面板（点核心展开） ---------------- */
+#acct-eq-panel {
+  position: absolute; left: 24px; top: 46px; z-index: 7;
+  width: min(560px, calc(100% - 48px));
+  background: rgba(8,13,20,.95); border: 1px solid var(--acct-line); border-radius: 6px;
+  box-shadow: 0 18px 44px rgba(0,0,0,.55);
+  display: flex; flex-direction: column;
+}
+#acct-eq-panel header {
+  display: flex; align-items: center; gap: 10px; padding: 7px 10px;
+  border-bottom: 1px solid var(--acct-line); font-size: 11.5px; color: var(--acct-dim);
+}
+#acct-eq-panel .p-title b { color: var(--acct-txt); font-variant-numeric: tabular-nums; }
+#acct-eq-panel .eqrange { display: flex; gap: 4px; margin-left: auto; }
+#acct-eq-panel .eqrange button, #acct-eq-panel header button {
+  background: #101a24; border: 1px solid var(--acct-line); color: var(--acct-dim);
+  border-radius: 4px; padding: 2px 9px; font: inherit; font-size: 11px; cursor: pointer;
+}
+#acct-eq-panel .eqrange button.on { background: #163244; border-color: #2f6f8f; color: #dff6ff; }
+#acct-eq-canvas { display: block; width: 100%; height: 190px; }
+#acct-eq-note { padding: 4px 10px 7px; font-size: 10.5px; color: #4c5c6d; }
+
+/* ---------------- 挂单侧栏（点轨道光点） ---------------- */
+#acct-side {
+  position: absolute; right: 0; top: 40px; bottom: var(--band-h); z-index: 7;
+  width: min(340px, 42%); display: flex; flex-direction: column;
+  background: rgba(8,13,20,.96); border-left: 1px solid var(--acct-line);
+  box-shadow: -18px 0 40px rgba(0,0,0,.5);
+}
+#acct-side header {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  border-bottom: 1px solid var(--acct-line); font-size: 11.5px; color: var(--acct-txt);
+}
+#acct-side header button {
+  margin-left: auto; background: none; border: 1px solid var(--acct-line);
+  color: var(--acct-dim); border-radius: 4px; padding: 0 7px; font: inherit; cursor: pointer;
+}
+#acct-side-body { flex: 1 1 auto; overflow: auto; padding: 8px 10px 14px; font-size: 11.5px; }
+#acct-side-body .kv { display: flex; gap: 8px; padding: 1px 0; }
+#acct-side-body .kv span { color: var(--acct-dim); flex: 0 0 96px; }
+#acct-side-body .kv b { color: var(--acct-txt); font-weight: 600; word-break: break-all; }
+#acct-side-body h5 { margin: 12px 0 5px; font-size: 10.5px; letter-spacing: 1.2px; color: #55677a; font-weight: 600; }
+#acct-side-body .life { padding: 2px 0; border-bottom: 1px solid rgba(27,37,48,.55); color: #a9b8c8; }
+#acct-side-body .life .t { color: #4c5c6d; margin-right: 6px; }
+#acct-side-body .life .k { color: var(--acct-violet); margin-right: 6px; }
+#acct-side-body .life .x { word-break: break-all; }
+
+/* ---------------- 层 5 · 证据带 ---------------- */
+#acct-drawer {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 5;
+  height: 26px; display: flex; flex-direction: column; overflow: hidden;
+  background: rgba(6,10,16,.9); border-top: 1px solid var(--acct-line);
+  backdrop-filter: blur(3px); transition: height .18s ease;
+}
+#acct-drawer.open { height: 40%; }
+
+#acct-drawer-head {
+  display: none; align-items: center; gap: 10px; flex: 0 0 auto;
+  padding: 5px 10px; border-bottom: 1px solid var(--acct-line);
+  font-size: 11px; color: var(--acct-dim);
+}
+#acct-drawer.open #acct-drawer-head { display: flex; }
+#acct-drawer-head .d-title { color: var(--acct-txt); letter-spacing: 1.2px; }
+#acct-drawer-head .d-tip { color: #46576a; white-space: nowrap; }
+#acct-count { white-space: nowrap; color: #55677a; }
+
+#acct-search {
+  flex: 1 1 auto; width: auto; min-width: 120px;
+  background: #0a1018; border: 1px solid var(--acct-line); border-radius: 4px;
+  color: var(--acct-txt); padding: 3px 8px; font: inherit; font-size: 11px;
+}
+#acct-search:focus { outline: none; border-color: #2f5d8a; }
+
+#acct-latest {
+  display: flex; align-items: center; gap: 10px; flex: 0 0 auto;
+  padding: 4px 12px; font-size: 11.5px; white-space: nowrap;
+  overflow: hidden; cursor: pointer;
+}
+#acct-drawer.open #acct-latest { display: none; }
+#acct-latest:hover { background: rgba(107,163,240,.08); }
+#acct-latest .t { color: #54667a; }
+#acct-latest .k { color: var(--acct-violet); }
+#acct-latest .x { color: var(--acct-txt); overflow: hidden; text-overflow: ellipsis; }
+#acct-latest.gap { background: rgba(255,85,102,.14); }
+#acct-latest.gap .k, #acct-latest.gap .x { color: #ff9aa4; font-weight: 700; }
+
+#acct-list { flex: 1 1 auto; min-height: 0; overflow: auto; display: none; padding-bottom: 6px; }
+#acct-drawer.open #acct-list { display: block; }
+
+.ev-row {
+  display: flex; gap: 8px; align-items: baseline;
+  padding: 1px 10px; font-size: 11.5px; line-height: 1.55;
+  border-bottom: 1px solid rgba(27,37,48,.5);
+  font-variant-numeric: tabular-nums; cursor: copy;
+}
+.ev-row:hover { background: rgba(107,163,240,.1); }
+.ev-row .t { flex: 0 0 auto; color: #54667a; }
+.ev-row .k { flex: 0 0 134px; color: var(--acct-violet); }
+.ev-row .s { flex: 0 0 auto; width: 62px; text-align: right; color: #3f4d5c; }
+.ev-row .x { flex: 1 1 auto; color: #c6d3e0; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.ev-row.heartbeat .x, .ev-row.heartbeat .k { color: #58697b; }
+.ev-row.stale .x, .ev-row.stale .k { color: #8b98a7; }
+.ev-row.risk .k, .ev-row.risk .x { color: #ff8d99; }
+.ev-row.gap { background: rgba(255,85,102,.13); border-bottom-color: rgba(255,85,102,.3); }
+.ev-row.gap .k, .ev-row.gap .x, .ev-row.gap .t { color: #ff9aa4; font-weight: 700; }
+.ev-empty { padding: 10px; color: #46576a; font-size: 11.5px; }

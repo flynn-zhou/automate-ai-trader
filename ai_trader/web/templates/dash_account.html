@@ -1,0 +1,95 @@
+{% extends "dash_base.html" %}
+{% block title %}账户数据流场{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="/static/account.css">
+{% endblock %}
+
+{% block body %}
+{# 账户数据流场（SPEC §7）。
+   数据只来自 /ws/account 的四种下行消息：account_hello / account_snapshot /
+   account_event / account_beat。页面不推断任何数字——算不出来就不画，
+   精确值一律落在底部证据带（那层是「如实」的唯一承载）。
+   令牌：登录态页面拿得到服务端现值（token 或全局 cfg_token），
+   与 board.js 的 ?token= / localStorage 规则叠加使用，后端的鉴权方式不用改。 #}
+<div id="acct-root" data-token="{{ token|default(auth_token|default(cfg_token, true), true)|e }}">
+
+  <canvas id="acct-canvas" aria-label="账户数据流场：核心=权益，轨道=挂单，河流=事件"></canvas>
+
+  {# stale 红带：只在 snapshot.stale 为真时出现。
+     stream_degraded 不算 stale（降级≠失联，SPEC §6.2 / §7.3），只在状态行显示。 #}
+  <div id="acct-stale-band" class="acct-hide" role="alert">
+    <span id="acct-stale-text">账户状态过期</span>
+    <span id="acct-stale-extra"></span>
+  </div>
+
+  <div id="acct-hud">
+    <span class="hud-k">EQUITY</span><span class="hud-v" id="acct-equity">--</span>
+    <span class="hud-sep"></span>
+    <span class="hud-k">AVAIL</span><span class="hud-v" id="acct-avail">--</span>
+    <span class="hud-sep"></span>
+    <span class="hud-k">BALANCE</span><span class="hud-v" id="acct-balance">--</span>
+    <span class="hud-sep"></span>
+    <span class="hud-k">UPNL</span><span class="hud-v" id="acct-upnl">--</span>
+    <span class="hud-sep"></span>
+    <span class="hud-k">挂单</span><span class="hud-v dim" id="acct-orders">--</span>
+    <span class="hud-k">持仓</span><span class="hud-v dim" id="acct-positions">--</span>
+  </div>
+
+  <div id="acct-status">
+    <span class="chip2" id="acct-chip-conn">连接中</span>
+    <span class="chip2" id="acct-chip-stale">stale --</span>
+    <span class="chip2 acct-hide" id="acct-chip-stream">推流降级</span>
+    <span class="chip2 acct-hide" id="acct-chip-gap">GAP 0</span>
+    <span class="chip2" id="acct-chip-beat">心跳 --</span>
+  </div>
+
+  <div id="acct-meta">
+    <span id="acct-fps">fps --</span>
+    <span id="acct-particles">粒子 0</span>
+    <span id="acct-degrade" class="acct-hide">已降级</span>
+    <span id="acct-hint">拖拽平移 · 滚轮缩放 · 空格冻结 · 点核心=权益曲线 · 点光点=挂单 · L 证据带 · F 全屏</span>
+  </div>
+
+  {# 层 1 的展开：权益曲线多尺度（60s / 5m / 1h / 24h）。
+     采样点来自环形缓冲里各 account_snapshot 的 equity，不插值、不外推。 #}
+  <section id="acct-eq-panel" class="acct-hide" aria-label="权益曲线">
+    <header>
+      <span class="p-title">权益轨迹 <b id="acct-eq-last">--</b></span>
+      <span class="eqrange">
+        <button type="button" data-range="60000" class="on">60s</button>
+        <button type="button" data-range="300000">5m</button>
+        <button type="button" data-range="3600000">1h</button>
+        <button type="button" data-range="86400000">24h</button>
+      </span>
+      <button type="button" id="acct-eq-close" title="关闭 (Esc)">×</button>
+    </header>
+    <canvas id="acct-eq-canvas"></canvas>
+    <div id="acct-eq-note">采样点 --</div>
+  </section>
+
+  {# 层 2 的展开：点轨道光点 → 该单当前字段 + 事件带里的生命周期 #}
+  <aside id="acct-side" class="acct-hide" aria-label="挂单详情">
+    <header><span id="acct-side-title">挂单</span><button type="button" id="acct-side-close" title="关闭 (Esc)">×</button></header>
+    <div id="acct-side-body"></div>
+  </aside>
+
+  {# 层 5 · 证据带：默认 1 行（最新一条），L 或点击展开到 40% #}
+  <section id="acct-drawer" aria-label="证据带">
+    <div id="acct-drawer-head">
+      <span class="d-title">证据带</span>
+      <input id="acct-search" type="search" autocomplete="off" spellcheck="false"
+             placeholder="搜索 kind / client_id / 金额（如 ORDER_FILLED、aos_、0.02）">
+      <span id="acct-count">0 条</span>
+      <span class="d-tip">点一行复制 · L 收起</span>
+    </div>
+    <div id="acct-latest" title="点击展开证据带 (L)">
+      <span class="t">--</span><span class="k">--</span><span class="x">等待 /ws/account 数据…</span>
+    </div>
+    <div id="acct-list"></div>
+  </section>
+
+  <div id="acct-toast" class="acct-hide"></div>
+</div>
+<script src="/static/account.js"></script>
+{% endblock %}

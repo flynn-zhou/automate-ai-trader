@@ -90,10 +90,18 @@ def _env(ex, gate="买卖"):
     st = SimpleNamespace()
     st.ex = ex
     st.db = _DB()
+    # 账户镜像（第 2 期）：None = 没有账户视角，回落成原来的 REST 现查。
+    # 这个文件测的是**闸门自己的纪律**（够用即停 / 不撤 reduceOnly …），
+    # 所以给它 None，走改造前那条路。stale 相关行为在
+    # `test_account_decision.py` 里单独测。
+    st.account = None
     st._sizing_params = lambda: {"sizing.leverage": 22.0}
     # 只绑这一条链上真正用到的方法（产品代码里没有 getattr 兜底）
     for name in ("_gate_pending_margin", "_pending_need_margin",
                  "_reclaim_margin", "_place_pending_order",
+                 # 归属判定的唯一口径（账本优先、前缀兜底）：
+                 # 两条撤单路径都要经过它，必须绑真实现
+                 "_is_ours",
                  # 2026-11-25 晚：保证金不足会推飞书（按小时节流）。
                  "_push"):
         setattr(st, name, getattr(E.DecisionEngine, name).__get__(st))

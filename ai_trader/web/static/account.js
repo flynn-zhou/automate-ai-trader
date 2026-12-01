@@ -1,0 +1,1784 @@
+/* 账户数据流场（docs/SPEC-账户模块.md §7）。
+   ---------------------------------------------------------------- 设计立场
+   §7.1 的张力是「炫酷 ↔ 如实」。做法不是折中，而是分两层：
+     · 视觉层（Canvas 2D，占满屏）：一眼看清账户此刻的**形状**，可以粗略；
+     · 证据层（底部等宽文本带）：一行不差，可搜索可回溯，**必须精确**。
+   所以本文件里所有视觉元素都从真实字段算出来（§7.4 第 1 条）：
+     核心半径 = log(equity)…         ← snapshot.equity
+     内核亮度 = available/equity     ← snapshot.available
+     轨道半径 = notional/equity      ← order.notional（缺失时 qty*price）
+     轨道角度 = 距成交的百分比        ← order.price vs 持仓的 mark
+     壳厚度   = 仓位名义/权益         ← position.qty*mark / equity
+     壳颜色   = 浮盈浮亏连续插值      ← position.upnl
+     河流光条 = kind/金额/时间        ← event.kind / payload / ts
+   算不出来的就不画（例如没有 mark 价时，光点画成空心圆并标注「无行情」），
+   不做任何装饰性运动；唯一允许的例外是层 0 那层极低对比度的粒子噪声（代表时间在走）。
+
+   数据只来自 /ws/account 的四种消息；seq 空洞一律在证据带插红色 [GAP] 记录。 */
+(function () {
+  "use strict";
+
+  /* ============================================================ 0. 令牌与地址
+     与 board.js 完全同一套规则（第 N 轮结论）：
+       https（走域名/反代）-> 同源 wss://<location.host>/...
+       http （本地直连 8090）-> 端口 +1（8091）
+       令牌：地址栏 ?token= > 服务端注入 > localStorage
+     路径换成 /ws/account（后端的鉴权与端口完全复用，不用另开一套）。 */
+  var WS_PORT = (location.port ? parseInt(location.port, 10) + 1 : 8091);
+  var ROOT = document.getElementById("acct-root");
+  var BOOT_TOKEN = (ROOT && ROOT.getAttribute("data-token")) || "";
+
+  var TOKEN = (function () {
+    var m = /[?&]token=([^&#]+)/.exec(location.search || "");
+    if (m) {
+      var v = decodeURIComponent(m[1]);
+      try { localStorage.setItem("ai_token", v); } catch (e) {}
+      return v;
+    }
+    if (BOOT_TOKEN) {                     /* 登录态页面拿到的服务端现值，比 localStorage 可靠 */
+      try { localStorage.setItem("ai_token", BOOT_TOKEN); } catch (e) {}
+      return BOOT_TOKEN;
+    }
+    try { return localStorage.getItem("ai_token") || ""; } catch (e) { return ""; }
+  })();
+
+  var WS_URL = (function () {
+    var scheme = location.protocol === "https:" ? "wss://" : "ws://";
+    var host = location.protocol === "https:" ? location.host
+                                              : location.hostname + ":" + WS_PORT;
+    return scheme + host + "/ws/account" +
+           (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
+  })();
+
+  /* ============================================================ 1. DOM & 常量 */
+  function $(id) { return document.getElementById(id); }
+  var cv = $("acct-canvas");
+  var ctx = cv ? cv.getContext("2d") : null;
+  var drawer = $("acct-drawer"), latestEl = $("acct-latest");
+  var listEl = $("acct-list"), searchEl = $("acct-search"), countEl = $("acct-count");
+  var eqPanel = $("acct-eq-panel"), eqc = $("acct-eq-canvas");
+  var eqNote = $("acct-eq-note"), eqLast = $("acct-eq-last");
+  var sideEl = $("acct-side"), sideBody = $("acct-side-body"), sideTitle = $("acct-side-title");
+  var staleBand = $("acct-stale-band"), staleText = $("acct-stale-text"), staleExtra = $("acct-stale-extra");
+  var toastEl = $("acct-toast");
+  var elFps = $("acct-fps"), elParts = $("acct-particles"), elDegrade = $("acct-degrade");
+  var elChips = {
+    conn: $("acct-chip-conn"), stale: $("acct-chip-stale"),
+    stream: $("acct-chip-stream"), beat: $("acct-chip-beat"), gap: $("acct-chip-gap")
+  };
+  var hud = {
+    equity: $("acct-equity"), avail: $("acct-avail"), balance: $("acct-balance"),
+    upnl: $("acct-upnl"), orders: $("acct-orders"), positions: $("acct-positions")
+  };
+
+  var CAP = 2000;                 /* SPEC §7.5：前端环形缓冲保留最近 2000 条事件 */
+  var RB_LIFE = 11000;            /* 光条寿命（ms），§7.2「8~12s 淡出」 */
+  var REF_DIST_PCT = 2.0;         /* 距成交的百分比满量程：2% 之外视作「离得很远」 */
+  var ROW_CAP = 600;              /* 证据带一次最多渲染多少行（其余靠搜索缩小） */
+  var BAND_OPEN_FRAC = 0.4;       /* §7.2 层 5：展开到约 40% 高度 */
+
+  var GROUP = {
+    BALANCE_CHANGED: "balance",
+    POSITION_CHANGED: "pos",
+    ORDER_NEW: "order", ORDER_PARTIAL: "order", LEVERAGE_CHANGED: "order",
+    ORDER_FILLED: "fill",
+    ORDER_CANCELED: "cancel", ORDER_EXPIRED: "cancel",
+    MARGIN_CALL: "risk", ACCOUNT_DIVERGENCE: "risk",
+    LOOP_HEARTBEAT: "loop", LOOP_DIED: "loop", LOOP_SILENT: "loop",
+    STREAM_GAP: "stale", POLL_STALE: "stale"
+  };
+  var GC = {
+    balance: "#3fe0d0", pos: "#4aa3ff", order: "#8f7bff", fill: "#e8f2ff",
+    cancel: "#f0b429", risk: "#ff5566", loop: "#3a4655", stale: "#8b98a7", other: "#7f8fa0"
+  };
+  /* 每条光条有固定「泳道」：颜色之外还有位置编码（§7.4 第 4 条色盲可用） */
+  var GLANE = { balance: 0.26, pos: 0.36, order: 0.46, fill: 0.56,
+                cancel: 0.66, risk: 0.75, loop: 0.84, stale: 0.90, other: 0.50 };
+  var GLOWALPHA = { loop: 0.10, stale: 0.40 };
+
+  var REASON_CN = {
+    "": "正常", stream_down: "推流断开", poll_timeout: "轮询超时", poll_failed: "轮询失败",
+    data_old: "数据陈旧", loop_crashed: "同步循环崩溃", loop_died: "同步循环已退出",
+    never_synced: "从未同步", stream_degraded: "推流降级"
+  };
+
+  /* ============================================================ 2. 工具 */
+  function num(v, d) {
+    var n = Number(v);
+    return isFinite(n) ? n : (d === undefined ? 0 : d);
+  }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function pad(n, w) { var s = String(n); while (s.length < w) s = "0" + s; return s; }
+  function fmtTs(ts) {
+    var t = num(ts, 0);
+    if (!t) return "--:--:--.---";
+    var d = new Date(t);
+    return pad(d.getHours(), 2) + ":" + pad(d.getMinutes(), 2) + ":" +
+           pad(d.getSeconds(), 2) + "." + pad(d.getMilliseconds(), 3);
+  }
+  function fx(v, dp) { return num(v, 0).toFixed(dp === undefined ? 2 : dp); }
+  function fs(v, dp) { var n = num(v, 0); return (n >= 0 ? "+" : "") + n.toFixed(dp === undefined ? 2 : dp); }
+  function wrapText(s, n) {
+    var out = [], i;
+    s = String(s == null ? "" : s);
+    if (!s) return [""];
+    for (i = 0; i < s.length; i += n) out.push(s.slice(i, i + n));
+    return out;
+  }
+  function emptySnap() {
+    return {
+      ts: 0, balance: 0, unrealized: 0, equity: 0, available: 0,
+      open_order_margin: 0, stale: false, stale_reason: "", age_ms: 0,
+      positions: [], orders: []
+    };
+  }
+
+  /* ============================================================ 3. 状态 */
+  var S = {
+    snap: emptySnap(), hasSnap: false,
+    lastSeq: 0, gapCount: 0, unknownMsg: 0,
+    stale: false, staleReason: "", staleSince: 0, streamDegraded: false,
+    frozen: false, degraded: false,
+    bandOpen: false, eqOpen: false, sideOpen: false,
+    eqRange: 60000,
+    hover: null, dragging: false,
+    view: { panX: 0, panY: 0, zoom: 1 },
+    lastMsgAt: 0, conn: "连接中", wsOk: false, reconnect: 0,
+    beat: null, lastShockAt: 0, disabled: false
+  };
+
+  /* 事件环形缓冲：EV 定长 2000，evHead 为下一个写入位 */
+  var EV = new Array(CAP), evHead = 0, evN = 0;
+  var RIBS = [];        /* 层 4 光条 */
+  var SPARKS = [];      /* 爆炸/冲击粒子 */
+  var WAVES = [];       /* 层 1 冲击波 */
+  var ORB = {};         /* 层 2 每张挂单的动画态，key = client_id */
+  var EQ = [];          /* 权益采样（只有 account_snapshot 里带 equity） */
+  var NOISE = [];       /* 层 0 粒子噪声 */
+  var DENS = new Array(60); for (var di = 0; di < 60; di++) DENS[di] = 0;
+  var densSec = Math.floor(Date.now() / 1000);
+
+  var W = 0, H = 0, DPR = 1;
+  var LAY = { cx: 0, cy: 0, coreR: 40, playH: 300, bandH: 26 };
+  var HIT = { dots: [], ribs: [] };
+  var simNow = Date.now();
+  var rafId = 0, lastReal = 0;
+  var bandDirty = true, hudDirty = true;
+  var lastHudPush = 0, lastBandPush = 0;
+  var toastTimer = 0;
+  var frameErr = 0;
+
+  /* ============================================================ 4. 事件接入 */
+  function evCount() { return evN; }
+  function evNewest(i) {
+    if (i < 0 || i >= evN) return null;
+    return EV[((evHead - 1 - i) % CAP + CAP) % CAP];
+  }
+  function pushRec(r) {
+    EV[evHead] = r;
+    evHead = (evHead + 1) % CAP;
+    if (evN < CAP) evN++;
+    bumpDensity(r);
+    bandDirty = true;
+  }
+  function rollDensity(nowSec) {
+    while (densSec < nowSec) {
+      DENS.shift();
+      DENS.push(0);
+      densSec++;
+    }
+  }
+  function bumpDensity(r) {
+    var s = Math.floor(num(r.ts, Date.now()) / 1000);
+    var nowSec = Math.floor(Date.now() / 1000);
+    if (s > nowSec) s = nowSec;                 /* 交易所时钟略快时归到当前秒 */
+    var ago = nowSec - s;
+    if (ago < 0 || ago >= 60) return;          /* 60 秒窗口外的旧事件不计密度（不编造） */
+    DENS[59 - ago] = (DENS[59 - ago] || 0) + 1;
+  }
+
+  function normRec(e) {
+    var payload = (e.payload && typeof e.payload === "object") ? e.payload : {};
+    return {
+      seq: num(e.seq, 0),
+      ts: num(e.ts, 0),
+      kind: String(e.kind || ""),
+      client_id: String(e.client_id || ""),
+      reason: String(e.reason || ""),
+      payload: payload,
+      /* text 是「如实」的唯一承载：原样保存，前端绝不重新格式化覆盖它 */
+      text: (e.text === undefined || e.text === null) ? "" : String(e.text),
+      gap: false,
+      _hay: null
+    };
+  }
+
+  function ingestEvent(raw, seeding) {
+    if (!raw || typeof raw !== "object") return;
+    var rec = normRec(raw);
+    var seq = rec.seq;
+
+    /* --- seq 连续性：空洞必须肉眼可见（SPEC §7.6 一致性断言） ---
+       先判定、再入列、最后把 [GAP] 记录压在最上面：
+       这样收起状态下那一行就是它，不会被紧随其后的事件顶掉。
+       另外状态行有一个常驻的 GAP 计数（见 refreshHud），不会随时间滚走。 */
+    var hole = null;
+    if (seq > 0 && S.lastSeq > 0) {
+      if (seq === S.lastSeq + 1) { /* 连续 */ }
+      else if (seq > S.lastSeq + 1) hole = { gap: true, from: S.lastSeq, to: seq };
+      else if (seq === S.lastSeq) return;        /* 同一条重发（重连后 hello 重叠），丢弃 */
+      else hole = { gap: false, from: S.lastSeq, to: seq };
+    }
+    if (seq > 0) S.lastSeq = seq;
+
+    if (rec.kind === "BALANCE_CHANGED") applyBalanceEvent(rec);
+    applyEventToOrbit(rec);
+    pushRec(rec);
+    spawnRibbon(rec, !!seeding);
+    if (hole) {
+      if (hole.gap) pushGap(hole.from, hole.to, rec.ts);
+      else pushSeqReset(hole.from, hole.to, rec.ts);   /* seq 回退 = 重启/清表，也是事实 */
+    }
+  }
+
+  function pushGap(from, to, ts) {
+    var rec = {
+      seq: to, ts: num(ts, Date.now()), kind: "GAP", client_id: "", reason: "seq_gap",
+      payload: {}, gap: true,
+      text: "[GAP seq " + from + "→" + to + "]（前端收到的序号不连续，中间 " +
+            (to - from - 1) + " 条没有到；这不是幻觉，去 account_events 表按 seq 区间查）",
+      _hay: null
+    };
+    S.gapCount++;
+    pushRec(rec);
+    if (window.console && console.warn) console.warn("[account] seq 空洞 " + from + " → " + to);
+  }
+  function pushSeqReset(from, to, ts) {
+    var rec = {
+      seq: to, ts: num(ts, Date.now()), kind: "SEQ_RESET", client_id: "", reason: "seq_reset",
+      payload: {}, gap: true,
+      text: "[SEQ 回退 " + from + "→" + to + "]（序号从头开始：服务端重启或事件表被清空）",
+      _hay: null
+    };
+    pushRec(rec);
+    if (window.console && console.warn) console.warn("[account] seq 回退 " + from + " → " + to);
+  }
+
+  function spawnRibbon(rec, backfill) {
+    if (!rec) return;
+    var speed = (W > 0 ? W + 60 : 1000) / (RB_LIFE / 1000);
+    var age = 0;
+    /* hello 带回的 recent 是历史：只有「此刻仍在河流窗口内」的才画，
+       且位置按它自己的时间戳回退——不把旧事件伪装成刚发生。 */
+    if (backfill) {
+      age = simNow - num(rec.ts, simNow);
+      if (age < 0) age = 0;
+      if (age > RB_LIFE) return;
+    }
+    var g = GROUP[rec.kind] || "other";
+    var mag = evMagnitude(rec);
+    var w = 26 + 150 * clamp(Math.log1p(mag) / Math.log1p(3000), 0, 1);
+    var jitter = (((rec.seq || 1) * 2654435761) % 1000) / 1000 - 0.5;
+    RIBS.push({
+      rec: rec, g: g, w: w,
+      x: (W > 0 ? W - 26 : 800) - speed * (age / 1000),
+      lane: (GLANE[g] !== undefined ? GLANE[g] : 0.5) + jitter * 0.024,
+      t0: simNow - age, life: RB_LIFE
+    });
+    while (RIBS.length > 420) RIBS.shift();     /* 极端风暴下也不能把内存吃光 */
+  }
+
+  /* 光条宽度 ∝ 金额/数量：按优先级取第一个有意义的量纲（全都是后端原字段） */
+  function evMagnitude(rec) {
+    var p = rec.payload || {};
+    var m = num(p.notional, 0);
+    if (!m) m = Math.abs(num(p.amount, 0));
+    if (!m) m = Math.abs(num(p.delta, 0));
+    if (!m) m = Math.abs(num(p.qty, 0) * num(p.price, 0));
+    if (!m) m = Math.abs(num(p.qty, 0));
+    if (!m) m = Math.abs(num(p.upnl, 0));
+    return m;
+  }
+
+  /* 余额变化 → 冲击波：涨=青色向外扩散，跌=琥珀色向内收缩（0.6s 衰减） */
+  function applyBalanceEvent(rec) {
+    var p = rec.payload || {};
+    var d = num(p.delta, 0);
+    if (!d) d = num(p.amount, 0);
+    if (!d) d = num(p.balance, 0);
+    if (d) shock(d);
+    S.lastShockAt = simNow;
+  }
+  function shock(delta) {
+    if (!delta) return;
+    WAVES.push({
+      dir: delta > 0 ? 1 : -1,
+      color: delta > 0 ? "#3fe0d0" : "#f0b429",
+      power: clamp(Math.abs(delta) / 20, 0.15, 1),
+      t0: simNow
+    });
+    if (WAVES.length > 12) WAVES.shift();
+  }
+
+  function applyEventToOrbit(rec) {
+    var id = rec.client_id;
+    if (!id) return;
+    var st = ORB[id];
+    if (rec.kind === "ORDER_CANCELED" || rec.kind === "ORDER_EXPIRED") {
+      if (st) { st.state = "absorb"; st.t0 = simNow; }
+    } else if (rec.kind === "ORDER_FILLED") {
+      if (st) { st.state = "burst"; st.t0 = simNow; }
+    } else if (rec.kind === "ORDER_PARTIAL") {
+      if (st) sparkBurst(st.lx, st.ly, "#e8f2ff", 8, 0.6);
+    } else if (rec.kind === "ORDER_NEW") {
+      if (!st) ORB[id] = newOrbState();
+    }
+  }
+
+  function newOrbState() {
+    return {
+      ang: Math.PI * 0.5, angT: Math.PI * 0.5, contact: 0, contactT: 0,
+      trail: [], state: "live", t0: 0, seenAt: simNow, lastPush: 0,
+      lx: LAY.cx, ly: LAY.cy, distPct: -1, unknown: true, spawned: false
+    };
+  }
+
+  /* ---------------- snapshot ---------------- */
+  function applySnapshot(s) {
+    if (!s || typeof s !== "object") return;
+    var prev = S.snap;
+    var n = emptySnap();
+    n.ts = num(s.ts, 0);
+    n.balance = num(s.balance, 0);
+    n.unrealized = num(s.unrealized, 0);
+    n.equity = num(s.equity, 0);
+    n.available = num(s.available, 0);
+    n.open_order_margin = num(s.open_order_margin, 0);
+    n.stale = !!s.stale;
+    n.stale_reason = String(s.stale_reason || "");
+    n.age_ms = num(s.age_ms, 0);
+    n.positions = Array.isArray(s.positions) ? s.positions : [];
+    n.orders = Array.isArray(s.orders) ? s.orders : [];
+
+    /* 余额对不上的情况（轮询快照才看得出）：只在最近 3 秒没有 BALANCE_CHANGED 时补一次冲击波，
+       避免同一笔余额变化被「事件 + 快照差值」渲染两遍。 */
+    if (prev.ts && prev.balance !== 0 && n.balance !== 0 &&
+        n.balance !== prev.balance && simNow - S.lastShockAt > 3000) {
+      shock(n.balance - prev.balance);
+    }
+
+    S.snap = n;
+    S.hasSnap = true;
+    pushEquity(n.ts || Date.now(), n.equity);
+    computeStale();
+    hudDirty = true;
+  }
+
+  function computeStale() {
+    var sn = S.snap || emptySnap();
+    var reason = String(sn.stale_reason || "");
+    var st = !!sn.stale;
+    /* SPEC §6.2 / §7.3：stream_degraded 是降级不是失联，绝不能当成 stale */
+    if (reason === "stream_degraded") st = false;
+    S.streamDegraded = (reason === "stream_degraded");
+    if (st && !S.stale) S.staleSince = Date.now();
+    if (!st) S.staleSince = 0;
+    S.stale = st;
+    S.staleReason = reason;
+    if (cv) {
+      if (st) cv.classList.add("acct-stale"); else cv.classList.remove("acct-stale");
+    }
+    if (ROOT) {
+      if (st) ROOT.classList.add("acct-stale-mode"); else ROOT.classList.remove("acct-stale-mode");
+    }
+  }
+
+  /* 权益采样：只收 account_snapshot 里真实出现的 equity，不插值、不外推。
+     超过 7200 点（约 2 小时 1s 级）后抽稀一半——分辨率自动变粗，仍然全是真采样。 */
+  function pushEquity(ts, eq) {
+    if (!isFinite(eq) || eq <= 0) return;
+    ts = num(ts, Date.now()) || Date.now();
+    if (EQ.length && ts - EQ[EQ.length - 1].t < 900) return;
+    EQ.push({ t: ts, eq: eq });
+    if (EQ.length > 7200) {
+      var out = [], i;
+      for (i = 0; i + 1 < EQ.length; i += 2) out.push(EQ[i]);
+      EQ = out;
+    }
+  }
+  function eqSamples(spanMs) {
+    var cut = simNow - spanMs, out = [], i;
+    for (i = EQ.length - 1; i >= 0; i--) {
+      if (EQ[i].t >= cut) out.push(EQ[i]);
+      else break;
+    }
+    out.reverse();
+    return out;
+  }
+
+  function applyBeat(msg) {
+    S.beat = { ts: num(msg.ts, Date.now()), stats: (msg.stats && typeof msg.stats === "object") ? msg.stats : {} };
+    hudDirty = true;
+  }
+
+  function ingestRecent(list) {
+    if (!list || !list.length) return;
+    var i;
+    if (!S.lastSeq) {
+      /* 首次连接：把 recent 当作基线，不报空洞（前端本来就没有前文） */
+      for (i = 0; i < list.length; i++) ingestEvent(list[i], true);
+      return;
+    }
+    for (i = 0; i < list.length; i++) ingestEvent(list[i], true);
+  }
+
+  /* ============================================================ 5. 布局 */
+  function layout() {
+    var w = (ROOT && ROOT.clientWidth) || window.innerWidth || 1024;
+    var h = (ROOT && ROOT.clientHeight) || window.innerHeight || 700;
+    DPR = Math.min(2, window.devicePixelRatio || 1);
+    if (w !== W || h !== H) {
+      W = w; H = h;
+      if (cv) {
+        cv.width = Math.max(1, Math.round(W * DPR));
+        cv.height = Math.max(1, Math.round(H * DPR));
+      }
+      /* 降级后不许被 resize 顺手复活：NOISE 被清空是「已关掉」，不是「还没建」 */
+      if (!NOISE.length && !S.degraded) initNoise();
+    }
+    var bandH = drawer ? drawer.offsetHeight : 26;
+    LAY.bandH = bandH;
+    if (ROOT) ROOT.style.setProperty("--band-h", bandH + "px");
+    LAY.playH = Math.max(140, H - bandH);
+    LAY.cx = W * 0.42 + S.view.panX;
+    LAY.cy = LAY.playH * 0.5 + S.view.panY;
+
+    var base = Math.min(W, LAY.playH) * 0.125;
+    var eq = num(S.snap.equity, 0);
+    /* 半径 ∝ log(equity)：线性会让 106.94 → 104.2 看不出变化（§7.2 层 1） */
+    var r = eq > 0 ? base * (1 + 1.6 * Math.log(eq / 100)) : base * 0.5;
+    LAY.coreR = clamp(r, base * 0.42, base * 2.2) * S.view.zoom;
+  }
+
+  function initNoise() {
+    NOISE = [];
+    var i;
+    for (i = 0; i < 140; i++) {
+      NOISE.push({
+        x: Math.random(), y: Math.random(),
+        vx: (Math.random() - 0.5) * 0.005,
+        vy: (Math.random() - 0.5) * 0.003,
+        a: 0.014 + Math.random() * 0.03
+      });
+    }
+  }
+
+  /* ============================================================ 6. 每帧推进 */
+  function stepSim(dt) {
+    var i;
+
+    /* 层 4 光条左移 */
+    var speed = (W + 60) / (RB_LIFE / 1000);
+    for (i = RIBS.length - 1; i >= 0; i--) {
+      RIBS[i].x -= speed * dt;
+      if (RIBS[i].x + RIBS[i].w < -40 || simNow - RIBS[i].t0 > RIBS[i].life) RIBS.splice(i, 1);
+    }
+
+    /* 粒子 */
+    var cap = S.degraded ? 300 : 800;
+    for (i = SPARKS.length - 1; i >= 0; i--) {
+      var p = SPARKS[i];
+      p.life += dt * 1000;
+      if (p.life >= p.ttl) { SPARKS.splice(i, 1); continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= 0.985;
+      p.vy *= 0.985;
+      p.vy += 6 * dt;
+    }
+    while (SPARKS.length > cap) SPARKS.shift();
+    while (WAVES.length && simNow - WAVES[0].t0 > 700) WAVES.shift();
+
+    /* 层 0 噪声漂移（允许的「时间在走」，对比度极低） */
+    if (!S.degraded) {
+      for (i = 0; i < NOISE.length; i++) {
+        var n = NOISE[i];
+        n.x += n.vx * dt; n.y += n.vy * dt;
+        if (n.x < 0) n.x += 1; if (n.x > 1) n.x -= 1;
+        if (n.y < 0) n.y += 1; if (n.y > 1) n.y -= 1;
+      }
+    }
+
+    stepOrbits(dt);
+  }
+
+  function stepOrbits(dt) {
+    var orders = S.snap.orders || [];
+    var eq = Math.max(1, num(S.snap.equity, 0));
+    var mark = 0, i;
+    var ps = S.snap.positions || [];
+    for (i = 0; i < ps.length; i++) {
+      var m = num(ps[i].mark, 0);
+      if (m > 0) { mark = m; break; }
+    }
+    var seen = {};
+
+    for (i = 0; i < orders.length; i++) {
+      var o = orders[i] || {};
+      var id = String(o.client_id || o.order_id || ("__" + i));
+      seen[id] = 1;
+      var st = ORB[id];
+      if (!st) st = ORB[id] = newOrbState();
+      st.seenAt = simNow;
+
+      /* 距成交的百分比：真实字段（标记价 vs 挂单价）。没有标记价就是「算不出来」，
+         光点画空心圆，面板里写「无行情」，绝不猜一个数出来。 */
+      var px = num(o.price, 0);
+      var distPct = (px > 0 && mark > 0) ? Math.abs(px - mark) / px * 100 : -1;
+      st.distPct = distPct;
+      st.unknown = distPct < 0;
+      var closeness = distPct < 0 ? 0 : clamp(1 - distPct / REF_DIST_PCT, 0, 1);
+      st.contactT = closeness;
+      st.angT = -Math.PI * 0.5 + (1 - closeness) * Math.PI * 2;
+
+      st.ang += (st.angT - st.ang) * Math.min(1, dt * 5);
+      st.contact += (st.contactT - st.contact) * Math.min(1, dt * 4);
+
+      /* 尾迹只在「数据推动」时留痕：没有数据变化就不该有运动（§7.4 第 1 条） */
+      var trailCap = S.degraded ? 8 : 16;      /* 降级：尾迹减半 */
+      if (st.state === "live" && Math.abs(st.angT - st.ang) > 0.006 && simNow - st.lastPush > 34) {
+        st.trail.push({ a: st.ang, k: st.contact, t: simNow });
+        st.lastPush = simNow;
+        while (st.trail.length > trailCap) st.trail.shift();
+      }
+      if (st.state === "live") st.spawned = false;
+      if (st.state === "burst" && !st.spawned) {
+        st.spawned = true;
+        sparkBurst(st.lx, st.ly, "#e8f2ff", 26, 1);
+      }
+    }
+
+    for (var id2 in ORB) {
+      if (!Object.prototype.hasOwnProperty.call(ORB, id2)) continue;
+      var s2 = ORB[id2];
+      if (s2.state === "live" && !seen[id2] && simNow - s2.seenAt > 1500) {
+        s2.state = "absorb";      /* 快照里没了（撤了/成交了）：吸进核心 */
+        s2.t0 = simNow;
+      }
+      /* 已经不在快照里的单（成交后立刻消失）：粒子也得炸出来，否则「成交」就没画面 */
+      if (s2.state === "burst" && !s2.spawned) {
+        s2.spawned = true;
+        sparkBurst(s2.lx, s2.ly, "#e8f2ff", 26, 1);
+      }
+      if (s2.state === "absorb" && simNow - s2.t0 > 700) delete ORB[id2];
+      else if (s2.state === "burst" && simNow - s2.t0 > 60) delete ORB[id2];
+    }
+  }
+
+  function sparkBurst(x, y, color, n, scale) {
+    var i, cap = S.degraded ? 300 : 800;
+    if (x === undefined || y === undefined) return;
+    if (PART_LEN() >= cap) return;
+    for (i = 0; i < n && PART_LEN() < cap; i++) {
+      var a = Math.random() * Math.PI * 2;
+      var sp = (30 + Math.random() * 130) * (scale || 1);
+      SPARKS.push({
+        x: x, y: y,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        life: 0, ttl: 600 + Math.random() * 700,
+        color: color, r: 1 + Math.random() * 1.8
+      });
+    }
+  }
+  function PART_LEN() { return SPARKS.length; }
+
+  /* ============================================================ 7. 绘制 */
+  function draw(now) {
+    if (!ctx || !W || !H) return;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    HIT.dots.length = 0;
+    HIT.ribs.length = 0;
+
+    drawField(now);
+    drawShells(now);
+    drawOrbits(now);
+    drawCore(now);
+    drawSparks(now);
+    drawRiver(now);
+    drawDensity(now);
+    drawEdgePulse(now);
+    drawTooltip();
+    drawFrozenTag(now);
+  }
+
+  /* ---- 层 0 · 场底 ---- */
+  function drawField(now) {
+    var g = ctx.createRadialGradient(LAY.cx, LAY.cy, 0, LAY.cx, LAY.cy, Math.max(W, LAY.playH) * 0.9);
+    g.addColorStop(0, "#0b141d");
+    g.addColorStop(0.45, "#070d14");
+    g.addColorStop(1, "#03060a");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, LAY.playH);
+
+    /* 网格：stale 时抖动 —— 「过期」必须能在画面上看见，不能只靠一条红带 */
+    var jx = S.stale ? Math.sin(now * 0.031) * 2.2 : 0;
+    var jy = S.stale ? Math.cos(now * 0.027) * 2.2 : 0;
+    var gs = 64 * S.view.zoom;
+    if (gs < 22) gs = 22;
+    var ox = (((LAY.cx + jx) % gs) + gs) % gs;
+    var oy = (((LAY.cy + jy) % gs) + gs) % gs;
+    ctx.strokeStyle = S.stale ? "rgba(130,95,105,.10)" : "rgba(70,110,140,.075)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    var x, y, guard = 0;
+    for (x = ox; x < W && guard < 400; x += gs, guard++) {
+      ctx.moveTo(Math.round(x) + 0.5, 0);
+      ctx.lineTo(Math.round(x) + 0.5, LAY.playH);
+    }
+    guard = 0;
+    for (y = oy; y < LAY.playH && guard < 400; y += gs, guard++) {
+      ctx.moveTo(0, Math.round(y) + 0.5);
+      ctx.lineTo(W, Math.round(y) + 0.5);
+    }
+    ctx.stroke();
+
+    /* 粒子噪声：唯一允许的装饰性元素（§7.4 第 1 条例外），对比度压到极低 */
+    if (!S.degraded) {
+      for (var i = 0; i < NOISE.length; i++) {
+        var p = NOISE[i];
+        ctx.globalAlpha = p.a;
+        ctx.fillStyle = "#7fc4e0";
+        ctx.fillRect(p.x * W, p.y * LAY.playH, 1.4, 1.4);
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  /* ---- 层 3 · 壳（持仓） ---- */
+  function drawShells(now) {
+    var pos = S.snap.positions || [];
+    if (!pos.length) return;
+    var eq = Math.max(1, num(S.snap.equity, 0));
+    var cx = LAY.cx, cy = LAY.cy, R = LAY.coreR;
+
+    for (var i = 0; i < pos.length; i++) {
+      var p = pos[i] || {};
+      var mark = num(p.mark, 0) || num(p.entry, 0);
+      var notional = Math.abs(num(p.qty, 0) * mark);
+      var frac = clamp(notional / eq, 0.005, 0.5);
+      var thick = Math.max(2.5, R * (0.10 + 0.55 * frac));
+
+      /* 颜色：浮盈浮亏 青 → 红 连续插值（±8% 权益为满量程） */
+      var pnlRatio = num(p.upnl, 0) / eq;
+      var u = clamp(0.5 - pnlRatio * 6, 0, 1);
+      var hue = Math.round(172 - 180 * u);
+      var col = "hsl(" + hue + ",85%," + Math.round(58 - 8 * u) + "%)";
+
+      var r = R + thick * 0.5 + 4 + i * (thick + 6);
+      /* 弧壳而不是整环：四段带缺口 —— 形状上和核心外圈那条权益轨迹区分得开 */
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.42;
+      ctx.lineWidth = thick;
+      ctx.beginPath();
+      for (var seg = 0; seg < 4; seg++) {
+        var a0 = seg * (Math.PI / 2) + 0.09;
+        var a1 = (seg + 1) * (Math.PI / 2) - 0.09;
+        ctx.arc(cx, cy, r, a0, a1);
+      }
+      ctx.stroke();
+      ctx.globalAlpha = 0.75;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + thick * 0.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      /* 壳上的移动刻度 = 爆仓距离：越靠外越远，越靠内越危险。
+         阈值：liq 距离 < 2.5×止损宽度；契约里没有止损字段，回落到 3%（SPEC §7.2）。 */
+      var liq = num(p.liq_price, 0);
+      var distPct = (liq > 0 && mark > 0) ? Math.abs(liq - mark) / mark * 100 : -1;
+      if (distPct >= 0) {
+        var stopPct = num(p.stop_pct, 0);            /* 后端将来若给止损宽度，这里自动切到 2.5× */
+        var thresh = stopPct > 0 ? 2.5 * stopPct : 3.0;
+        var warn = distPct < thresh;
+        var ang = (String(p.side || "LONG").toUpperCase() === "SHORT") ? Math.PI : 0;
+        var tickR = r + 6 + clamp(distPct, 0, 12) / 12 * (R * 0.45);
+        var tx = cx + Math.cos(ang) * (r + thick * 0.5);
+        var ty = cy + Math.sin(ang) * (r + thick * 0.5);
+        var ex = cx + Math.cos(ang) * tickR;
+        var ey = cy + Math.sin(ang) * tickR;
+
+        ctx.strokeStyle = warn ? "#ff5566" : "rgba(190,235,255,.55)";
+        ctx.globalAlpha = warn ? (0.45 + 0.55 * Math.abs(Math.sin(now * 0.008))) : 0.75;
+        ctx.lineWidth = warn ? 2.4 : 1.4;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+
+        if (warn) {
+          /* 警告弧：三段，形状编码（不靠颜色也能看出危险） */
+          ctx.beginPath();
+          for (var k = 0; k < 3; k++) {
+            var a0 = ang - 0.5 + k * 0.34;
+            ctx.arc(cx, cy, r + thick * 0.5 + 3, a0, a0 + 0.2);
+          }
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+
+        ctx.fillStyle = warn ? "#ff8d99" : "rgba(180,220,245,.6)";
+        ctx.font = "10px " + monoFont();
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText("爆仓距离 " + distPct.toFixed(2) + "%", ex + 5, ey);
+        ctx.textAlign = "start";
+        ctx.textBaseline = "alphabetic";
+      }
+    }
+  }
+
+  /* ---- 层 2 · 轨道（挂单） ---- */
+  function orbitGeom(st, notional, eq, manualSlot, manual) {
+    var ratio = clamp(notional / eq, 0, 12);
+    var k = Math.log1p(ratio) / Math.log(13);
+    var baseR = manual ? LAY.coreR * (2.35 + 0.30 * k) + manualSlot * 9
+                       : LAY.coreR * (1.35 + 0.85 * k);
+    /* 越接近成交越靠内（§7.2 层 2） */
+    return baseR * (1 - 0.22 * st.contact);
+  }
+
+  function drawOrbits(now) {
+    var orders = S.snap.orders || [];
+    var eq = Math.max(1, num(S.snap.equity, 0));
+    var cx = LAY.cx, cy = LAY.cy;
+    var manualSlot = 0;
+
+    for (var i = 0; i < orders.length; i++) {
+      var o = orders[i] || {};
+      var id = String(o.client_id || o.order_id || ("__" + i));
+      var st = ORB[id];
+      if (!st) continue;
+      var manual = String(o.origin || "").toUpperCase() === "MANUAL";
+      var notional = num(o.notional, 0) || Math.abs(num(o.qty, 0) * num(o.price, 0));
+      var ringR = orbitGeom(st, notional, eq, manual ? manualSlot++ : 0, manual);
+      var rx = ringR, ry = ringR * 0.36;
+
+      var alpha = 1, x, y;
+      var absorbP = 0;
+      if (st.state === "absorb") {
+        absorbP = clamp((now - st.t0) / 700, 0, 1);
+        alpha = 1 - absorbP;
+      } else if (st.state === "burst") {
+        continue;                      /* 已经炸成粒子，光点本身不再画 */
+      }
+
+      x = cx + rx * Math.cos(st.ang);
+      y = cy + ry * Math.sin(st.ang);
+      if (absorbP > 0) {
+        x = x + (cx - x) * absorbP;
+        y = y + (cy - y) * absorbP;
+      }
+      st.lx = x; st.ly = y;
+
+      var col = manual ? "#f0b429" : "#3fe0d0";
+
+      /* 轨道本身极淡；人工单用虚线（形状编码：外侧 + 双环 + 虚线） */
+      ctx.globalAlpha = 0.16 * alpha;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      if (manual) ctx.setLineDash([3, 7]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      /* 我方单尾迹：只有数据推动时才有（不做无源运动） */
+      if (!manual && st.trail.length > 1) {
+        ctx.beginPath();
+        for (var t = 0; t < st.trail.length; t++) {
+          var tr = st.trail[t];
+          var rr = orbitGeom({ contact: tr.k }, notional, eq, 0, false);
+          var tp = tr.a, txp = cx + rr * Math.cos(tp), typ = cy + rr * 0.36 * Math.sin(tp);
+          if (t === 0) ctx.moveTo(txp, typ); else ctx.lineTo(txp, typ);
+        }
+        ctx.strokeStyle = col;
+        ctx.globalAlpha = 0.3 * alpha;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+
+      /* 光点 */
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(x, y, manual ? 4.2 : 3.4, 0, Math.PI * 2);
+      ctx.fill();
+      if (st.unknown) {
+        /* 没有标记价 → 空心：这个点「算不出距成交」，不假装知道 */
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(x, y, manual ? 4.2 : 3.4, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(x, y, 1, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.globalAlpha = 0.25 * alpha;
+        ctx.beginPath();
+        ctx.arc(x, y, (manual ? 4.2 : 3.4) * 2.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (manual) {                   /* 双环标记 */
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.arc(x, y, 7.4, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+
+      if (S.view.zoom > 1.35) {
+        ctx.fillStyle = "rgba(200,225,245,.62)";
+        ctx.font = "10px " + monoFont();
+        ctx.fillText(id.slice(0, 18), x + 9, y - 6);
+      }
+
+      HIT.dots.push({ x: x, y: y, id: id, order: o, manual: manual });
+    }
+  }
+
+  /* ---- 层 1 · 核心（权益） ---- */
+  function drawCore(now) {
+    var cx = LAY.cx, cy = LAY.cy;
+    var eq = num(S.snap.equity, 0);
+    var lit = eq > 0 ? clamp(num(S.snap.available, 0) / eq, 0, 1) : 0.1;
+
+    /* 冲击波 */
+    for (var i = WAVES.length - 1; i >= 0; i--) {
+      var w = WAVES[i];
+      var p = clamp((now - w.t0) / 600, 0, 1);
+      if (p >= 1) { WAVES.splice(i, 1); continue; }
+      var rr = w.dir > 0 ? LAY.coreR * (0.85 + 2.1 * p) : LAY.coreR * (3.0 - 2.15 * p);
+      ctx.beginPath();
+      ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+      ctx.strokeStyle = w.color;
+      ctx.globalAlpha = (1 - p) * 0.6 * (0.5 + 0.5 * w.power);
+      ctx.lineWidth = 1 + 2.6 * (1 - p) * (0.4 + w.power);
+      ctx.stroke();
+      if (w.dir < 0) {                 /* 向内收缩再叠一圈虚线：方向不靠颜色也读得出 */
+        ctx.setLineDash([4, 7]);
+        ctx.beginPath();
+        ctx.arc(cx, cy, rr * 0.88, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    /* 光晕 */
+    var pg = LAY.coreR * (1 + 0.02 * Math.sin(now * 0.0016));
+    var gg = ctx.createRadialGradient(cx, cy, pg * 0.06, cx, cy, pg * 2.7);
+    gg.addColorStop(0, "rgba(150,235,255," + (0.22 + 0.34 * lit).toFixed(3) + ")");
+    gg.addColorStop(0.36, "rgba(70,170,210," + (0.08 + 0.16 * lit).toFixed(3) + ")");
+    gg.addColorStop(1, "rgba(10,30,45,0)");
+    ctx.fillStyle = gg;
+    ctx.beginPath();
+    ctx.arc(cx, cy, pg * 2.7, 0, Math.PI * 2);
+    ctx.fill();
+
+    /* 内核：亮度 ∝ available/equity */
+    var bg = ctx.createRadialGradient(cx - pg * 0.22, cy - pg * 0.3, pg * 0.04, cx, cy, pg);
+    bg.addColorStop(0, "hsla(190,72%," + Math.round(26 + 30 * lit) + "%,.95)");
+    bg.addColorStop(0.62, "hsla(200,70%," + Math.round(14 + 14 * lit) + "%,.92)");
+    bg.addColorStop(1, "hsla(210,80%,5%,.85)");
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.arc(cx, cy, pg, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, pg, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(150,235,255," + (0.28 + 0.38 * lit).toFixed(3) + ")";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    /* 外圈细环 = 权益过去 60 秒轨迹（就在环形缓冲的采样点上画，不插值补点） */
+    var r0 = pg * 1.28;
+    var pts = eqSamples(60000);
+    if (pts.length < 2) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r0, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(90,150,180,.20)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    } else {
+      var mn = pts[0].eq, mx = pts[0].eq, k;
+      for (k = 1; k < pts.length; k++) {
+        if (pts[k].eq < mn) mn = pts[k].eq;
+        if (pts[k].eq > mx) mx = pts[k].eq;
+      }
+      var span = Math.max(1e-9, mx - mn);
+      ctx.beginPath();
+      for (k = 0; k < pts.length; k++) {
+        var a = -Math.PI * 0.5 + (k / (pts.length - 1)) * Math.PI * 2;
+        var off = ((pts[k].eq - mn) / span - 0.5) * (pg * 0.16);
+        var px = cx + Math.cos(a) * (r0 + off);
+        var py = cy + Math.sin(a) * (r0 + off);
+        if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = "rgba(150,235,255,.48)";
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+    }
+
+    /* 核心脚下的精确值：视觉层给形状，数字仍然要有出处 */
+    ctx.textAlign = "center";
+    if (S.hasSnap) {
+      ctx.fillStyle = "rgba(190,225,245,.72)";
+      ctx.font = "12px " + monoFont();
+      ctx.fillText("权益 " + fx(eq) + " · 可用 " + fx(num(S.snap.available, 0)), cx, cy + pg * 1.28 + 20);
+      ctx.fillStyle = "rgba(120,150,175,.5)";
+      ctx.font = "10px " + monoFont();
+      ctx.fillText("半径 ∝ log(equity) · 亮度 ∝ available/equity", cx, cy + pg * 1.28 + 34);
+    } else {
+      ctx.fillStyle = "rgba(140,170,195,.62)";
+      ctx.font = "12px " + monoFont();
+      ctx.fillText(S.disabled ? "账户模块未启用：通道已连上，但后端没有账户镜像（不白屏，也不编数据）"
+                              : "等待 /ws/account 快照（此刻没有任何数据）", cx, cy + pg + 26);
+      ctx.strokeStyle = "rgba(120,170,200,.3)";
+      ctx.setLineDash([5, 6]);
+      ctx.beginPath();
+      ctx.arc(cx, cy, pg, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.textAlign = "start";
+  }
+
+  /* ---- 粒子 ---- */
+  function drawSparks(now) {
+    for (var i = 0; i < SPARKS.length; i++) {
+      var p = SPARKS[i];
+      var t = clamp(p.life / p.ttl, 0, 1);
+      ctx.globalAlpha = (1 - t) * 0.85;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * (1 - 0.5 * t), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ---- 层 4 · 事件河流 ---- */
+  function drawRiver(now) {
+    for (var i = 0; i < RIBS.length; i++) {
+      var rb = RIBS[i];
+      var age = now - rb.t0;
+      if (age > rb.life) continue;
+      var prog = clamp(age / rb.life, 0, 1);
+      var alpha = 1 - prog;
+      if (age < 160) alpha *= age / 160;
+      var y = LAY.playH * rb.lane;
+      var baseA = (GLOWALPHA[rb.g] !== undefined) ? GLOWALPHA[rb.g] : 0.85;
+      ctx.globalAlpha = clamp(alpha * baseA, 0, 1);
+      ctx.strokeStyle = GC[rb.g] || GC.other;
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      if (rb.g === "stale") {
+        /* 灰噪：断续光条，形状上就能和实线区分 */
+        for (var d = 0; d < rb.w; d += 9) {
+          ctx.moveTo(rb.x + d, y);
+          ctx.lineTo(rb.x + Math.min(rb.w, d + 4), y);
+        }
+      } else if (rb.g === "loop") {
+        for (var d2 = 0; d2 < rb.w; d2 += 12) {
+          ctx.moveTo(rb.x + d2, y);
+          ctx.lineTo(rb.x + Math.min(rb.w, d2 + 2), y);
+        }
+      } else {
+        ctx.moveTo(rb.x, y);
+        ctx.lineTo(rb.x + rb.w, y);
+        /* 光条头部一个小方块，方向（往左走）看得见 */
+        ctx.moveTo(rb.x + rb.w, y - 2.4);
+        ctx.lineTo(rb.x + rb.w, y + 2.4);
+      }
+      ctx.stroke();
+      HIT.ribs.push({ x: rb.x, w: rb.w, y: y, rec: rb.rec });
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ---- 层 4 右沿：过去 60 秒每秒事件密度 ---- */
+  function drawDensity(now) {
+    var x = W - 8;
+    var top = LAY.playH * 0.18;
+    var span = LAY.playH * 0.6;
+    var max = 1, i;
+    for (i = 0; i < 60; i++) if (DENS[i] > max) max = DENS[i];
+    var step = span / 60;
+    for (i = 0; i < 60; i++) {
+      var c = DENS[i];
+      var wbox = 2 + 6 * (c / max);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = c > 0 ? "rgba(140,215,240,.6)" : "rgba(90,120,140,.13)";
+      ctx.fillRect(x - wbox, top + i * step, wbox, Math.max(1, step - 1));
+    }
+    ctx.fillStyle = "rgba(110,140,165,.5)";
+    ctx.font = "9px " + monoFont();
+    ctx.textAlign = "right";
+    ctx.fillText("60s 事件密度", x - 2, top - 6);
+    ctx.textAlign = "start";
+  }
+
+  /* ---- stale 边缘脉冲环 ---- */
+  function drawEdgePulse(now) {
+    if (!S.stale) return;
+    var a = 0.16 + 0.22 * Math.abs(Math.sin(now * 0.0042));
+    ctx.strokeStyle = "rgba(255,85,102," + a.toFixed(3) + ")";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(1.5, 1.5, W - 3, LAY.playH - 3);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(255,85,102," + (a * 0.5).toFixed(3) + ")";
+    ctx.strokeRect(7.5, 7.5, W - 15, LAY.playH - 15);
+  }
+
+  function drawFrozenTag(now) {
+    if (!S.frozen) return;
+    ctx.fillStyle = "rgba(240,180,41,.85)";
+    ctx.font = "11px " + monoFont();
+    ctx.fillText("画面已冻结（空格恢复；数据仍在进）", 14, LAY.playH - 12);
+  }
+
+  /* ---- 悬停光条 → 精确文本（用 text 字段原文 + seq + 时间） ---- */
+  function drawTooltip() {
+    var hv = S.hover;
+    if (!hv || !hv.rec) return;
+    var r = hv.rec;
+    var lines = [];
+    lines.push("#" + (r.seq || "-") + "  " + fmtTs(r.ts) + "  " + (r.gap ? "GAP" : (r.kind || "?")) +
+               (r.reason ? "  reason=" + r.reason : ""));
+    if (r.client_id) lines.push("client_id: " + r.client_id);
+    var txt = r.text === "" ? "(服务端未提供 text 字段)" : r.text;
+    var wrapped = wrapText(txt, 74);
+    for (var i = 0; i < wrapped.length && i < 4; i++) lines.push(wrapped[i]);
+    if (wrapped.length > 4) lines.push("…（更长，完整内容见证据带）");
+
+    ctx.font = "11px " + monoFont();
+    var wMax = 0, k;
+    for (k = 0; k < lines.length; k++) {
+      var m = ctx.measureText(lines[k]).width;
+      if (m > wMax) wMax = m;
+    }
+    var bw = wMax + 18, bh = lines.length * 15 + 12;
+    var bx = clamp(hv.mx + 14, 4, W - bw - 4);
+    var by = clamp(hv.my - bh - 12, 4, LAY.playH - bh - 4);
+
+    ctx.fillStyle = "rgba(5,9,14,.95)";
+    ctx.strokeStyle = "rgba(90,140,180,.55)";
+    ctx.lineWidth = 1;
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+
+    for (k = 0; k < lines.length; k++) {
+      ctx.fillStyle = k === 0 ? "#8fd7ff" : "#c9d8e6";
+      ctx.fillText(lines[k], bx + 9, by + 18 + k * 15);
+    }
+  }
+
+  function monoFont() {
+    return '"JetBrains Mono","Cascadia Mono",Consolas,Menlo,monospace';
+  }
+
+  /* ============================================================ 8. 权益曲线面板 */
+  function drawEqPanel(now) {
+    if (!S.eqOpen || !eqc) return;
+    var w = eqc.clientWidth, h = eqc.clientHeight;
+    if (!w || !h) return;
+    if (eqc.width !== Math.round(w * DPR) || eqc.height !== Math.round(h * DPR)) {
+      eqc.width = Math.round(w * DPR);
+      eqc.height = Math.round(h * DPR);
+    }
+    var g = eqc.getContext("2d");
+    if (!g) return;
+    g.setTransform(DPR, 0, 0, DPR, 0, 0);
+    g.clearRect(0, 0, w, h);
+
+    var pts = eqSamples(S.eqRange);
+    g.strokeStyle = "rgba(60,90,115,.28)";
+    g.lineWidth = 1;
+    var i;
+    for (i = 0; i <= 4; i++) {
+      var yy = 8 + (h - 26) * i / 4;
+      g.beginPath(); g.moveTo(34, yy); g.lineTo(w - 8, yy); g.stroke();
+    }
+
+    if (pts.length < 2) {
+      g.fillStyle = "rgba(140,170,195,.6)";
+      g.font = "11px " + monoFont();
+      g.fillText("采样点不足 2 个（权益只在 account_snapshot 里出现，等下一次快照推送）", 36, h / 2);
+      if (eqNote) eqNote.textContent = "采样 " + pts.length + " 点 · 来源：account_snapshot.equity";
+      return;
+    }
+
+    var mn = pts[0].eq, mx = pts[0].eq;
+    for (i = 1; i < pts.length; i++) {
+      if (pts[i].eq < mn) mn = pts[i].eq;
+      if (pts[i].eq > mx) mx = pts[i].eq;
+    }
+    if (mx - mn < 1e-9) { mx = mn + 0.5; mn = mn - 0.5; }
+    var pad = (mx - mn) * 0.12;
+    mn -= pad; mx += pad;
+    var x0 = 34, x1 = w - 8, y0 = 8, y1 = h - 18;
+
+    g.beginPath();
+    for (i = 0; i < pts.length; i++) {
+      var px = x0 + (x1 - x0) * (i / (pts.length - 1));
+      var py = y1 - (y1 - y0) * ((pts[i].eq - mn) / (mx - mn));
+      if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+    }
+    g.strokeStyle = "#5fd0e6";
+    g.lineWidth = 1.6;
+    g.stroke();
+
+    g.fillStyle = "rgba(120,150,175,.75)";
+    g.font = "10px " + monoFont();
+    g.fillText(mx.toFixed(2), 2, y0 + 8);
+    g.fillText(mn.toFixed(2), 2, y1);
+    g.fillText(fmtTs(pts[0].t), x0, h - 4);
+    g.textAlign = "right";
+    g.fillText(fmtTs(pts[pts.length - 1].t), x1, h - 4);
+    g.textAlign = "start";
+
+    if (eqLast) eqLast.textContent = fx(pts[pts.length - 1].eq);
+    if (eqNote) {
+      eqNote.textContent = "采样 " + pts.length + " 点 · 区间 " +
+        (S.eqRange >= 3600000 ? (S.eqRange / 3600000) + " 小时" : (S.eqRange / 1000) + " 秒") +
+        " · 来源：account_snapshot.equity（不插值、不外推）";
+    }
+  }
+
+  /* ============================================================ 9. HUD / 证据带 / 侧栏 */
+  function setText(el, s) { if (el && el.textContent !== s) el.textContent = s; }
+  function setTone(el, tone) {
+    if (!el) return;
+    var cls = el.className.replace(/\s*(up|down|dim)\b/g, "");
+    el.className = cls + (tone ? " " + tone : "");
+  }
+
+  function refreshHud() {
+    var sn = S.snap;
+    var has = S.hasSnap;
+    setText(hud.equity, has ? fx(sn.equity) : "--");
+    setText(hud.avail, has ? fx(sn.available) : "--");
+    setText(hud.balance, has ? fx(sn.balance) : "--");
+    setText(hud.upnl, has ? fs(sn.unrealized) : "--");
+    setTone(hud.upnl, has ? (sn.unrealized > 0 ? "up" : (sn.unrealized < 0 ? "down" : "dim")) : "dim");
+    setText(hud.orders, has ? String((sn.orders || []).length) : "--");
+    setText(hud.positions, has ? String((sn.positions || []).length) : "--");
+
+    if (elChips.conn) {
+      var cn = S.conn + (S.disabled ? "（账户模块未启用）" : "");
+      setText(elChips.conn, cn);
+      elChips.conn.className = "chip2 " + (S.wsOk ? "ok" : (S.lastMsgAt ? "bad" : ""));
+    }
+    if (elChips.stale) {
+      if (S.stale) {
+        var secs = staleSeconds();
+        setText(elChips.stale, "stale " + secs + "s · " + (REASON_CN[S.staleReason] || S.staleReason || "未知"));
+        elChips.stale.className = "chip2 bad";
+      } else {
+        setText(elChips.stale, has ? "stale 否（" + fx(sn.age_ms / 1000, 1) + "s）" : "stale --");
+        elChips.stale.className = "chip2 ok";
+      }
+    }
+    if (elChips.stream) {
+      if (S.streamDegraded) elChips.stream.classList.remove("acct-hide");
+      else elChips.stream.classList.add("acct-hide");
+    }
+    /* GAP 常驻计数：证据带里的红色行会随时间滚走，这一格不会 ——
+       「漏事件也要被看见」不能只靠那一瞬间。 */
+    if (elChips.gap) {
+      if (S.gapCount > 0) {
+        elChips.gap.className = "chip2 bad";
+        setText(elChips.gap, "GAP " + S.gapCount + " 段 seq 不连续");
+      } else {
+        elChips.gap.className = "chip2 acct-hide";
+      }
+    }
+    if (elChips.beat) {
+      var b = S.beat;
+      if (b) {
+        var st = b.stats || {};
+        setText(elChips.beat, "轮询 " + num(st.poller_ok, 0) + "/失败 " + num(st.poller_fail, 0) +
+          " · 推流 " + num(st.stream_events, 0) + " · 断 " + num(st.stream_reconnects, 0) +
+          " · 最后成功 " + fx(num(st.last_ok_age_ms, 0) / 1000, 1) + "s 前");
+      } else {
+        setText(elChips.beat, "心跳 --");
+      }
+    }
+    /* stale 红带：账户状态过期 N 秒（原因：xxx） */
+    if (staleBand && staleText) {
+      if (S.stale) {
+        staleBand.classList.remove("acct-hide");
+        setText(staleText, "账户状态过期 " + staleSeconds() + " 秒（原因：" +
+          (REASON_CN[S.staleReason] || S.staleReason || "未给出 stale_reason") + "）");
+        setText(staleExtra, "stale_reason=" + (S.staleReason || '""') +
+          " · 视觉层已抽走 40% 饱和度，证据带不受影响");
+      } else {
+        staleBand.classList.add("acct-hide");
+      }
+    }
+  }
+
+  function staleSeconds() {
+    var sn = S.snap || emptySnap();
+    var a = num(sn.age_ms, 0) / 1000;
+    var b = S.staleSince ? (Date.now() - S.staleSince) / 1000 : 0;
+    return Math.max(0, Math.round(Math.max(a, b)));
+  }
+
+  function recHay(r) {
+    if (r._hay) return r._hay;
+    var parts = [r.kind, r.client_id, r.reason, r.text];
+    var p = r.payload || {}, k;
+    for (k in p) {
+      if (!Object.prototype.hasOwnProperty.call(p, k)) continue;
+      var v = p[k];
+      if (v === null || v === undefined || typeof v === "object") continue;
+      parts.push(k + "=" + v);
+      if (typeof v === "number") parts.push(String(v));
+    }
+    r._hay = parts.join(" ").toLowerCase();
+    return r._hay;
+  }
+
+  function refreshLatest() {
+    if (!latestEl) return;
+    var r = evNewest(0);
+    var t = latestEl.getElementsByClassName("t")[0];
+    var k = latestEl.getElementsByClassName("k")[0];
+    var x = latestEl.getElementsByClassName("x")[0];
+    if (!r) {
+      latestEl.className = "";
+      setText(t, "--");
+      setText(k, "--");
+      setText(x, S.disabled ? "账户模块未启用（/ws/account 通着，但后端没有账户镜像）"
+                            : (S.wsOk ? "已连接 /ws/account，暂无事件" : "等待 /ws/account 数据…"));
+      return;
+    }
+    latestEl.className = r.gap ? "gap" : "";
+    setText(t, fmtTs(r.ts));
+    setText(k, r.gap ? r.kind : (r.kind || "?"));
+    setText(x, r.text === "" ? "(服务端未提供 text 字段，payload=" + JSON.stringify(r.payload || {}) + ")" : r.text);
+  }
+
+  function visibleRecs(limit) {
+    var q = (searchEl && searchEl.value ? searchEl.value : "").trim().toLowerCase();
+    var out = [], i, r;
+    for (i = 0; i < evN; i++) {
+      r = evNewest(i);
+      if (!r) continue;
+      if (q && recHay(r).indexOf(q) < 0) continue;
+      out.push(r);
+      if (out.length >= limit) break;
+    }
+    out.reverse();                       /* 旧 → 新，最新在底部（跟随滚动最自然） */
+    return out;
+  }
+
+  function renderTable() {
+    if (!S.bandOpen || !listEl) return;
+    var el = listEl;
+    var atBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 48;
+    var rows = visibleRecs(ROW_CAP);
+    var q = (searchEl && searchEl.value ? searchEl.value.trim() : "");
+    var total = 0, i;
+    if (q) {
+      for (i = 0; i < evN; i++) if (recHay(evNewest(i)).indexOf(q.toLowerCase()) >= 0) total++;
+    } else {
+      total = evN;
+    }
+    setText(countEl, total + " 条" + (total > rows.length ? "（显示最近 " + rows.length + "）" : ""));
+
+    var frag = document.createDocumentFragment();
+    if (!rows.length) {
+      var empty = document.createElement("div");
+      empty.className = "ev-empty";
+      empty.textContent = q ? ("没有匹配「" + q + "」的事件") : "还没有事件（等待 account_event）";
+      frag.appendChild(empty);
+    } else {
+      for (i = 0; i < rows.length; i++) frag.appendChild(buildRow(rows[i]));
+    }
+    while (el.firstChild) el.removeChild(el.firstChild);
+    el.appendChild(frag);
+    if (atBottom) el.scrollTop = el.scrollHeight;
+  }
+
+  function buildRow(r) {
+    var row = document.createElement("div");
+    row.className = "ev-row" + (r.gap ? " gap" : "") +
+      (r.kind === "LOOP_HEARTBEAT" ? " heartbeat" : "") +
+      ((GROUP[r.kind] === "stale") ? " stale" : "") +
+      ((GROUP[r.kind] === "risk") ? " risk" : "");
+    row._rec = r;
+    var t = document.createElement("span"); t.className = "t"; t.textContent = fmtTs(r.ts);
+    var k = document.createElement("span"); k.className = "k"; k.textContent = r.kind || "?";
+    var s = document.createElement("span"); s.className = "s"; s.textContent = "#" + (r.seq || "-");
+    var x = document.createElement("span"); x.className = "x";
+    /* text 原样显示：textContent，不拼 HTML，不改写 */
+    x.textContent = r.text === "" ? "(服务端未提供 text 字段)" : r.text;
+    row.appendChild(t); row.appendChild(k); row.appendChild(s); row.appendChild(x);
+    return row;
+  }
+
+  function setBandOpen(open) {
+    S.bandOpen = !!open;
+    if (!drawer) return;
+    if (S.bandOpen) drawer.classList.add("open"); else drawer.classList.remove("open");
+    if (S.bandOpen) renderTable(); else refreshLatest();
+  }
+
+  function showToast(msg) {
+    if (!toastEl) return;
+    setText(toastEl, msg);
+    toastEl.classList.remove("acct-hide");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.add("acct-hide"); }, 1800);
+  }
+
+  function copyText(s) {
+    s = String(s === undefined || s === null ? "" : s);
+    var ok = function () { showToast("已复制：" + (s.length > 48 ? s.slice(0, 48) + "…" : s)); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(s).then(ok, function () { fallbackCopy(s); ok(); });
+    } else { fallbackCopy(s); ok(); }
+  }
+  function fallbackCopy(s) {
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = s;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    } catch (e) {}
+  }
+
+  /* ---- 挂单侧栏 ---- */
+  function findOrder(id) {
+    var orders = S.snap.orders || [], i;
+    for (i = 0; i < orders.length; i++) {
+      if (String(orders[i].client_id || orders[i].order_id) === String(id)) return orders[i];
+    }
+    return null;
+  }
+  function kv(label, value) {
+    var d = document.createElement("div");
+    d.className = "kv";
+    var a = document.createElement("span"); a.textContent = label;
+    var b = document.createElement("b"); b.textContent = value;
+    d.appendChild(a); d.appendChild(b);
+    return d;
+  }
+  function openSide(id) {
+    if (!sideEl || !sideBody) return;
+    S.sideOpen = true;
+    sideEl.classList.remove("acct-hide");
+    var o = findOrder(id);
+    setText(sideTitle, "挂单 " + (id || "-"));
+    while (sideBody.firstChild) sideBody.removeChild(sideBody.firstChild);
+
+    if (!o) {
+      var p0 = document.createElement("div");
+      p0.className = "ev-empty";
+      p0.textContent = "当前快照里已没有这张单（可能刚撤销/成交）。下面只列事件带里它的历史。";
+      sideBody.appendChild(p0);
+    } else {
+      var origin = String(o.origin || "-");
+      var manual = origin.toUpperCase() === "MANUAL";
+      var notional = num(o.notional, 0) || Math.abs(num(o.qty, 0) * num(o.price, 0));
+      sideBody.appendChild(kv("client_id", String(o.client_id || "-")));
+      sideBody.appendChild(kv("归属 origin", origin + (manual ? "（人工单：外侧轨道 + 双环 + 虚线）" : "（我方单：内侧轨道 + 尾迹）")));
+      sideBody.appendChild(kv("意图 purpose", String(o.purpose || "-")));
+      sideBody.appendChild(kv("方向/类型", String(o.side || "-") + " / " + String(o.otype || "-")));
+      sideBody.appendChild(kv("数量 qty", fx(o.qty, 6)));
+      sideBody.appendChild(kv("价格 price", num(o.price, 0) > 0 ? fx(o.price, 2) : "-（市价/无价）"));
+      sideBody.appendChild(kv("名义 notional", fx(notional, 2) + " U"));
+      /* 契约里没有 margin 字段：有才显示，没有就不写一行 0.00（宁可少一行，不编一个数） */
+      if (o.margin !== undefined && o.margin !== null) {
+        sideBody.appendChild(kv("挂单保证金", fx(o.margin, 2) + " U"));
+      }
+      sideBody.appendChild(kv("状态 status", String(o.status || "-")));
+      sideBody.appendChild(kv("reduce_only", o.reduce_only ? "是" : "否"));
+      sideBody.appendChild(kv("thesis_id", String(o.thesis_id || "-")));
+
+      var mark = 0, ps = S.snap.positions || [], i;
+      for (i = 0; i < ps.length; i++) {
+        var mk = num(ps[i].mark, 0);
+        if (mk > 0) { mark = mk; break; }
+      }
+      var px = num(o.price, 0);
+      if (px > 0 && mark > 0) {
+        var dp = Math.abs(px - mark) / px * 100;
+        sideBody.appendChild(kv("距成交", dp.toFixed(3) + "%（标记价 " + fx(mark) + "，满量程 " + REF_DIST_PCT + "%）"));
+      } else {
+        sideBody.appendChild(kv("距成交", "算不出（快照里没有可用标记价）"));
+      }
+    }
+
+    var h5 = document.createElement("h5");
+    h5.textContent = "事件带里的生命周期（环形缓冲，最多 2000 条）";
+    sideBody.appendChild(h5);
+
+    var found = 0, j, r;
+    for (j = 0; j < evN; j++) {
+      r = evNewest(j);
+      if (!r || String(r.client_id) !== String(id)) continue;
+      var line = document.createElement("div");
+      line.className = "life";
+      var lt = document.createElement("span"); lt.className = "t"; lt.textContent = fmtTs(r.ts);
+      var lk = document.createElement("span"); lk.className = "k"; lk.textContent = r.kind;
+      var lx = document.createElement("span"); lx.className = "x";
+      lx.textContent = r.text === "" ? "(无 text)" : r.text;
+      line.appendChild(lt); line.appendChild(lk); line.appendChild(lx);
+      sideBody.appendChild(line);
+      found++;
+      if (found > 200) break;
+    }
+    if (!found) {
+      var none = document.createElement("div");
+      none.className = "ev-empty";
+      none.textContent = "环形缓冲里没有这张单的事件（可能早于 2000 条窗口）";
+      sideBody.appendChild(none);
+    }
+  }
+  function closeSide() {
+    S.sideOpen = false;
+    if (sideEl) sideEl.classList.add("acct-hide");
+  }
+
+  function toggleEq(force) {
+    S.eqOpen = (force === undefined) ? !S.eqOpen : !!force;
+    if (!eqPanel) return;
+    if (S.eqOpen) eqPanel.classList.remove("acct-hide"); else eqPanel.classList.add("acct-hide");
+  }
+
+  /* ============================================================ 10. 交互 */
+  var downPos = null, downAt = 0, movedFar = false;
+
+  function canvasPos(ev) {
+    var r = cv.getBoundingClientRect();
+    return { x: ev.clientX - r.left, y: ev.clientY - r.top };
+  }
+
+  function onDown(ev) {
+    if (ev.button !== 0) return;
+    var p = canvasPos(ev);
+    downPos = p;
+    downAt = Date.now();
+    movedFar = false;
+    S.dragging = true;
+  }
+  function onMove(ev) {
+    var p = canvasPos(ev);
+    if (S.dragging && downPos) {
+      var dx = p.x - downPos.x, dy = p.y - downPos.y;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) movedFar = true;
+      if (movedFar) {
+        S.view.panX += dx;
+        S.view.panY += dy;
+        downPos = p;
+        S.hover = null;
+        if (cv) cv.style.cursor = "grabbing";
+        return;
+      }
+    }
+    /* 悬停命中：先看光点，再看光条 */
+    var hitDot = hitTestDots(p.x, p.y);
+    if (hitDot) {
+      S.hover = null;
+      if (cv) cv.style.cursor = "pointer";
+      return;
+    }
+    var hitRib = hitTestRibs(p.x, p.y);
+    if (hitRib) {
+      S.hover = { rec: hitRib.rec, mx: p.x, my: p.y };
+      if (cv) cv.style.cursor = "pointer";
+    } else {
+      S.hover = null;
+      if (cv) cv.style.cursor = "grab";
+    }
+  }
+  function onUp(ev) {
+    var wasDragging = S.dragging;
+    S.dragging = false;
+    if (!wasDragging || !downPos) return;
+    var quick = (Date.now() - downAt) < 320 && !movedFar;
+    var p = canvasPos(ev);
+    S.view.panX = clamp(S.view.panX, -W * 1.6, W * 1.6);
+    S.view.panY = clamp(S.view.panY, -LAY.playH * 1.2, LAY.playH * 1.2);
+    if (quick) {
+      var dot = hitTestDots(p.x, p.y);
+      if (dot) { openSide(dot.id); return; }
+      var dx = p.x - LAY.cx, dy = p.y - LAY.cy;
+      if (Math.sqrt(dx * dx + dy * dy) < LAY.coreR * 1.35) { toggleEq(); return; }
+      if (S.eqOpen) toggleEq(false);
+    }
+  }
+
+  function hitTestDots(x, y) {
+    var best = null, bestD = 11 * 11, i;
+    for (i = 0; i < HIT.dots.length; i++) {
+      var d = HIT.dots[i];
+      var dx = d.x - x, dy = d.y - y, dd = dx * dx + dy * dy;
+      if (dd < bestD) { bestD = dd; best = d; }
+    }
+    return best;
+  }
+  function hitTestRibs(x, y) {
+    var i, r;
+    for (i = HIT.ribs.length - 1; i >= 0; i--) {
+      r = HIT.ribs[i];
+      if (y >= r.y - 4 && y <= r.y + 4 && x >= r.x && x <= r.x + r.w) return r;
+    }
+    return null;
+  }
+
+  function onWheel(ev) {
+    ev.preventDefault();
+    var p = canvasPos(ev);
+    var old = S.view.zoom;
+    var z = clamp(old * (ev.deltaY < 0 ? 1.12 : 1 / 1.12), 0.35, 4);
+    if (z === old) return;
+    /* 以光标为锚点缩放：屏幕 = 核心中心 + 世界坐标×zoom，
+       核心中心 = (W*0.42 + panX, playH*0.5 + panY)，反解出新的 pan 即可。 */
+    var wx = (p.x - LAY.cx) / old, wy = (p.y - LAY.cy) / old;
+    S.view.zoom = z;
+    S.view.panX = (p.x - wx * z) - W * 0.42;
+    S.view.panY = (p.y - wy * z) - LAY.playH * 0.5;
+    S.view.panX = clamp(S.view.panX, -W * 1.6, W * 1.6);
+    S.view.panY = clamp(S.view.panY, -LAY.playH * 1.2, LAY.playH * 1.2);
+  }
+
+  function onKey(ev) {
+    var tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toUpperCase() : "";
+    var typing = (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT");
+    var k = ev.key || "";
+    if (k === "Escape") {
+      if (S.sideOpen) closeSide();
+      else if (S.eqOpen) toggleEq(false);
+      else if (S.bandOpen) setBandOpen(false);
+      if (typing && searchEl) searchEl.blur();
+      return;
+    }
+    if (typing) return;                       /* 搜索框里打字不要抢键 */
+    if (k === " " || ev.code === "Space") {
+      ev.preventDefault();
+      S.frozen = !S.frozen;
+      return;
+    }
+    var low = k.toLowerCase();
+    if (low === "l") { setBandOpen(!S.bandOpen); return; }
+    if (low === "f") {
+      try {
+        if (document.fullscreenElement) document.exitFullscreen();
+        else if (ROOT && ROOT.requestFullscreen) ROOT.requestFullscreen();
+      } catch (e) {}
+      return;
+    }
+  }
+
+  function bindDom() {
+    if (cv) {
+      cv.addEventListener("mousedown", onDown);
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+      cv.addEventListener("wheel", onWheel, { passive: false });
+      cv.addEventListener("mouseleave", function () { S.hover = null; });
+    }
+    window.addEventListener("keydown", onKey);
+    if (latestEl) latestEl.addEventListener("click", function () { setBandOpen(true); });
+    if (searchEl) {
+      searchEl.addEventListener("input", function () { renderTable(); });
+      searchEl.addEventListener("keydown", function (e) {
+        if (e.key === "Escape") { searchEl.value = ""; renderTable(); searchEl.blur(); }
+      });
+    }
+    if (listEl) {
+      listEl.addEventListener("click", function (e) {
+        var node = e.target;
+        while (node && node !== listEl && !node._rec) node = node.parentNode;
+        if (node && node._rec) {
+          var r = node._rec;
+          copyText(fmtTs(r.ts) + "  " + (r.kind || "") + "  " + (r.text || ""));
+        }
+      });
+    }
+    if (eqPanel) {
+      var btns = eqPanel.querySelectorAll(".eqrange button");
+      Array.prototype.forEach.call(btns, function (b) {
+        b.addEventListener("click", function () {
+          S.eqRange = num(b.getAttribute("data-range"), 60000);
+          Array.prototype.forEach.call(btns, function (o) { o.className = ""; });
+          b.className = "on";
+          drawEqPanel(simNow);
+        });
+      });
+      var eqClose = $("acct-eq-close");
+      if (eqClose) eqClose.addEventListener("click", function () { toggleEq(false); });
+    }
+    var sideClose = $("acct-side-close");
+    if (sideClose) sideClose.addEventListener("click", closeSide);
+  }
+
+  /* ============================================================ 11. 主循环 */
+  function frame(t) {
+    rafId = requestAnimationFrame(frame);
+    var real = t || Date.now();
+    if (!lastReal) lastReal = real;
+    var dtReal = Math.max(0.0005, (real - lastReal) / 1000);
+    lastReal = real;
+
+    try {
+      fpsTick(dtReal);
+      layout();
+      if (!S.frozen) {
+        simNow = real;
+        stepSim(Math.min(0.06, dtReal));
+      }
+      rollDensity(Math.floor(Date.now() / 1000));
+      draw(simNow);
+      drawEqPanel(simNow);
+    } catch (e) {
+      frameErr++;
+      if (frameErr <= 3 && window.console) {
+        console.error("[account] 渲染异常（画面继续跑，错误不吞）", e);
+        showToast("渲染异常：" + (e && e.message ? e.message : e));
+      }
+    }
+
+    if (real - lastHudPush > 200) { lastHudPush = real; refreshHud(); }
+    /* 证据带重建有成本（几百行 DOM）：事件量大的时候把节流放宽，
+       画面优先；「如实」靠的是不丢记录，不是每 120ms 重画一次。 */
+    var bandWait = (S.bandOpen && evN > 400) ? 260 : 120;
+    if (bandDirty && real - lastBandPush > bandWait) {
+      bandDirty = false;
+      lastBandPush = real;
+      if (S.bandOpen) renderTable(); else refreshLatest();
+    }
+  }
+
+  /* 性能降级（§7.4 第 3 条）：fps < 30 连续 3 次采样 → 关粒子噪声、减尾迹、粒子上限 800→300 */
+  var fpsAcc = 0, fpsN = 0, fpsShow = 60, lowStreak = 0;
+  function fpsTick(dt) {
+    var f = 1 / dt;
+    fpsAcc += f; fpsN++;
+    if (fpsN >= 30) {
+      fpsShow = Math.round(fpsAcc / fpsN);
+      fpsAcc = 0; fpsN = 0;
+      if (fpsShow < 30) lowStreak++; else lowStreak = 0;
+      if (!S.degraded && lowStreak >= 3) {
+        S.degraded = true;
+        NOISE = [];
+        var i;
+        for (i = 0; i < SPARKS.length && SPARKS.length > 300; i++) SPARKS.shift();
+        if (elDegrade) elDegrade.classList.remove("acct-hide");
+        if (window.console) console.warn("[account] fps<30，已降级：关粒子噪声 / 尾迹减半 / 粒子上限 300");
+      }
+      if (elFps) setText(elFps, "fps " + fpsShow);
+    }
+    if (elParts) setText(elParts, "粒子 " + SPARKS.length);
+  }
+
+  /* ============================================================ 12. WebSocket */
+  var ws = null, reconnectTimer = 0;
+
+  function setConn(txt, ok) {
+    S.conn = txt;
+    S.wsOk = !!ok;
+    hudDirty = true;
+    bandDirty = true;      /* 收起状态下那一行也在讲「连没连上」，状态变了就要重画 */
+  }
+
+  function connect() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
+    try {
+      ws = new WebSocket(WS_URL);
+    } catch (e) {
+      setConn("连接失败，重试中", false);
+      scheduleReconnect();
+      return;
+    }
+    setConn("连接中…", false);
+
+    ws.onopen = function () {
+      S.reconnect = 0;
+      setConn("已连接", true);
+      refreshHud();
+    };
+    ws.onmessage = function (ev) {
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (!msg || typeof msg !== "object") return;
+      S.lastMsgAt = Date.now();
+      if (msg.type === "account_hello") {
+        /* 后端在 account 服务没起来时会推 {snapshot:{}, recent:[], disabled:true}：
+           通道是通的，但没有账户视角。这件事要说出来，不能让画面empty得像在等数据。 */
+        S.disabled = !!msg.disabled;
+        applySnapshot(msg.snapshot);
+        ingestRecent(msg.recent);
+        setConn("已连接", true);
+      } else if (msg.type === "account_snapshot") {
+        applySnapshot(msg.snapshot);
+      } else if (msg.type === "account_event") {
+        ingestEvent(msg.event, false);
+      } else if (msg.type === "account_beat") {
+        applyBeat(msg);
+      } else {
+        /* 不认识的类型别静默丢掉：计数并留在控制台 */
+        S.unknownMsg++;
+        if (window.console) console.warn("[account] 未识别的下行消息类型：" + msg.type);
+      }
+    };
+    ws.onclose = function () {
+      setConn(S.reconnect >= 2 ? "断开，重连中…（连不上请检查地址里的 ?token=）" : "断开，重连中…", false);
+      scheduleReconnect();
+    };
+    ws.onerror = function () {
+      try { ws.close(); } catch (e) {}
+    };
+  }
+
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    S.reconnect++;
+    var wait = Math.min(8000, 1000 * Math.pow(2, Math.min(3, S.reconnect - 1)));
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = 0;
+      connect();
+    }, wait);
+  }
+
+  /* ============================================================ 13. 启动 */
+  function boot() {
+    if (!cv || !ctx) return;
+    initNoise();
+    bindDom();
+    refreshHud();
+    refreshLatest();
+    if (eqPanel) eqPanel.classList.add("acct-hide");
+    connect();
+    rafId = requestAnimationFrame(frame);
+    window.addEventListener("resize", function () { /* layout() 每帧自适，无需处理 */ });
+  }
+
+  boot();
+})();

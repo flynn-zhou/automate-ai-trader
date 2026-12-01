@@ -1,0 +1,208 @@
+"""账户事件的落库与查询。
+
+## 为什么账户事件要单独一个库文件
+
+它有自己的生命周期：随时可删、可重建、可整表导出。
+`market_trade.db` 里是**记账**（真实盈亏、成交、决策），删了就说不清了；
+`account_events` 里是**观察记录**（账户上发生过什么），它的价值在于
+「事后能回放」。两种数据的保留策略完全不同，混在一张库里会互相绑架。
+
+## seq 就是主键，不是自己数的计数器
+
+`seq` 直接用 `AUTOINCREMENT` 主键。这样有三件事同时成立：
+1. 全局单调（前端查空洞只需要比较相邻两条）
+2. 重启后接着涨（不会跳回 1，前端不会误判 GAP）
+3. **只有一处产生**（不许再有一个 `self._seq += 1` 的平行计数器）
+
+第 3 条是关键：两个计数器一定会错位，而错位产生的是**假空洞** ——
+前端会插一条假的红色 `[GAP]`，人会开始不信这个界面。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+from dataclasses import replace
+from typing import Any, Dict, List, Optional, Set
+
+from . import events as EV
+
+logger = logging.getLogger(__name__)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS account_events (
+    seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts        INTEGER NOT NULL,
+    kind      TEXT NOT NULL,
+    client_id TEXT NOT NULL DEFAULT '',
+    reason    TEXT NOT NULL DEFAULT '',
+    text      TEXT NOT NULL DEFAULT '',
+    payload   TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_acct_ev_ts   ON account_events(ts);
+CREATE INDEX IF NOT EXISTS idx_acct_ev_kind ON account_events(kind, ts);
+
+-- 我方挂单的权威登记簿。第 1 期先建表并按需写入；第 3 期接管归属判定。
+CREATE TABLE IF NOT EXISTS order_ledger (
+    client_id   TEXT PRIMARY KEY,
+    origin      TEXT NOT NULL,              -- SYSTEM / MANUAL
+    purpose     TEXT NOT NULL DEFAULT '',
+    thesis_id   TEXT NOT NULL DEFAULT '',
+    symbol      TEXT NOT NULL DEFAULT '',
+    side        TEXT NOT NULL DEFAULT '',
+    otype       TEXT NOT NULL DEFAULT '',
+    qty         REAL NOT NULL DEFAULT 0,
+    price       REAL NOT NULL DEFAULT 0,
+    stop_price  REAL NOT NULL DEFAULT 0,
+    reduce_only INTEGER NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL DEFAULT '',
+    created_ts  INTEGER NOT NULL DEFAULT 0,
+    observed_ts INTEGER NOT NULL DEFAULT 0,
+    updated_ts  INTEGER NOT NULL DEFAULT 0,
+    raw_json    TEXT NOT NULL DEFAULT ''
+);
+
+-- 操作意图/结果双行。第 3 期 OrderGateway 用。
+CREATE TABLE IF NOT EXISTS order_ops (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    intent_id TEXT NOT NULL,
+    stage     TEXT NOT NULL,                -- PENDING / OK / FAILED
+    action    TEXT NOT NULL,
+    client_id TEXT NOT NULL DEFAULT '',
+    ts        INTEGER NOT NULL,
+    detail    TEXT NOT NULL DEFAULT '',
+    raw       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ops_intent ON order_ops(intent_id);
+"""
+
+
+class AccountStore:
+    """`account_events` / `order_ledger` / `order_ops` 的唯一读写点。"""
+
+    def __init__(self, path: str) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.executescript(SCHEMA)
+        self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ 事件
+
+    def append(self, ev: EV.AccountEvent) -> EV.AccountEvent:
+        """写一条事件，返回**带真实 seq** 的那一条。
+
+        调用方必须用返回值（而不是自己那份），否则 seq 永远是 0，
+        前端会看到一条永远的空洞。
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO account_events (ts, kind, client_id, reason, text, payload)"
+                " VALUES (?,?,?,?,?,?)",
+                (int(ev.ts or 0), ev.kind, ev.client_id or "", ev.reason or "",
+                 ev.text or "", json.dumps(ev.payload or {}, ensure_ascii=False)))
+            self._conn.commit()
+            seq = int(cur.lastrowid or 0)
+        return replace(ev, seq=seq)
+
+    @staticmethod
+    def _row_to_dict(r: Any) -> Dict[str, Any]:
+        try:
+            payload = json.loads(r[6] or "{}")
+        except Exception:
+            payload = {}
+        return {"seq": int(r[0]), "ts": int(r[1]), "kind": r[2],
+                "client_id": r[3], "reason": r[4], "text": r[5],
+                "payload": payload}
+
+    def recent(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, ts, kind, client_id, reason, text, payload"
+                " FROM account_events ORDER BY seq DESC LIMIT ?",
+                (int(limit),)).fetchall()
+        return [self._row_to_dict(r) for r in reversed(rows)]
+
+    def max_seq(self) -> int:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM account_events").fetchone()
+        return int((r or [0])[0] or 0)
+
+    def since(self, seq: int, limit: int = 500) -> List[Dict[str, Any]]:
+        """取 seq 之后的事件（回溯 / 补空洞用）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, ts, kind, client_id, reason, text, payload"
+                " FROM account_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                (int(seq), int(limit))).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    def search(self, q: str, limit: int = 200) -> List[Dict[str, Any]]:
+        """证据带的搜索。按 kind / client_id / text 模糊匹配。"""
+        like = "%%%s%%" % (q or "")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, ts, kind, client_id, reason, text, payload"
+                " FROM account_events"
+                " WHERE kind LIKE ? OR client_id LIKE ? OR text LIKE ?"
+                " ORDER BY seq DESC LIMIT ?",
+                (like, like, like, int(limit))).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    # ------------------------------------------------------------ 账本
+
+    def ledger_ids(self) -> Set[str]:
+        """我方发过的所有 client_id（归属判定的权威来源）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT client_id FROM order_ledger WHERE origin='SYSTEM'"
+            ).fetchall()
+        return {str(r[0]) for r in rows if r[0]}
+
+    def ledger_upsert(self, client_id: str, *, origin: str = "SYSTEM",
+                      purpose: str = "", thesis_id: str = "", symbol: str = "",
+                      side: str = "", otype: str = "", qty: float = 0.0,
+                      price: float = 0.0, stop_price: float = 0.0,
+                      reduce_only: bool = False, status: str = "",
+                      ts: int = 0, raw: Optional[dict] = None) -> None:
+        if not client_id:
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO order_ledger (client_id, origin, purpose, thesis_id,"
+                " symbol, side, otype, qty, price, stop_price, reduce_only,"
+                " status, created_ts, observed_ts, updated_ts, raw_json)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(client_id) DO UPDATE SET"
+                "   status=excluded.status, qty=excluded.qty,"
+                "   price=excluded.price, updated_ts=excluded.updated_ts",
+                (client_id, origin, purpose, thesis_id, symbol, side, otype,
+                 float(qty or 0), float(price or 0), float(stop_price or 0),
+                 1 if reduce_only else 0, status, int(ts or 0),
+                 int(ts or 0) if origin == "MANUAL" else 0, int(ts or 0),
+                 json.dumps(raw or {}, ensure_ascii=False)))
+            self._conn.commit()
+
+    # ------------------------------------------------------------ 操作流水
+
+    def op(self, intent_id: str, stage: str, action: str,
+           client_id: str = "", ts: int = 0, detail: str = "",
+           raw: Optional[dict] = None) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO order_ops (intent_id, stage, action, client_id,"
+                " ts, detail, raw) VALUES (?,?,?,?,?,?,?)",
+                (intent_id, stage, action, client_id or "", int(ts or 0),
+                 detail or "", json.dumps(raw or {}, ensure_ascii=False)))
+            self._conn.commit()

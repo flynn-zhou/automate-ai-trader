@@ -11,19 +11,32 @@ import logging
 
 from aiohttp import WSMsgType, web
 
+from .account import policy as P
 from .feed import Feed
 
 logger = logging.getLogger(__name__)
 
 
 class BoardServer:
-    def __init__(self, feed: Feed, host: str, port: int, auth_token: str = ""):
+    def __init__(self, feed: Feed, host: str, port: int, auth_token: str = "",
+                 account=None):
         self.feed = feed
         self.host = host
         self.port = port
         self.auth_token = auth_token
+        #: 账户服务（`ai_trader.account.service.AccountService`）。
+        #: 为 None 时 `/ws/account` 仍然可用，但只回一条空快照 ——
+        #: 界面不该因为「账户模块没开」而白屏或报错。
+        self.account = account
         self._runner = None
         self._site = None
+
+    def _check_token(self, request: web.Request) -> None:
+        if not self.auth_token:
+            return
+        tok = request.query.get("token") or request.headers.get("X-Auth-Token")
+        if tok != self.auth_token:
+            raise web.HTTPUnauthorized()
 
     async def _handle(self, request: web.Request) -> web.WebSocketResponse:
         if self.auth_token:
@@ -62,9 +75,69 @@ class BoardServer:
             self.feed.hub.unsubscribe(q)
         return ws
 
+    async def _handle_account(self, request: web.Request) -> web.WebSocketResponse:
+        """账户数据流通道。
+
+        ★ 为什么不复用 `/ws`：行情是 3 秒一根 K、账户是「有动作才有事件」，
+          两种频率、两类订阅者。混在一个通道里，看板客户端会被每分钟几十条
+          用不上的账户事件淹没，而账户页会被无关的行情推文撑爆缓冲区。
+          两条通道各自一个 Hub，各自丢各自的旧消息。
+
+        ★ 连接即推「快照 + 最近 50 条」：账户页最怕的是刚打开时空空如也，
+          然后只能等下一条事件 —— 而账户可能已经十分钟没动静了。
+        """
+        self._check_token(request)
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=4 * 1024 * 1024)
+        await ws.prepare(request)
+        acct = self.account
+        if acct is None:
+            # 模块没开也要能连上：界面显示「账户模块未启用」比白屏好
+            await ws.send_json({"type": "account_hello",
+                                "snapshot": {}, "recent": [],
+                                "disabled": True})
+            async for _ in ws:
+                pass
+            return ws
+        hub = getattr(acct, "hub", None)
+        q = hub.subscribe() if hub is not None else None
+        try:
+            await ws.send_json({"type": "account_hello",
+                                "snapshot": acct.snapshot(),
+                                "recent": acct.recent(P.EVENT_REPLAY_ON_CONNECT)})
+            while True:
+                if q is None:
+                    await asyncio.sleep(1.0)
+                    if ws.closed:
+                        break
+                    continue
+                try:
+                    msg = await asyncio.get_event_loop().run_in_executor(
+                        None, q.get, True, 1.0)
+                except Exception:
+                    if ws.closed:
+                        break
+                    # 空闲也要有节拍：界面靠它更新「距上次同步 N 秒」
+                    await ws.send_json({"type": "account_beat",
+                                        "ts": int(asyncio.get_event_loop().time() * 1000),
+                                        "stats": acct.mirror.stats()})
+                    continue
+                if ws.closed:
+                    break
+                await ws.send_str(json.dumps(msg, separators=(",", ":"),
+                                             ensure_ascii=False))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("账户通道连接结束", exc_info=True)
+        finally:
+            if q is not None and hub is not None:
+                hub.unsubscribe(q)
+        return ws
+
     async def start(self) -> None:
         app = web.Application()
         app.router.add_get("/ws", self._handle)
+        app.router.add_get("/ws/account", self._handle_account)
         # shutdown_timeout=2：这是关闭慢的真正原因。
         # AppRunner.cleanup() 默认会等所有活跃连接"优雅关闭"，而浏览器那条
         # 看板 WebSocket 是长连接、不会主动发关闭帧 —— 于是 cleanup 干等到
@@ -75,7 +148,8 @@ class BoardServer:
         site = web.TCPSite(self._runner, self.host, self.port)
         self._site = site
         await site.start()
-        logger.info("看板 WebSocket 已监听 ws://%s:%d/ws", self.host, self.port)
+        logger.info("看板 WebSocket 已监听 ws://%s:%d/ws 与 /ws/account",
+                    self.host, self.port)
 
     async def stop(self) -> None:
         """关闭分两段：先同步关监听（快、必须等），再把 cleanup 甩到后台。

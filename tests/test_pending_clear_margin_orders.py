@@ -59,8 +59,11 @@ class _Ex:
 
 
 def _engine(orders: List[_Order]):
-    st = types.SimpleNamespace(ex=_Ex(orders), db=_Db())
+    st = types.SimpleNamespace(ex=_Ex(orders), db=_Db(), account=None)
     # 把真正的方法绑到假引擎上：这样测的是**生产实现**，不是复制品
+    # `_is_ours` 是归属判定的唯一口径（账本优先、前缀兜底），
+    # 撤单链路要经过它，所以必须绑真实现 —— 造一个假的就等于绕过了被测逻辑。
+    st._is_ours = types.MethodType(ENG.DecisionEngine._is_ours, st)
     st._clear_foreign_orders = types.MethodType(
         ENG.DecisionEngine._clear_foreign_orders, st)
     return st

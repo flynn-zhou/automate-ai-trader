@@ -17,11 +17,14 @@ import time
 from typing import List
 
 from . import config as cfgmod
+from .account.service import AccountService
+from .account import provenance
+from .account.gateway import OrderGateway
 from .exchange.live import LiveExecutor
 from .exchange.paper import PaperExecutor
+from .feed import Feed, Hub
 from .guard import Guard, feishu_notifier
 from .journal import Journal
-from .feed import Feed
 from .market.multikline import MultiKlineCollector
 from .market.subscription import SubscriptionStore
 from .range import live as range_live
@@ -46,12 +49,14 @@ def _setup_logging(level: str) -> None:
 
 
 def _start_flask(cfg, feed, store, engine, tdb, journal, guard,
-                 settings=None, range_db=None, loop=None) -> None:
+                 settings=None, range_db=None, loop=None,
+                 account=None) -> None:
     import waitress
 
     feed.store = store
     app = create_app(cfg, feed, engine=engine, tdb=tdb, journal=journal, guard=guard,
-                     range_db=range_db, settings=settings, store=store, loop=loop)
+                     range_db=range_db, settings=settings, store=store, loop=loop,
+                     account=account)
     logger.info("历史 API 已监听 http://%s:%d", cfg.web.host, cfg.web.port)
     waitress.serve(app, host=cfg.web.host, port=cfg.web.port, threads=8, _quiet=True)
 
@@ -536,12 +541,60 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
                     getattr(cfg.trading, "exec_market", "-"))
 
     board = None
+    account = None
     if with_web and not feed_only:
-        board = BoardServer(feed, cfg.web.host, cfg.web.port + 1, cfg.web.auth_token)
+        # ★★ 账户镜像（2026-12-01）：与决策循环**异步**地持续同步真实账户。
+        #
+        #   它只做一件事：让「账户现在是什么样」有一个持续可信的答案。
+        #   决策侧在第 2 期才会改读它；本期它是**只读影子**，一行判决都不改。
+        #
+        #   为什么必须异步：账户同步要连 user data stream、要 45 秒轮询一次，
+        #   任何一次卡顿都不许传染给决策循环。两条命各自独立，各自被守住。
+        if cfg.trading.mode == "live" and executor is not None \
+                and hasattr(executor, "_req"):
+            try:
+                account = AccountService(cfg, executor, Hub(maxlen=2000),
+                                         push=hook)
+            except Exception as e:
+                logger.error("[账户] 初始化失败，本次不带账户视角运行：%s", e)
+                account = None
+        board = BoardServer(feed, cfg.web.host, cfg.web.port + 1,
+                            cfg.web.auth_token, account=account)
         await board.start()
+        if account is not None:
+            try:
+                await account.start()
+            except Exception as e:
+                logger.error("[账户] 启动失败（服务继续）：%s", e)
+                account = None
+        # ★★ 订单网关（第 3 期）：此后系统对账户的**一切增删改**都留痕。
+        #
+        #   为什么用「包装执行器」而不是改每一个调用点：引擎里挂单/撤单/
+        #   降杠杆的调用点十几处，逐个改就是本仓库反复栽过的形状
+        #   （第 124 轮「防护只包了一半 try」、第 129 轮「九个端点漏挂令牌」）
+        #   —— 漏掉的那一处不报错，只静默绕过所有纪律。
+        #   包起来之后，「记得走网关」这件事从人身上拿掉了。
+        #
+        #   ★ 只在账户服务活着时包：包了但账本写不进去，等于给自己加一层
+        #     看不出收益的转发。account 为 None 时引擎拿到的还是原执行器，
+        #     `engine.account is None` 也让它走原来的 REST 现查 —— 回退是完整的。
+        if account is not None and engine is not None and executor is not None:
+            try:
+                engine.ex = OrderGateway(
+                    executor, account.store, on_event=account.dispatch,
+                    purpose_of=lambda cid, kw: provenance.guess_purpose(cid))
+                # `attach()` 在第 488 行就调过了（那时账户服务还不存在），
+                # 所以这里补挂。写在网关之后：决策第一次读账户视图时，
+                # 网关和镜像都已经是可用的，不存在「先读后挂」的窗口。
+                engine.account = account
+                logger.info("[账户] 订单网关已接管执行器：所有下单/撤单/改杠杆"
+                            "都会写入 order_ledger 与 order_ops")
+            except Exception as e:
+                logger.error("[账户] 网关挂载失败（继续用原执行器）：%s", e)
         threading.Thread(target=_start_flask,
                          args=(cfg, feed, store, engine, tdb, journal, guard,
                                settings, range_db, asyncio.get_event_loop()),
+                         kwargs={"account": account},
                          daemon=True, name="flask").start()
 
     stop = asyncio.Event()

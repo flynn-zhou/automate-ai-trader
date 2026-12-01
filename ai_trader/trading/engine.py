@@ -24,6 +24,7 @@ from .cancel_warrant import judge as judge_cancel_warrant
 from .events import (GATE_MARGIN, GATE_SINGLE_POSITION, GATE_SIZING,
                      GATE_UNATTENDED, EntryIntent,
                      GateResult)
+from ..account.policy import LOOP_SILENT_MS as POLICY_LOOP_SILENT_MS
 from .order_router import OrderRouter
 from .risk import RiskState, build_plan, check_risk_state, roll_day
 
@@ -747,6 +748,13 @@ class DecisionEngine:
             self.ex = executor
         self.db = tdb
         self.guard = guard
+        #: 账户镜像（`ai_trader.account.service.AccountService`）。
+        #:
+        #: None = 没有账户视角（纸面模式 / 账户模块未启用），此时所有读取
+        #: 回落成原来的 REST 现查 —— **行为与改造前逐字一致**。
+        #: 只有 live 且账户服务起得来时它才非空，所以这个开关天然是
+        #: 「改造前 / 改造后」的分界，出问题把 account 置空即可回退。
+        self.account = None
         self.risk = RiskState()
         self.pos: Optional[dict] = None
         # ★ 接管来的人工仓，与系统仓**分开记账**（2026-11-24，用户要求）。
@@ -1019,7 +1027,9 @@ class DecisionEngine:
             self._trend_block_bar = v
             logger.warning("已从库恢复「本根 4h 已熔断出局」标记 t=%s", v)
 
-    def attach(self) -> None:
+    def attach(self, account=None) -> None:
+        """挂上主循环。`account` 是账户镜像（None = 没有账户视角）。"""
+        self.account = account
         self.feed.bar_hooks.append(self._on_bar_sync)
         # 熔断出局标记必须【在恢复持仓之前】读回来：
         # 恢复持仓后会走 reconcile_live 接管/平账，那些路径不看这个标记，
@@ -2681,10 +2691,106 @@ class DecisionEngine:
             else:
                 self.db.log_risk("executor_halt_recovered", detail[:300])
 
+    def _is_ours(self, client_id: str) -> bool:
+        """这张单是不是系统发的 —— **全引擎唯一口径**。
+
+        ★ 为什么必须收成一个函数（2026-12-01）：
+
+          改造前「是不是我们的单」这个判断在引擎里出现了至少三处，
+          每处都写成 `cid.startswith("AI-")`。三处写法一致，所以看起来
+          没有 bug —— 但**判据本身**是错的：名字里带不带 `AI-` 是
+          「我们给它起名时的习惯」，不是「这张单属于谁」的事实。
+
+          后果就是 09:00 那两次撤单：用户的两张 `aos_*` 单被判成『外来』，
+          而『外来』在 `_clear_foreign_orders` 里等价于『可清理』。
+          「非我方」被当成了「可丢弃」—— 这是分类错误，不是算错。
+
+        ★ 现在的判据顺序：
+          1. **账本里有没有这个 client_id**（网关写入，权威）
+          2. 退而看 `AI-` 前缀（过渡线索，第 3 期上线前挂出去的单只能靠它）
+
+        ★ 读账本失败时**退回前缀**而不是抛异常：归属判断在撤单链路上，
+          抛异常会让整条链断掉 —— 比判断得保守一点糟得多。
+        """
+        ids = None
+        if getattr(self, "account", None) is not None:
+            try:
+                ids = self.account.ledger_ids()
+            except Exception:
+                logger.debug("[归属] 读账本失败，退回前缀判定", exc_info=True)
+                ids = None
+        from ..account import provenance as _prov
+        return _prov.classify(client_id, ids) == _prov.SYSTEM
+
+    async def _watch_account_loop(self) -> None:
+        """账户循环静默检查：**守卫的守卫**。
+
+        信任链（SPEC §6.4）：
+
+            stream ─┐
+                    ├─> mirror ──> 决策（只读）
+            poller ─┘        ^
+                             │
+                    watchdog ┴─ 守 stream + poller
+                         ^
+                         │
+                    决策循环 ── 守 watchdog（本函数）
+
+        为什么是决策循环：它是唯一确定在跑的循环（每 3 秒一次）。
+        它跑不动，整个系统已经停了 —— 那是另一个更明显的问题，
+        不需要这里重复报警。
+
+        ★ 阈值 `LOOP_SILENT_MS` 是 60 秒 = 决策循环漏了 20 次，
+          不可能是抖动。
+        """
+        acct = self.account
+        if acct is None:
+            return
+        try:
+            beat = int(acct.loop_beat_ts() or 0)
+        except Exception:
+            return
+        if beat <= 0:
+            # 还没打第一次心跳（刚启动）：不报
+            return
+        now_ms = int(time.time() * 1000)
+        silent = now_ms - beat
+        if silent <= POLICY_LOOP_SILENT_MS:
+            self._account_silent_reported = False
+            return
+        if getattr(self, "_account_silent_reported", False):
+            return
+        self._account_silent_reported = True
+        sec = silent // 1000
+        detail = ("账户循环已静默 %d 秒（心跳 %d，阈值 %d ms）："
+                  "推流与轮询可能都已停止，账户视图不再更新"
+                  % (sec, beat, POLICY_LOOP_SILENT_MS))
+        logger.critical("[账户] %s", detail)
+        try:
+            self.db.log_risk("account_loop_silent", detail[:300])
+        except Exception:
+            pass
+        try:
+            self._push("【账户】同步循环静默", detail, key="account_loop_silent",
+                       min_gap_s=1800)
+        except Exception:
+            logger.debug("[账户] 静默告警推送失败", exc_info=True)
+
     async def _step(self, bars_by_iv) -> None:
         # 熔断监视放在最前面：_step 在拿不到权益时会提前 return，
         # 而「执行器熔断 + 权益查询也失败」恰恰是最需要告警的组合。
         self._watch_executor_halt()
+        # ★★ 账户循环静默检查（2026-12-01，SPEC §6.4）。
+        #
+        #   守卫（watchdog）看住推流与轮询，但**守卫自己也会死**。
+        #   所以用唯一确定在跑的循环去看它 —— 就是这里。
+        #
+        #   为什么放在最前面、且独立于任何策略分支：
+        #     `_step` 后面有几处会 `return`（拿不到权益、没有价格），
+        #     而「账户循环死了」这件事与有没有价格、有没有权益无关。
+        #     放在分支之后就会被那些提前返回跳过 —— 那正是
+        #     本仓库第 124 轮「防护只包了一半 try」的同族形状。
+        self._watch_account_loop()
         # 查余额失败不能中断整个决策步骤。
         #
         # 以前 equity() 是第一行且没有保护：它一抛异常，后面的出场判断、
@@ -6963,7 +7069,37 @@ class DecisionEngine:
                               detail="算不出本单需要的保证金（qty=%r entry=%r）"
                                      % (ctx.get("qty"), intent.entry))
 
-        avail = await fn()
+        # ★★ 第 2 期（2026-12-01）：可用保证金改读**账户镜像**。
+        #
+        #   改造前每一次都现查 REST，读失败返回 -1.0，调用方按「不够」处理。
+        #   于是「网络抖一下」和「真的没钱」在日志里长得一模一样 ——
+        #   而这是排查成本最高的那种混同：方向从一开始就是错的。
+        #
+        #   镜像把三件事分开了：
+        #     stale=True          → 不知道（不拿旧数据开新仓）
+        #     available < need    → 知道，就是不够
+        #     available >= need   → 够
+        #
+        #   ★ 不对称策略（与边界模块同构）：**只有开仓被 stale 拦**。
+        #     平仓/止损走 `_pending_close`，完全不经过这道闸 ——
+        #     宁可拿稍旧的价平仓，也不能不平，不平是无限风险。
+        avail = None
+        if self.account is not None:
+            snap = self.account.snapshot()
+            if snap.get("stale"):
+                why = ("账户状态过期 %d 秒（原因：%s），不拿旧数据开新仓"
+                       % (max(0, int(snap.get("age_ms") or 0)) // 1000,
+                          snap.get("stale_reason") or "unknown"))
+                logger.warning("[挂单] %s %s", tid, why)
+                self.db.log_risk("pending_margin_stale", "%s: %s" % (tid, why))
+                self._push("【挂单】账户状态过期，不开新仓",
+                           "%s\n%s" % (tid, why),
+                           key="pending_margin_stale", min_gap_s=1800)
+                return GateResult(gate=GATE_MARGIN, ok=False, detail=why)
+            avail = float(snap.get("available") or 0.0)
+
+        if avail is None:
+            avail = await fn()
         if avail < 0:
             # ★ 未知 ≠ 没钱。查不到就按"不够"处理（保守），但要写明是查不到，
             #   否则报告会把"网络失败"说成"余额不足"，下次排查会一路追错方向。
@@ -7119,7 +7255,7 @@ class DecisionEngine:
         for o in (rows or []):
             try:
                 cid = str(getattr(o, "client_id", "") or "")
-                if cid.startswith(AI_CLIENT_PREFIX) and not include_own:
+                if self._is_ours(cid) and not include_own:
                     continue                    # 自己的单，交给状态机
                 if bool(getattr(o, "reduce_only", False)):
                     continue                    # 保护性单，永不撤
@@ -7178,7 +7314,7 @@ class DecisionEngine:
         for o in (rows or []):
             try:
                 cid = str(getattr(o, "client_id", "") or "")
-                if cid.startswith(AI_CLIENT_PREFIX):
+                if self._is_ours(cid):
                     continue            # 自己的单，交给状态机管
                 if bool(getattr(o, "reduce_only", False)):
                     kept_ro += 1        # 保护性单：撤它只会制造裸仓

@@ -52,7 +52,7 @@ def _forming_1h(symbol):
 
 def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
                guard=None, range_db=None, settings=None, store=None,
-               loop=None) -> Flask:
+               loop=None, account=None) -> Flask:
     app = Flask(__name__, static_folder=None)
     app.config["CFG"] = cfg
     app.config["FEED"] = feed
@@ -60,6 +60,7 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
     app.config["TDB"] = tdb
     app.config["JOURNAL"] = journal
     app.config["GUARD"] = guard
+    app.config["ACCOUNT"] = account
     app.config["MARKET_STORE"] = store or getattr(feed, "store", None)
     # Flask 跑在 waitress 的线程池里，而执行器（aiohttp 会话）属于主线程的
     # 事件循环。跨线程调协程必须走 run_coroutine_threadsafe，否则
@@ -147,6 +148,50 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
     @app.get("/static/<path:p>")
     def static_files(p: str):
         return send_from_directory(str(STATIC_DIR), p)
+
+    # ------------------------------------------------------------ 账户视角
+    #
+    # ★ 为什么这页不是「一堆数字的表」：
+    #   用户的原话是「视角放大一些，别做常规的 UI 设计，高科技、独特的
+    #   设计，数据流形式的」。所以页面主体是 Canvas 数据流场，
+    #   但底下压着一条**等宽文本证据带** —— 视觉可以粗略，文本必须精确。
+    #   「如实展示」这句要求靠证据带兑现，不靠炫酷的视觉。
+    @app.get("/account")
+    def account_page():
+        return render_template("dash_account.html",
+                               auth_token=cfg.web.auth_token)
+
+    @app.get("/api/account/state")
+    def account_state():
+        acct = current_app.config.get("ACCOUNT")
+        if acct is None:
+            return jsonify({"enabled": False})
+        try:
+            out = acct.state()
+            out["enabled"] = True
+            return jsonify(out)
+        except Exception as e:
+            return jsonify({"enabled": True, "error": str(e)}), 500
+
+    @app.get("/api/account/events")
+    def account_events():
+        """证据带的历史查询（`since` 补空洞 / `q` 搜索）。"""
+        acct = current_app.config.get("ACCOUNT")
+        if acct is None:
+            return jsonify({"enabled": False, "events": []})
+        try:
+            since = request.args.get("since", type=int)
+            q = (request.args.get("q") or "").strip()
+            limit = request.args.get("limit", default=200, type=int)
+            if q:
+                rows = acct.store.search(q, limit=limit)
+            elif since is not None:
+                rows = acct.store.since(since, limit=limit)
+            else:
+                rows = acct.store.recent(limit=limit)
+            return jsonify({"enabled": True, "events": rows})
+        except Exception as e:
+            return jsonify({"enabled": True, "events": [], "error": str(e)}), 500
 
     @app.get("/api/health")
     def health():

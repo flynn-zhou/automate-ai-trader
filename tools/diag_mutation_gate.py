@@ -894,6 +894,28 @@ MUTATIONS = [
         "变成「每轮跳过、每轮不终止」的新死循环",
         "tests/test_pending_ghost_fill_loop.py",
     ),
+    (
+        "arming埋点_正常路径又变告警",
+        "ai_trader/trading/engine.py",
+        "                    logger.debug(\n"
+        "                        \"[挂单] %s 粗粒度 arming：armed_bar_ts=%s \"\n",
+        "                    logger.warning(\n"
+        "                        \"[挂单] %s 粗粒度 arming：armed_bar_ts=%s \"\n",
+        "★ 粗粒度 arming 每轮都成立（sub_ts 只属于子根分支），"
+        "用 warning 记 → 硬停期间每 5 分钟刷一条，"
+        "人学会无视真告警（生产实测 62 条噪声）",
+        "tests/test_pending_freeze_tail.py",
+    ),
+    (
+        "arming埋点_真危险没人喊",
+        "ai_trader/trading/engine.py",
+        '            if getattr(res, "freeze_anchor_missing", False):\n',
+        "            if False:\n",
+        "★ 两条时间戳锚点都缺、退回会漂的下标判据时不再报警 → "
+        "状态机可能永久停在 ARMED 而出场闸全部不工作，"
+        "且「冻结」与「没到条件」在日志里长得一模一样",
+        "tests/test_pending_freeze_tail.py",
+    ),
 ]
 
 

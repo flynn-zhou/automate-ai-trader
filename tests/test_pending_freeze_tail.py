@@ -1060,3 +1060,135 @@ def test_证明不了成交时锚点也不许写库(tmp_path):
         "下一轮会把这个假成交重新灌回状态机" % (row["fill_bar_ts"],))
     assert not row["filled_ts"], "没有落账就不该有成交时刻"
 
+
+# ------------------------------------------------------------------ 埋点收尾
+#
+# ★★ 2026-12-01：`pending_armed_without_sub_anchor` 退役。
+#
+#   它记的是「新进入 ARMED 而 `armed_at_sub_ts` 为空」—— 可粗粒度 arming
+#   **本来就不设** sub_ts（那一列只属于子根分支，见上面
+#   `test_子根分支也落时间戳锚点`）。于是这条判据在正常路径上每轮都成立，
+#   却用 `logger.warning` + 一条 risk 事件记了下来：生产攒了 62 条，
+#   硬停期间每 5 分钟刷一条（12-01 16:20~16:55 同一个 thesis 连刷 5 条），
+#   名字还读作「缺了锚点 = 有缺陷」—— 接手的人会顺着这个错名字往缺陷
+#   方向查（我自己就中过一次）。
+#
+#   真危险（两条时间戳锚点都缺、只能退回会漂的下标判据）另有
+#   `pending_freeze_anchor_missing`：由状态机置 `freeze_anchor_missing`，
+#   引擎 error 级记事件。一个信号，一处计算 —— 不许再出现第二份。
+#
+#   下面两条一起钉住这个分工：少一条，「正常路径又变成告警」或
+#   「真危险没人喊」就会各自悄悄回归一次。
+
+
+def _fake_step(monkeypatch, state, armed_bar_ts, freeze=False):
+    """把状态机换成固定返回值：这两条测的是**引擎那一层的记账分工**。"""
+    def _spy(*_a, **_k):
+        res = T.RunResult(state=state, next_index=6, armed_at_bar=5,
+                          armed_bar_ts=armed_bar_ts, armed_at_sub_ts=None,
+                          armed_ref_close=61000.0,
+                          freeze_anchor_missing=freeze)
+        newp = {"state": state, "next_index": 6, "armed_at_bar": 5,
+                "armed_bar_ts": armed_bar_ts, "armed_at_sub_ts": None,
+                "armed_ref_close": 61000.0, "best_favorable_px": None,
+                "fill_bar_ts": 0}
+        return res, newp
+
+    monkeypatch.setattr(T, "step", _spy)
+
+
+def _drive(tmp_path, price=61000.0):
+    import asyncio
+    import types
+
+    from tests.test_pending_wiring import _engine
+
+    eng, _store = _engine(tmp_path, dry=False)
+    eng.pos = None
+
+    th = T.Thesis(thesis_id="anchor|down|%d|%.1f" % (START, price),
+                  kind="x", direction=T.DOWN, order_price=price,
+                  stop_price=price * 1.02, target_price=price * 0.996,
+                  order_type=T.ORDER_LIMIT, family=T.FAMILY_REVERSAL,
+                  surprise_pts=0.0, horizon_bars=12)
+    from ai_trader.trading import pending_thesis_store as _PTS
+    eng.pending.upsert_thesis(_PTS.row_of(
+        th, state=T.EXPECTED, next_index=0, bar_ts=START,
+        armed_at_bar=None, armed_bar_ts=None, armed_ref_close=None,
+        ambiguous=False, note=""))
+
+    b15, b5 = [], []
+    for i in range(6):
+        t = START + i * BAR15
+        b15.append(types.SimpleNamespace(
+            open_time=t, ts=t, open=price, high=price + 10,
+            low=price - 10, close=price, volume=1.0, interval_ms=BAR15))
+    for b in b15:
+        for k in range(3):
+            t = b.ts + k * BAR5
+            b5.append(types.SimpleNamespace(
+                open_time=t, ts=t, open=price, high=price + 10,
+                low=price - 10, close=price, volume=1.0,
+                interval_ms=BAR5))
+
+    asyncio.get_event_loop().run_until_complete(
+        eng._step_pending({BAR15: b15, BAR5: b5}, price, 100.0, b5[-1].ts))
+    return eng, th
+
+
+def test_粗粒度arming不再写风险事件(tmp_path, monkeypatch, caplog):
+    """★★ 正常粗粒度 arming 只留 debug 痕迹，不许再记一条风险事件。
+
+    ★ 先钉住「真的走到了那条 arming 分支」（`state` 落成 ARMED、
+      `armed_bar_ts` 有值），否则「没有风险事件」可能是压根没进这条路的假绿。
+
+    ★ 两件事都要钉：**记不记风险事件** 和 **用什么级别记日志**。
+      只钉前者的话，`logger.debug` 被改回 `logger.warning` 照样全绿 ——
+      而「硬停期间每 5 分钟一条 WARNING 刷屏」正是这次要消灭的现象本身。
+    """
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    _fake_step(monkeypatch, T.ARMED, START + 5 * BAR15)
+    eng, th = _drive(tmp_path)
+
+    row = dict(eng.pending._conn.execute(
+        "SELECT * FROM pending_theses WHERE thesis_id=?",
+        (th.thesis_id,)).fetchone())
+    assert row["state"] == T.ARMED, (
+        "前置条件：本轮必须走到 arming，实际 state=%r" % (row["state"],))
+    assert row["armed_bar_ts"] == START + 5 * BAR15, (
+        "前置条件：粗粒度 arming 必须落时间戳锚点，实际 %r"
+        % (row["armed_bar_ts"],))
+
+    kinds = [k for (k, _d) in eng.db.risks]
+    assert "pending_armed_without_sub_anchor" not in kinds, (
+        "正常粗粒度 arming 又被记成风险事件了（%r）—— 这条判据每轮都成立，"
+        "写进 risk_events 就是纯噪声，真风险会被挡在后面" % (kinds,))
+    assert not [k for k in kinds if "armed" in k], (
+        "arming 这条正常路径不该产生任何风险事件，实际 %r" % (kinds,))
+
+    noisy = [r for r in caplog.records
+             if r.levelno >= logging.WARNING
+             and "粗粒度 arming" in r.getMessage()]
+    assert not noisy, (
+        "正常粗粒度 arming 被记成了 %s 级日志（%r）—— 它每轮都成立，"
+        "硬停期间就是每 5 分钟刷一条 WARNING，人学会无视真告警"
+        % (noisy[0].levelname if noisy else "?", [r.getMessage() for r in noisy]))
+
+
+def test_两条时间戳锚点都缺时由freeze事件报警(tmp_path, monkeypatch):
+    """★ 真危险照旧要喊，而且只喊一处（`pending_freeze_anchor_missing`）。
+
+    反证：这条如果也绿着「什么都不报」，那 FREEZE-1 就回到「冻结时日志
+    什么都不说」的老路上 —— 那正是它拖了 7 小时才被发现的原因。
+    """
+    _fake_step(monkeypatch, T.ARMED, None, freeze=True)
+    eng, th = _drive(tmp_path)
+
+    kinds = [k for (k, _d) in eng.db.risks]
+    assert "pending_freeze_anchor_missing" in kinds, (
+        "两条时间戳锚点都缺、退回会漂的下标判据时没有报警（%r）—— "
+        "状态机会永久停在 ARMED，而出场闸全部不工作" % (kinds,))
+    assert "pending_armed_without_sub_anchor" not in kinds, (
+        "同一个概念不许两处计算（%r）—— 旧事件名必须彻底退役" % (kinds,))

@@ -6250,6 +6250,36 @@ class DecisionEngine:
             #     判据比没有判据更坏 —— 它会把结论伪装成证据。
             #     所以这里只落：armed_at_bar、本轮 15m 的 ts、本轮 5m 缓冲
             #     的条数与首尾 ts。够人一眼看出走的是哪条路。
+            # ★★★ 2026-12-01 收尾：答案出来了，埋点不再当告警用。
+            #
+            #   生产实测（62 条记录，11-26 09:45 ~ 12-01 16:55）：
+            #     · b5 缓冲 2 ~ 92 根不等，`armed_at_bar` 恒为 399
+            #       （= 15m 缓冲末尾）→ 走的是**粗粒度分支**
+            #     · `pending_freeze_anchor_missing` 全库 **0 条**
+            #     · 三条锚点全缺的 41 行**全是终态**，不会再被推进
+            #   即上文那个 (a)：一直走粗粒度分支，`armed_at_sub_ts` 恒 NULL
+            #   是这条分支的**设计特征**，不是缺陷。
+            #
+            #   于是露出一个真问题：这条判据每轮都成立，而它记的是
+            #   `logger.warning` + 一条 risk 事件 ——
+            #   一个**完全正常**的路径被报成了风险。实测后果：
+            #     · 硬停期间每 5 分钟刷一条（12-01 16:20~16:55 同一个
+            #       thesis 连刷 5 条，只是每个 tick 重试 arming 一次）
+            #     · risk_events 里混进 62 条诊断噪声，真风险被挡在后面
+            #     · 名字 `without_sub_anchor` 读起来就是「缺了锚点 = 有缺陷」
+            #       —— 接手的人会顺着这个错名字往缺陷方向查（我自己就中过）
+            #   这正是本项目反复付代价的那条：「一个正常状态被报成告警 →
+            #   人学会无视」。
+            #
+            #   所以这里只留**一条 debug 痕迹**，风险事件交给下面已有的
+            #   `pending_freeze_anchor_missing`（engine.py 落库之后那段）——
+            #   那才是真危险：状态机在「两条时间戳锚点都缺、只能退回会漂的
+            #   下标判据」时置 `res.freeze_anchor_missing`，error 级 + 独立
+            #   事件名，说清「可能永久停在 ARMED、出场闸全部不工作」。
+            #   ★ 埋点里**不再**自己写一份风险事件：同一个概念两处计算，
+            #     迟早两处漂开；而且这条判据在正常路径上每轮都成立，
+            #     写进 risk_events 就是纯噪声（生产实测 62 条，
+            #     其中没有一条对应过真实的冻结）。
             if (str(_p_state) == _T.ARMED and _p_armed_sub is None
                     and str(row.get("state") or "") != _T.ARMED):
                 try:
@@ -6260,14 +6290,13 @@ class DecisionEngine:
                             return int(getattr(_b, "open_time", 0)
                                        or getattr(_b, "ts", 0) or 0)
                         _b5s, _b5e = _bts(b5[0]), _bts(b5[-1])
-                    logger.warning(
-                        "[挂单] %s arming 未带子根锚点：armed_at_bar=%s "
-                        "本轮 15m ts=%s｜5m 缓冲 %d 根 [%s .. %s]",
-                        tid, _p_armed, ts, _b5n, _b5s, _b5e)
-                    self.db.log_risk(
-                        "pending_armed_without_sub_anchor",
-                        "%s: armed_at_bar=%s bar15_ts=%s b5=%d [%s..%s]"
-                        % (tid, _p_armed, ts, _b5n, _b5s, _b5e))
+                    # 走的是粗粒度分支（子根分支会设 sub_ts）。
+                    # 把三条锚点原样记下来，够一眼看出判据有没有退化。
+                    logger.debug(
+                        "[挂单] %s 粗粒度 arming：armed_bar_ts=%s "
+                        "armed_at_bar=%s 本轮 15m ts=%s｜5m 缓冲 %d 根"
+                        " [%s .. %s]",
+                        tid, _p_armed_ts, _p_armed, ts, _b5n, _b5s, _b5e)
                 except Exception:                    # noqa: BLE001
                     pass
             # ★★ 自相矛盾终态拦截（2026-11-25 真钱事故）。

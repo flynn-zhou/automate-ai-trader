@@ -207,6 +207,17 @@ MUTATIONS = [
         "「优先级链早退」，我在这条判据的第一版里又造了一个",
         "tests/test_boundary.py",
     ),
+    (
+        "名义上限又写回死数字",
+        "ai_trader/trading/policy.py",
+        "MAX_NOTIONAL_MULTIPLE = RISK_PCT_ENGULF / MIN_STOP_PCT_ENGULF\n",
+        "MAX_NOTIONAL_MULTIPLE = 50.0\n",
+        "上限退回写死的 50× → 又一次与反包K 的仓位公式（59.4×）打架，"
+        "实盘 4/5 条计划会被自己的保护闸拦掉。用户 12-01 的裁决是"
+        "「改成跟反包K一致的倍数」，派生关系一旦断掉，这个数就重新"
+        "变成没人验算的孤立数字",
+        "tests/test_boundary_wiring.py",
+    ),
 ]
 
 

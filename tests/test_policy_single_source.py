@@ -57,6 +57,8 @@ POLICY_VALUES = {
     "trail_giveback": policy.TRAIL_GIVEBACK,
     "max_daily_loss_pct": policy.MAX_DAILY_LOSS_PCT,
     "max_notional_multiple": policy.MAX_NOTIONAL_MULTIPLE,
+    "risk_pct_engulf": policy.RISK_PCT_ENGULF,
+    "min_stop_pct_engulf": policy.MIN_STOP_PCT_ENGULF,
 }
 
 #: 这些参数名一旦在**非 policy.py** 里被赋予数值字面量，就是「第二份定义」。
@@ -73,6 +75,11 @@ GATED_NAMES = {
     "trail_activate_pct", "risk_per_trade", "fee_bps",
     "max_daily_loss_pct", "max_daily_loss_u", "max_notional_multiple",
     "max_notional_ratio",
+    # 反包K 的两个参数：名义上限从它们派生，所以它们也必须单源。
+    # ★ 2026-12-01 之前 `min_stop_pct_engulf`（0.200% 可行性下限）
+    #   **只活在 engulf.py 的注释里**，没有任何常量 —— 一个数住在文档里
+    #   却决定着实盘仓位大小，这是 INV-2 点名要消灭的形状。
+    "risk_pct_engulf", "min_stop_pct_engulf",
     # guard.py 里的名字（百分数口径，与 policy 的 0.60 是同一个概念）
     "daily_loss_halt_pct",
 }

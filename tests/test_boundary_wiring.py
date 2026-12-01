@@ -229,23 +229,62 @@ async def test_影子模式下真实下单照常发生(tmp_path):
         "影子模式没有留痕：%r" % (eng.ex.shadow_hits,))
 
 
-# ============================== 生产口径：50× 权益 / 当日亏 60%
-@pytest.mark.asyncio
-async def test_生产口径_50倍权益上限会拦住(tmp_path):
-    """★ 用户 2026-11-30 裁决：名义上限 50× 权益。
+# ============================== 生产口径：名义上限（派生自反包K）/ 当日亏 60%
+def test_名义上限是从反包K仓位公式派生出来的():
+    """★★ 用户 2026-12-01 裁决：「改成跟反包K一致的倍数」。
 
-    权益 100U → 上限 5000U 名义。持仓 0.05 BTC @60000 = 3000U，
-    再加 0.05 就 6000U > 5000U → 必须拦。
+    这条测试守的不是某个数字，而是**这个数不许再被写死**。
+
+    事故背景：11-30 定的是 50×，而反包K 的仓位是
+    `名义 = 单笔风险U ÷ 止损%`，20U 风险配 0.315% 止损 → 59.4× 权益，
+    实测 5 条计划里 4 条会被 50× 拦掉 —— 两套口径都合法，但没人验算过
+    它们放在一起会怎样。
+
+    所以上限改成派生：`单笔风险 ÷ 策略最紧止损`。
+    策略自己的公式永远碰不到上限；只有算错才会撞上去。
+    """
+    from ai_trader.trading.policy import (
+        MAX_NOTIONAL_MULTIPLE, MIN_STOP_PCT_ENGULF, RISK_PCT_ENGULF)
+    assert MAX_NOTIONAL_MULTIPLE == pytest.approx(
+        RISK_PCT_ENGULF / MIN_STOP_PCT_ENGULF), (
+        "名义上限又被写成了一个独立数字（应当派生自 单笔风险 ÷ 最紧止损）")
+
+
+def test_反包K最紧止损的仓位正好不被上限拦():
+    """派生关系的反面验证：策略最坏情况下算出名义 === 上限，必须放行。
+
+    最坏情况 = 风险占满(20%) + 止损压到策略下限(0.200%)。
+    此时名义 = 20U ÷ 0.002 = 10000U，权益 100U → 正好 100×。
+    上限用 `>` 判定（等于上限放行），所以这里必须过得去 —— 过不去就
+    说明上限又比策略自己紧了，反包K 会在实盘里被自己的保护闸挡住。
     """
     from ai_trader.trading.policy import MAX_NOTIONAL_MULTIPLE
+    eq = 100.0
+    worst_notional = 20.0 / 0.002          # 10000U
+    assert worst_notional <= MAX_NOTIONAL_MULTIPLE * eq
+
+
+@pytest.mark.asyncio
+async def test_生产口径_名义上限会拦住超配(tmp_path):
+    """上限倍数 + 权益 → 上限金额；持仓 + 本单超过它就必须拦。
+
+    ★ 断言全部由 `MAX_NOTIONAL_MULTIPLE` 推导，不写死 50/100，
+       否则以后改倍数，测试就变成「在测一个已经不存在的口径」。
+    """
+    from ai_trader.trading.policy import MAX_NOTIONAL_MULTIPLE
+    eq = 100.0
+    cap_u = MAX_NOTIONAL_MULTIPLE * eq
+    # 持仓 0.08@60000 = 4800U；上限 10000U → 还能加 5200U。
+    # 本单 0.09@60000 = 5400U → 4800+5400 = 10200U > 10000U → 拦。
+    assert 0.08 * 60000 + 0.09 * 60000 > cap_u
     eng, ex = _engine(
-        tmp_path, equity=100.0, price=60000.0,
-        pos={"qty": 0.05, "entry": 60000.0},
+        tmp_path, equity=eq, price=60000.0,
+        pos={"qty": 0.08, "entry": 60000.0},
         boundary=Boundary(BoundaryCfg(kill_path=str(tmp_path / "KILL"),
                                       max_notional_ratio=MAX_NOTIONAL_MULTIPLE,
                                       shadow=False)))
-    order, err = await eng.ex.place_order("BUY", 0.05, price=60000.0)
-    assert order is None, "已有 30× + 再加 30× 竟然过了 50× 上限"
+    order, err = await eng.ex.place_order("BUY", 0.09, price=60000.0)
+    assert order is None, "持仓 + 本单 10200U 竟然过了 %.0fU 上限" % cap_u
     assert "notional_cap" in err
     assert not ex.placed
 

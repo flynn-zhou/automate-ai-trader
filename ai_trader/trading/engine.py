@@ -377,6 +377,14 @@ def _prov_to_origin(prov: str) -> str:
 #: 判「差额能不能被这些成交解释」的容差（BTC 那种 8 位小数够用）。
 _DELTA_EPS = 1e-9
 
+#: 重启恢复时一次最多读多少行未平仓记录。
+#:
+#: ★ 不能沿用 `open_trades()` 的默认 5（2026-12-02）：`trades` 一行 = 一个
+#:   lot，同一笔仓加一次仓就多一行，接管路径每轮还可能再写一行。生产实测
+#:   单日就攒到 4 行。读不全 = 又走回「丢行 → 对账重新接管 → 再写一行」
+#:   那个越滚越多的循环。
+_RESTORE_OPEN_LIMIT = 200
+
 
 def _fmt_ms(ms) -> str:
     """毫秒时间戳 → ``MM-DD HH:MM``（UTC）。只是日志/通知里的人读格式。"""
@@ -1228,30 +1236,99 @@ class DecisionEngine:
         #   现在账上可能同时开着「系统仓」和「接管的人工仓」，只取最新一行
         #   必然丢掉其中一个来源 —— 而丢哪个取决于 id 顺序，等于让重启随机
         #   改变归属。所以这里取**全部**未平仓记录，按 open_reason 分别归位。
+        #
+        # ★★ 2026-12-02：**同一来源的多行必须合并，不能只留一行**。
+        #
+        #   `trades` 一行 = 一个 lot（BOOK-1）。一笔仓本来就对应多行：
+        #   加仓、分批接管、部分平仓各写一行。原来「只保留最新一笔、其余
+        #   直接丢掉」造成的不是「少恢复一点」，而是**永久累积的偏离**：
+        #
+        #     本地账丢掉一部分 → 小于真实持仓
+        #     → 紧接着对账把少掉的当「外来成交」再接管一次 → 又写一行
+        #     → 而那一行描述的正是刚被丢掉的那笔量
+        #
+        #   生产实测（12-02 三次重启后）：未平仓 4 行合计 0.080，
+        #   交易所 0.050，其中 #65/#67 是同一笔成交被记了两次。每重启一次
+        #   就多记一份，0.05 → 0.065 → 0.08 → 下次 0.115。
+        #
+        #   ★ 为什么合并出「本地 > 交易所」是安全的：不在恢复阶段去猜
+        #     「哪几行是重复的」（只有交易所知道真实持仓），而是如实汇总，
+        #     让接下来第一轮对账走既有的「交易所比本地账少」路径
+        #     （裁决 A，`_align_manual_shrink`）按真实成交把多出来的部分平掉。
         try:
-            _open_rows = self.db.open_trades(limit=5)
+            _open_rows = self.db.open_trades(limit=_RESTORE_OPEN_LIMIT)
         except AttributeError:            # 测试替身/旧库没有复数接口
             _r0 = self.db.open_trade()
             _open_rows = [_r0] if _r0 else []
-        _restored_sys = None
+        _adopt_rows, _sys_rows = [], []
         for _row in _open_rows:
-            _built = self._pos_from_row(_row)
             if str(_row.get("open_reason") or "").strip() == ADOPT_REASON:
-                if self.adopted_pos is None:
-                    self.adopted_pos = _built
-                    logger.warning("恢复【接管的人工仓】: %s", self.adopted_pos)
-                else:
-                    logger.error("恢复时发现第二笔接管仓，只保留最新一笔：id=%s",
-                                 _row.get("id"))
+                _adopt_rows.append(_row)
             else:
-                if _restored_sys is None:
-                    _restored_sys = _built
-                else:
-                    logger.error("恢复时发现第二笔系统仓，只保留最新一笔：id=%s",
-                                 _row.get("id"))
-        self.pos = _restored_sys
+                _sys_rows.append(_row)
+        self.adopted_pos = self._merge_open_rows(_adopt_rows, adopted=True)
+        if self.adopted_pos:
+            logger.warning("恢复【接管的人工仓】: %s", self.adopted_pos)
+        self.pos = self._merge_open_rows(_sys_rows, adopted=False)
         if self.pos:
             logger.info("恢复未平仓持仓: %s", self.pos)
+
+    def _merge_open_rows(self, rows: list, adopted: bool) -> Optional[dict]:
+        """把**同一来源**的多笔未平仓行合并成一个持仓槽（按 lots 全量）。
+
+        `rows` 来自 `db.open_trades()`，**按 id 倒序**（最新在前）。
+
+        ★ 为什么按「如实汇总」而不是「去重」：本地账的职责是记录我们
+          认为发生过的事；真实持仓只有一个权威来源 —— 交易所，而它由
+          `_reconcile_positions()` 负责比对。在这里猜哪几行重复，等于
+          用本地数据去否定本地数据，猜错的方向（少算）会让对账又接管一次、
+          越滚越多。反过来多算会被「交易所比本地少」那条既有路径平掉。
+        """
+        if not rows:
+            return None
+        built = [self._pos_from_row(r) for r in rows]
+        sides = {str(b.get("side") or "") for b in built}
+        if len(sides) > 1:
+            # 本地账只能有一个方向（反向的那笔由对账去关）。真到这一步
+            # 说明库里躺着互相抵消的两笔，**不能**合并（合并会把两边
+            # 加在一起凭空造出一个更大的仓）。
+            logger.error("恢复时发现同源持仓方向相反（%s），只保留最新一笔：id=%s",
+                         sorted(sides), rows[0].get("id"))
+            return built[0]
+        lots = []
+        for b in built:
+            lots.extend(self._lots_of(b))
+        total = sum(float(l["qty"]) for l in lots)
+        if total <= 0:
+            return None
+        entry = (sum(float(l["qty"]) * float(l["entry"]) for l in lots)
+                 / total)
+        newest = built[0]                 # open_trades 按 id 倒序
+        pos = dict(newest)
+        pos.update({
+            "qty": total,
+            "entry": entry,
+            "fee": sum(float(l["fee"]) for l in lots),
+            "lots": lots,
+            # 建仓时间取**最早**那一腿：持仓时长、bars 都该从第一腿算起。
+            "entry_ts": min(int(l["ts"] or 0) for l in lots),
+            # 止损/目标/最长持仓取**最新**那一行的：它们表达的是「当前
+            # 这层管理意愿」，不是历史某腿的属性。
+            "stop": newest.get("stop"),
+            "target": newest.get("target"),
+            "max_hold_bars": newest.get("max_hold_bars"),
+            "trade_id": newest.get("trade_id"),
+            "best": entry,
+            "worst": entry,
+        })
+        pos["bars"] = max(0, int((int(time.time() * 1000)
+                                  - int(pos["entry_ts"] or 0)) / 3000))
+        if len(rows) > 1:
+            logger.warning(
+                "恢复时合并了 %d 笔同源持仓（%s）：合计 %.6f，均价 %.2f",
+                len(rows), "接管仓" if adopted else "系统仓",
+                total, entry)
+        return pos
 
     def _pos_from_row(self, open_trade: dict) -> dict:
         """把 `trades` 的一行还原成引擎内存里的持仓 dict。
@@ -1323,7 +1400,11 @@ class DecisionEngine:
             "lots": [{"qty": abs(float(open_trade.get("qty") or 0.0)),
                       "entry": float(open_trade.get("entry_price") or 0.0),
                       "ts": int(open_trade.get("entry_ts") or 0),
-                      "fee": abs(float(open_trade.get("fee") or 0.0))}],
+                      "fee": abs(float(open_trade.get("fee") or 0.0)),
+                      # ★ 库里那一行的 id：平仓时要靠它精确 UPDATE。
+                      #   不带的话同一毫秒的两行会被写成同一行（BOOK-1 的
+                      #   那个 bug），重启后剩下那行还是 open → 又接管一次。
+                      "id": open_trade.get("id")}],
         }
 
     # ------------------------------------------------------------------
@@ -1358,7 +1439,15 @@ class DecisionEngine:
 
     @staticmethod
     def _lots_of(pos: dict) -> list:
-        """取持仓槽的 lot 列表；老数据没有 `lots` 就按整笔当一个 lot。"""
+        """取持仓槽的 lot 列表；老数据没有 `lots` 就按整笔当一个 lot。
+
+        ★ `id` 必须原样透传（2026-12-02）：它是**库里那一行的 id**，
+          平仓时要拿它去精确 UPDATE。丢了这个键，`trade_close` 只能退回
+          `(entry_ts, side)` 模糊匹配，而「同一毫秒被接管的两笔成交」
+          entry_ts 完全相同 —— 第二腿的平仓数据会盖到第一腿那行上，
+          于是又造出一行「qty 与 entry 不自洽」的脏数据（id=33 那个 bug）。
+          只在有时才带上，避免老测试里逐键比对 lot 的地方全部要改。
+        """
         lots = pos.get("lots")
         out = []
         if isinstance(lots, (list, tuple)):
@@ -1368,12 +1457,15 @@ class DecisionEngine:
                 except Exception:
                     continue
                 if q > 0:
-                    out.append({
+                    _lot = {
                         "qty": q,
                         "entry": float(l.get("entry") or 0.0),
                         "ts": int(l.get("ts") or pos.get("entry_ts") or 0),
                         "fee": abs(float(l.get("fee") or 0.0)),
-                    })
+                    }
+                    if l.get("id"):
+                        _lot["id"] = int(l["id"])
+                    out.append(_lot)
         if out:
             return out
         return [{
@@ -1486,6 +1578,12 @@ class DecisionEngine:
                         "symbol": symbol or self.tcfg.symbol, "side": side,
                         "qty": q, "entry_ts": int(l["ts"]),
                         "entry_price": float(l["entry"]),
+                        # ★ 库里那一行的 id（有就带上）：BOOK-1 之后一笔仓在
+                        #   库里是多行，而「同一毫秒被接管的两笔成交」的
+                        #   entry_ts 完全相同。只给 (entry_ts, side) 的话
+                        #   `trade_close` 会把第二腿的数据盖到第一腿那行上，
+                        #   剩下那行还是 open → 重启后又被接管一次，账越滚越多。
+                        "id": l.get("id"),
                         "exit_ts": exit_ts, "exit_price": _px,
                         "stop_price": pos.get("stop"),
                         "target_price": pos.get("target"),

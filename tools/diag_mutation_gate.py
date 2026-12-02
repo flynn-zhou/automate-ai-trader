@@ -991,6 +991,78 @@ MUTATIONS = [
         "重新变成装饰。真亏了钱必须人真复盘过",
         "tests/test_guard_release_mismatch.py",
     ),
+    # ---- 2026-12-02：重启恢复必须合并同源多行（RESTART-1）----
+    (
+        "重启恢复_又只留一行",
+        "ai_trader/trading/engine.py",
+        '        self.adopted_pos = self._merge_open_rows(_adopt_rows, adopted=True)\n',
+        '        self.adopted_pos = (self._merge_open_rows(_adopt_rows[:1],'
+        ' adopted=True) if _adopt_rows else None)\n',
+        "★ 生产事故原样：只留最新一行 → 本地账小于真实持仓 → 对账把少掉的"
+        "当外来成交再接管一次 → 又写一行，而那一行描述的正是刚被丢掉的那笔量。"
+        "0.05→0.065→0.08→0.115，每重启一次多记一份",
+        "tests/test_restart_adopt_merge.py",
+    ),
+    (
+        "重启恢复_合计口径写成最后一行的量",
+        "ai_trader/trading/engine.py",
+        '        total = sum(float(l["qty"]) for l in lots)\n'
+        '        if total <= 0:\n'
+        '            return None\n',
+        '        total = float(lots[-1]["qty"])\n'
+        '        if total <= 0:\n'
+        '            return None\n',
+        "★ lots 拼起来了但汇总仍按单行算 → 仓位量少记，"
+        "多变的部分被当成外来成交再接管一次",
+        "tests/test_restart_adopt_merge.py",
+    ),
+    (
+        "重启恢复_入场价不按量加权",
+        "ai_trader/trading/engine.py",
+        '        entry = (sum(float(l["qty"]) * float(l["entry"]) for l in lots)\n'
+        '                 / total)\n',
+        '        entry = float(lots[0]["entry"])\n',
+        "★ 均价退化成第一腿的价 → 盈亏与 R 全部按错成本算（BOOK-1 的 id=33："
+        "盈亏算对了、entry 记错了，同一行内部自相矛盾）",
+        "tests/test_restart_adopt_merge.py",
+    ),
+    (
+        "重启恢复_多空两行被直接相加",
+        "ai_trader/trading/engine.py",
+        '        if len(sides) > 1:\n',
+        '        if False:\n',
+        "★ 方向相反的两行相加 = 凭空造出一个更大的仓；本地账只能有一个方向",
+        "tests/test_restart_adopt_merge.py",
+    ),
+    (
+        "重启恢复_读行数又退回五行",
+        "ai_trader/trading/engine.py",
+        '            _open_rows = self.db.open_trades(limit=_RESTORE_OPEN_LIMIT)\n',
+        '            _open_rows = self.db.open_trades(limit=5)\n',
+        "★ 一行 = 一个 lot，生产单日就攒到 4 行；读不全又是一次静默丢行",
+        "tests/test_restart_adopt_merge.py",
+    ),
+    (
+        "平仓_不按行id精确关账",
+        "ai_trader/trading/engine.py",
+        '                        "id": l.get("id"),\n',
+        '                        "id": None,\n',
+        "★ 退回 (entry_ts, side) 模糊匹配；而同一毫秒被接管的两笔成交 "
+        "entry_ts 完全相同 → 第二腿的平仓数据盖到第一腿那行上，"
+        "剩下那行还开着，下次重启又被接管",
+        "tests/test_restart_adopt_merge.py",
+    ),
+    (
+        "平仓_lot丢掉行id",
+        "ai_trader/trading/engine.py",
+        '                    if l.get("id"):\n'
+        '                        _lot["id"] = int(l["id"])\n',
+        '                    if False:\n'
+        '                        _lot["id"] = int(l["id"])\n',
+        "★ `_lots_of` 是 lot 的归一化入口，在这里丢 id 等于全链路都拿不到，"
+        "精确关账静默失效",
+        "tests/test_restart_adopt_merge.py",
+    ),
 ]
 
 

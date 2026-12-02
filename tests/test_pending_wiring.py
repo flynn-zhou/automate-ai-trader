@@ -403,17 +403,20 @@ def test_pending_size_agrees_with_plan_position(tmp_path, stop_pct):
     # ★★ 2026-11-26：杠杆不再是配置里的固定值，而是**由止损距离推出来**的
     #    （`sizing.resolve_leverage`，SPEC §2.6.1）。所以期望值也必须走
     #    同一条推导，否则这条测试会变成“拿旧契约比新实现”，红得没有意义。
-    #    ★ 非反包形态 → `allow_shrink=False`（装不下就拒单，保持老契约）。
+    #    ★★ 2026-12-03 用户裁决推翻了「装不下就拒单」：现在**所有形态**
+    #    都允许压风险开单（「第二条仓只有 60U 就用 60U，只有 30U 就用 30U」）。
+    #    所以期望值也必须走 `allow_shrink=True` —— 否则这条测试会拿旧契约
+    #    去比新实现，红得没有意义。
     capital = float(p0["sizing.capital"])
     risk_budget = capital * float(p0["sizing.risk_pct"]) / 100.0
     lp = resolve_leverage(risk_budget, d_pct, capital,
                           float(p0["sizing.leverage"]),
-                          allow_shrink=False)
+                          allow_shrink=True)
     qty, why = eng._pending_size(base, stop)
     if not lp.ok:
-        # 杠杆推导说这一笔装不下 → 引擎必须也拒，且给出理由。
+        # 参数非法这一类（不是「装不下」）仍然必须拒 —— 压风险不等于什么都开。
         assert qty == 0, (
-            "杠杆不可行（%s）而实际开了（止损 %.3f%%）：手数 %r"
+            "杠杆推导判定不可行（%s）而实际开了（止损 %.3f%%）：手数 %r"
             % (lp.reason, stop_pct, qty))
         assert why, "拒绝了却没有理由"
         return
@@ -516,11 +519,21 @@ def test_actual_risk_includes_fees_and_equals_R(tmp_path):
         assert total <= d.risk_per_trade + 1e-6, (
             "止损被打时总亏损 %.3fU 超过 R=%.0fU"
             % (total, d.risk_per_trade))
-        # ★ 下界：不允许“开了但只开了一小截”。一手就是 0.001 BTC。
+        # ★★ 2026-12-03 用户裁决推翻了「不许被夹小」这条下界：
+        #
+        #    原话「第二条仓只有 60U 就用 60U，只有 30U 就用 30U，
+        #    除非小于 20U」「防止除了信号没钱开仓」。所以**压风险开单
+        #    现在是合法行为**，实际风险低于 R 不再算缺陷。
+        #
+        #    但「压小」必须留痕才有意义（`resolve_leverage` 的 risk_capped
+        #    + `logger.info("[杠杆] ...")`），这一点由生产日志与
+        #    `docs/SPEC-定仓算法.md` 保证，不在这个数值断言里重复。
+        #
+        #    下界因此只钉「不能小到连一手都不值」—— 那才是真的夹错。
         one_lot_total = 0.001 * (abs(entry - stop) + cost_pts)
-        assert total >= d.risk_per_trade - one_lot_total - 1e-6, (
-            "总风险 %.3fU 远低于配置的 %.0fU（被静默夹小了）"
-            % (total, d.risk_per_trade))
+        assert total >= min(d.risk_per_trade, one_lot_total) - 1e-6, (
+            "总风险 %.4fU 连一手(%.4fU)都不到，说明夹错了量级"
+            % (total, one_lot_total))
         # ★ 成本确实占了预算：止损距离那一截必须严格小于 R
         assert stop_loss < d.risk_per_trade, (
             "止损距离已经用满了风险预算，成本没进去：qty × 止损 = %.3fU = R"

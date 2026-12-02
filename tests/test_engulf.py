@@ -801,7 +801,7 @@ class TestEngineWiring:
         assert seen["kind"] == E.KIND_ENGULF
 
     def test_反包装不下时压风险而非拒单(self):
-        """★ 只有反包K 拿到 `allow_shrink=True`（方案甲-2）。
+        """★ 装不下时压风险开单而不是拒单（2026-12-03 起对**所有形态**生效）。
 
         实测 61 笔信号里 33% 在 55 倍下装不下 20U 风险（最窄一笔要 140 倍）。
         拒单丢掉它们（41 笔 / +1.61 U/天）；压风险保留全部（61 笔 / +2.02 U/天），
@@ -820,12 +820,24 @@ class TestEngineWiring:
             out={"kind": E.KIND_ENGULF})
         assert qty > 0, why
 
-        # 同样输入、别的形态 → 必须拒（老契约「风险恰好用满 R」）
+        # ★★ 2026-12-03 用户裁决推翻了「非反包形态应拒单」：
+        #    「第二条仓只有 60U 就用 60U，只有 30U 就用 30U，除非小于 20U」
+        #    「防止除了信号没钱开仓，那我们生产跑测试的意义就没了」。
+        #    所以非反包形态现在**也必须开出来**，只是风险被压到装得下的量。
         qty2, why2 = ENG.DecisionEngine._pending_size(
             st, 60000.0, 59850.0, "LIMIT", risk_scale=1.0, min_qty=0.0,
             out={"kind": "上涨三引线假突破限价单"})
-        assert qty2 == 0.0, "非反包形态不该压风险，应拒单"
-        assert why2
+        assert qty2 > 0, "非反包形态也不该拒单（有信号就要能开）：%s" % (why2,)
+        # ★ 注意：本用例的配置里**没有** `sizing.risk_pct_engulf`，
+        #   两个形态都回落到共用键 17.5%，且都被 55x 保证金上限压到 17.14U
+        #   —— 所以手数**相同是正确的**，不能拿「手数不等」当判据。
+        #   「专属键只在反包路径生效」由
+        #   `tests/test_engulf_risk_key.py::test_三引线不受专属键影响` 覆盖。
+        assert qty2 == pytest.approx(qty), (
+            "同一份配置（无专属键）两个形态应算出同样手数：%r vs %r"
+            % (qty2, qty))
+
+    def test_capital_or_zero_正常读取(self):
         from ai_trader.trading import engine as ENG
         st = types.SimpleNamespace(
             _sizing_params=lambda: {"sizing.capital": 150.5})

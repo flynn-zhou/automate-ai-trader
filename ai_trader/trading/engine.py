@@ -6938,10 +6938,53 @@ class DecisionEngine:
                 #   的决策形状对齐 —— 那边被闸门拦下时都会带 gates，
                 #   挂单这边以前是空的，看板上就少了一整列因果。
                 gates=_gates_all or None,
+                # ★ 定仓过程落库（`decisions.risk_json`）。这个字段此前
+                #   100% 是字面量 `null` —— 25 万行里没有一条能回答
+                #   「这笔用了多少倍杠杆、为什么被压」。
+                risk_info=({"items": list(getattr(self, "_size_memo", [])[-4:])}
+                           if getattr(self, "_size_memo", None) else None),
                 # ★ force：本根可能已经被 `_step_adopted_exit` 写过一行"在管"，
                 #   但那是**另一件事**（人工仓出不出场）。这条是「系统决策了什么」，
                 #   少了它，用户要的「决策不止」在库面上就断了。
                 force=True)
+
+    def _remember_sizing(self, out, cfg) -> None:
+        """把这一笔的定仓过程存成快照，供决策行 `risk_json` 落库。
+
+        字段与 `docs/SPEC-定仓算法.md` 一一对应，界面按同一份口径画：
+            capital / risk_pct / risk_budget → 风险预算从哪来
+            stop_pct      → 止损距离（= R，反包K 除外，见 SPEC §3）
+            leverage      → 采用杠杆（**结果**，不是配置里的那个数）
+            risk_usd      → 杠杆装得下的最大风险（可能已被压）
+            risk_actual   → 手数兜底后真正会亏的钱
+            leverage_reason → 被压/被兜底的原因
+
+        ★ 不在这里做任何算术：全部取自 `resolve_leverage()` /
+          `plan_position()` 的返回值。再算一次就是第二个来源。
+        ★ list + 截断，不用 dict：不需要稳定 key，也不引入时间戳依赖。
+        """
+        try:
+            memo = getattr(self, "_size_memo", None)
+            if not isinstance(memo, list):
+                memo = self._size_memo = []
+            _o = out or {}
+            _cap = float(getattr(cfg, "capital", 0.0) or 0.0)
+            _rp = float(getattr(cfg, "risk_pct", 0.0) or 0.0)
+            memo.append({
+                "kind": str(_o.get("kind") or ""),
+                "capital": _cap,
+                "risk_pct": _rp,
+                "risk_budget": _cap * _rp / 100.0,
+                "stop_pct": float(_o.get("stop_pct") or 0.0),
+                "leverage": float(_o.get("leverage") or 0.0),
+                "risk_usd": float(_o.get("risk_usd") or 0.0),
+                "risk_actual": float(_o.get("risk_actual") or 0.0),
+                "leverage_reason": str(_o.get("leverage_reason") or ""),
+            })
+            del memo[:-16]
+        except Exception:              # noqa: BLE001
+            # 留痕失败绝不能影响下单 —— 它是观测，不是决策。
+            pass
 
     @staticmethod
     def _blocked_gate(rejection: str) -> str:
@@ -7651,6 +7694,22 @@ class DecisionEngine:
             #   原来只给反包K 开这个口子，其余形态一律拒单 ——
             #   结果就是「有信号但没钱 → 不开」，正是用户要消灭的那种。
             _allow_shrink = True
+            # ★★★ 拆开两个语义（2026-12-03）—— 这是本文件最危险的一处。
+            #
+            #   原来只有**一个**布尔量 `_allow_shrink`，它同时是：
+            #     (a) 装不下时压风险还是拒单
+            #     (b) **读哪个风险键**（反包专属 or 共用）
+            #   「同一字段两个语义」是本项目栽过十次的形状。
+            #
+            #   用户裁决把 (a) 改成「全部形态都压」之后，如果直接复用同一个
+            #   布尔量，(b) 就会让三引线/倒V/EMA 拒绝**静默改用**反包的
+            #   20U 预算 —— 而测试 `test_三引线不受专属键影响` 早就写着：
+            #   「若哪天有人把它改成『有专属键就用』，三条形态会静默改用
+            #   反包的风险预算」。我上一轮正是这么改的，被这条测试拦下。
+            #
+            #   所以：预算键只看 **kind 是不是反包**，与缩仓策略无关。
+            _is_engulf_kind = (str((out or {}).get("kind") or "") ==
+                               _engulf_kind())
             # 这一笔的风险预算（U）= 本金 x 风险% x 档位系数。
             # 用户口径是「最多损失 20U」，所以它同时是**上限**。
             # ★★ 风险预算按**形态**选键，不用一刀切。
@@ -7661,7 +7720,7 @@ class DecisionEngine:
             #    放大 1.90 倍、0.3% 带由能开变拒单。所以反包K 走独立键
             #    `sizing.risk_pct_engulf`，0/缺省 = 回落共用键（行为逐字不变）。
             _risk_pct = float(params["sizing.risk_pct"])
-            if _allow_shrink:
+            if _is_engulf_kind:
                 _own = float(params.get("sizing.risk_pct_engulf") or 0.0)
                 if _own > 0:
                     _risk_pct = _own
@@ -7743,6 +7802,16 @@ class DecisionEngine:
         if out is not None:
             out["risk_actual"] = (float(pp.risk_at_floor) if pp.floor_applied
                                   else float(lp.risk_usd))
+            # ★★ 这一笔的定仓过程必须**留痕到决策行**（用户 2026-12-03：
+            #   「把每次开仓实际计算的过程和结果显示在界面上」）。
+            #   不在这里留就得在决策行重算 —— 而中间量（装不下压了多少、
+            #   兜底改了多少）只有这里算得出来，重算就是第二个来源。
+            # ★ 防御式调用：单测里大量伪造引擎（`types.SimpleNamespace`）
+            #   直接调这条定仓路径，没有本方法。上一轮 `cur15` 已经因为
+            #   直接访问属性把 9 条测试弄红过一次 —— 同一个教训不吃第二遍。
+            _remember = getattr(self, "_remember_sizing", None)
+            if callable(_remember):
+                _remember(out, cfg)
             out["risk_cap"] = float(_risk_cfg)
             out["risk_floor_applied"] = bool(pp.floor_applied)
         if pp.floor_applied and pp.risk_at_floor > _risk_cfg + 1e-9:

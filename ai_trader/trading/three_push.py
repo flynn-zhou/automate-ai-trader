@@ -38,8 +38,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Sequence
 
-#: 5m 一根的毫秒数。本模块只处理 5m 序列 —— 15m 上判「新高新低」太粗，
-#: 一根 15m 里可能已经推完两推了。
+#: 默认周期：5m 一根的毫秒数。
+#:
+#: ★ 2026-12-02 用户口径：「当我们的演化区间发送突破的时候，看 **5m 或 15m**
+#:   的三推就行了」。所以周期是**参数**不是常量 —— 5m 和 15m 都要能跑、
+#:   要能对比（15m 上一根更粗，同样 N 小时回看的根数少 3 倍）。
 BAR_MS = 5 * 60 * 1000
 
 #: 「创新高/新低」至少要跟多少根历史比。太少（比如 1 根）= 每根都在创新高，
@@ -58,9 +61,11 @@ DEFAULT_VOL_WIN = 24
 DEFAULT_PULLBACK_FRAC = 0.5
 
 
-def _hours_to_bars(n_hours: float) -> int:
-    """N 小时 → 多少根 5m。小于下限就夹到下限。"""
-    return max(MIN_LOOKBACK_BARS, int(round(float(n_hours) * 3_600_000 / BAR_MS)))
+def _hours_to_bars(n_hours: float, bar_ms: int = BAR_MS) -> int:
+    """N 小时 → 多少根。小于下限就夹到下限。"""
+    bar_ms = int(bar_ms or BAR_MS)
+    return max(MIN_LOOKBACK_BARS,
+               int(round(float(n_hours) * 3_600_000 / bar_ms)))
 
 
 def _vol_ratio(bars: Sequence[Any], i: int, vol_win: int) -> float:
@@ -88,7 +93,8 @@ def detect_pushes(bars: Sequence[Any], *, n_hours: float = 24.0,
                   vol_mult: float = 2.0,
                   vol_win: int = DEFAULT_VOL_WIN,
                   max_pushes: int = 3,
-                  pullback_frac: float = DEFAULT_PULLBACK_FRAC
+                  pullback_frac: float = DEFAULT_PULLBACK_FRAC,
+                  bar_ms: int = BAR_MS
                   ) -> List[Dict[str, Any]]:
     """找出所有「带量推」，按时间顺序返回。
 
@@ -126,7 +132,7 @@ def detect_pushes(bars: Sequence[Any], *, n_hours: float = 24.0,
     n = len(bars or ())
     if n == 0:
         return []
-    lookback = _hours_to_bars(n_hours)
+    lookback = _hours_to_bars(n_hours, bar_ms)
     out: List[Dict[str, Any]] = []
     #: 每个方向各自的状态：``(极值, 下标, 第几推, 序列原点, 上一推的幅度)``。
     #:
@@ -223,7 +229,8 @@ def detect_pushes(bars: Sequence[Any], *, n_hours: float = 24.0,
 def climax_events(bars: Sequence[Any], *, n_hours: float = 24.0,
                   vol_mult: float = 2.0, vol_win: int = DEFAULT_VOL_WIN,
                   max_pushes: int = 3,
-                  pullback_frac: float = DEFAULT_PULLBACK_FRAC
+                  pullback_frac: float = DEFAULT_PULLBACK_FRAC,
+                  bar_ms: int = BAR_MS
                   ) -> List[Dict[str, Any]]:
     """只要**三推完成**那一刻（第三推 = 高潮）。
 
@@ -232,7 +239,7 @@ def climax_events(bars: Sequence[Any], *, n_hours: float = 24.0,
     return [p for p in detect_pushes(
         bars, n_hours=n_hours, vol_mult=vol_mult,
         vol_win=vol_win, max_pushes=max_pushes,
-        pullback_frac=pullback_frac) if p["climax"]]
+        pullback_frac=pullback_frac, bar_ms=bar_ms) if p["climax"]]
 
 
 def push_sequence(bars: Sequence[Any], ts: int, **kw) -> List[Dict[str, Any]]:

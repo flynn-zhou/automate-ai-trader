@@ -69,8 +69,11 @@
   };
   var hud = {
     equity: $("acct-equity"), avail: $("acct-avail"), balance: $("acct-balance"),
-    upnl: $("acct-upnl"), orders: $("acct-orders"), positions: $("acct-positions")
+    upnl: $("acct-upnl"), orders: $("acct-orders"), positions: $("acct-positions"),
+    protect: $("acct-protect")
   };
+  var specCv = $("acct-spectrum-canvas"), specLegend = $("acct-spectrum-legend");
+  var specRate = $("acct-spectrum-rate"), noprotEl = $("acct-noprot");
 
   var CAP = 2000;                 /* SPEC §7.5：前端环形缓冲保留最近 2000 条事件 */
   var RB_LIFE = 11000;            /* 光条寿命（ms），§7.2「8~12s 淡出」 */
@@ -247,6 +250,7 @@
        否则「界面显示 0 条矛盾」可能只是「你打开得晚」。 */
     if (rec.kind === "ORDER_CONFLICT" && !seeding) S.conflictCount++;
     applyEventToOrbit(rec);
+    spectrumPush(rec);
     pushRec(rec);
     spawnRibbon(rec, !!seeding);
     if (hole) {
@@ -630,9 +634,13 @@
     drawShells(now);
     drawOrbits(now);
     drawCore(now);
+    drawHeartbeat(now);        /* 心跳：系统活着的证据 */
+    drawPositions(now);        /* 持仓体：仓位有形状 */
+    drawShield(now);           /* 保护气场：被保护 / 裸奔 一眼可辨 */
     drawSparks(now);
     drawRiver(now);
     drawDensity(now);
+    drawSpectrum(now);         /* 请求谱：经过账户的各种请求 */
     drawEdgePulse(now);
     drawTooltip();
     drawFrozenTag(now);
@@ -1121,6 +1129,445 @@
     return '"JetBrains Mono","Cascadia Mono",Consolas,Menlo,monospace';
   }
 
+
+  /* ==================================================== 7b. 持仓 / 保护 / 请求谱
+     ------------------------------------------------------------------ 为什么有这块
+     用户 2026-12-02：「是不是要把经过账户请求的各种都列出来，特别是当有持仓的时候，
+     要把持仓可视化出来，有止损挂单保护的时候也有相对应的 UI 视觉保护气场」。
+
+     在此之前：持仓只有一个计数，**止损单和开仓单画得一模一样**（都是轨道光点）。
+     也就是说「我被保护着」和「我在裸奔」在画面上**完全一样** —— 这类
+     「看不见的状态」正是这个仓库反复吃亏的地方（硬停当初也是这样：屏幕上一
+     切正常，人只能通过交易停摆才发现）。
+
+     ★ 判据纪律：保护性挂单 = `reduce_only === true`（交易所真实字段），
+       **不是** `purpose === "止损"`。`purpose` 是从 client_id 前缀**猜**的
+       （account/provenance.py:66 原注释：「只用于显示，不参与任何判定」），
+       拿猜出来的值做判定 = 判据里混进被判定对象。purpose 只用来给护盾**起名字**。
+  */
+
+  /* 每个持仓符号的动画态（角度、呼吸相位） */
+  var POSV = {};
+  /* 请求谱：120 个 1 秒桶，每桶 { t: 秒, m: { kind: 条数 } } */
+  var SPECTRUM = [];
+  var SPEC_SPAN = 120;                 /* 窗口 120 秒 */
+  var specFilter = "";                 /* 点图例后只看某一种 kind */
+  var specSig = "";                    /* 图例签名，变了才重建 DOM */
+
+  /* 保护性挂单：只看 reduce_only（交易所真值），不看猜出来的 purpose */
+  function protectOrders() {
+    var out = [], os = S.snap.orders || [], i;
+    for (i = 0; i < os.length; i++) {
+      if (os[i] && os[i].reduce_only) out.push(os[i]);
+    }
+    return out;
+  }
+
+  /* 用途名（只用于给护盾起名字，不参与判定） */
+  function protectName(o) {
+    var p = String((o && o.purpose) || "");
+    if (p === "止损") return "止损护盾";
+    if (p === "止盈") return "止盈护盾";
+    return "减仓护盾";
+  }
+
+  /* 保护覆盖率 = Σ reduce_only 挂单量 / Σ 持仓量。
+     ★ 半保护比没保护**更危险** —— 它看起来像保护了。所以这个数必须算出来
+       并且一直显示（HUD 的「保护」一栏 + 护盾的缺口）。 */
+  function protectCoverage() {
+    var ps = S.snap.positions || [], po = protectOrders(), i;
+    var tot = 0, cov = 0;
+    for (i = 0; i < ps.length; i++) tot += Math.abs(num(ps[i] && ps[i].qty, 0));
+    for (i = 0; i < po.length; i++) cov += Math.abs(num(po[i] && po[i].qty, 0));
+    return { tot: tot, cov: cov, frac: tot > 0 ? clamp(cov / tot, 0, 1) : 0 };
+  }
+
+  /* ---- 请求谱：按秒聚合 ---- */
+  function spectrumPush(rec) {
+    if (!rec || !rec.kind) return;
+    var sec = Math.floor(num(rec.ts, Date.now()) / 1000);
+    var last = SPECTRUM.length ? SPECTRUM[SPECTRUM.length - 1] : null;
+    if (last && last.t === sec) {
+      last.m[rec.kind] = (last.m[rec.kind] || 0) + 1;
+      return;
+    }
+    if (!last || sec > last.t) {
+      /* ★ 中间空秒必须补空桶：不补的话柱子会挤在一起，时间轴就是在撒谎
+         （和「不许插值」是同一条纪律的反面 —— 时间轴上不能没有时间）。 */
+      var gap = last ? Math.min(SPEC_SPAN, sec - last.t - 1) : 0, g;
+      for (g = 0; g < gap; g++) SPECTRUM.push({ t: last.t + 1 + g, m: {} });
+      SPECTRUM.push({ t: sec, m: {} });
+      SPECTRUM[SPECTRUM.length - 1].m[rec.kind] = 1;
+      while (SPECTRUM.length > SPEC_SPAN) SPECTRUM.shift();
+      return;
+    }
+    /* 乱序（时钟回拨 / 重放）：按秒找桶，找不到就丢弃 ——
+       宁可不画，也不许把时间轴画乱。 */
+    var i;
+    for (i = SPECTRUM.length - 1; i >= 0; i--) {
+      if (SPECTRUM[i].t === sec) {
+        SPECTRUM[i].m[rec.kind] = (SPECTRUM[i].m[rec.kind] || 0) + 1;
+        return;
+      }
+      if (SPECTRUM[i].t < sec) return;
+    }
+  }
+
+  function spectrumRate() {
+    var k = Math.min(10, SPECTRUM.length), n = 0, i, j, b;
+    if (k <= 0) return 0;
+    for (i = SPECTRUM.length - k; i < SPECTRUM.length; i++) {
+      if (i < 0) continue;
+      b = SPECTRUM[i].m;
+      for (j in b) {
+        if (Object.prototype.hasOwnProperty.call(b, j)) n += b[j];
+      }
+    }
+    return n / k;
+  }
+
+  function spectrumKinds() {
+    var tot = {}, i, j, b;
+    for (i = 0; i < SPECTRUM.length; i++) {
+      b = SPECTRUM[i].m;
+      for (j in b) {
+        if (!Object.prototype.hasOwnProperty.call(b, j)) continue;
+        tot[j] = (tot[j] || 0) + b[j];
+      }
+    }
+    return Object.keys(tot).sort(function (a, c) {
+      return tot[c] - tot[a];
+    }).map(function (k) {
+      return { kind: k, n: tot[k], group: GROUP[k] || "other" };
+    });
+  }
+
+  /* ---- 几何 ---- */
+
+  /* 价格变动百分比 → 杆长（**对数**刻度：线性会让 0.1% 和 1% 看不出差别，
+     而首仓的小波动恰恰是最该看见的） */
+  function moveLen(pct) {
+    return clamp(34 + 150 * Math.log1p(pct * 40) / Math.log(41), 34, 190);
+  }
+
+  function posGeom(pos, i, n) {
+    var entry = num(pos && pos.entry, 0), mark = num(pos && pos.mark, 0);
+    var long = String((pos && pos.side) || "LONG").toUpperCase() === "LONG";
+    /* 多：右上 45°；空：左下 45°。多个符号按角度均分 */
+    var base = long ? -Math.PI / 4 : Math.PI * 0.75;
+    if (n > 1) base += (i - (n - 1) / 2) * (Math.PI / 6);
+    var pct = entry > 0 ? Math.abs(mark - entry) / entry : 0;
+    var liqPct = 0;
+    if (entry > 0 && num(pos && pos.liq_price, 0) > 0) {
+      liqPct = Math.abs(num(pos.liq_price, 0) - entry) / entry;
+    }
+    var upnl = num(pos && pos.upnl, 0);
+    return {
+      long: long, ang: base,
+      len: moveLen(pct), pct: pct, liqPct: liqPct, upnl: upnl,
+      w: clamp(num(pos && pos.notional, 0) /
+               Math.max(1, num(S.snap.equity, 0)) * 26, 3, 14),
+      col: upnl >= 0 ? "#3ddc84" : "#ff4d6a"
+    };
+  }
+
+  function hexPoints(cx, cy, r, rot) {
+    var pts = [], i, a;
+    for (i = 0; i < 6; i++) {
+      a = rot + i * Math.PI / 3;
+      pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
+    }
+    return pts;
+  }
+
+  function poly(pts, close) {
+    var i;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    if (close) ctx.closePath();
+  }
+
+  /* ---- 层 6 · 持仓体（场景 S2）----
+     为什么是「杆」不是「弧」：轨道（挂单）是**环形**的，表示「围绕核心的待办」；
+     持仓是**单向**的（只有多或空），必须用**方向性**几何表达，一眼可辨。 */
+  function drawPositions(now) {
+    if (!HIT.pos) HIT.pos = [];
+    HIT.pos.length = 0;
+    var ps = S.snap.positions || [], n = ps.length, i;
+    if (!n) return;
+    var cov = protectCoverage();
+    var r0base = LAY.coreR * 1.06 + 10;
+    for (i = 0; i < n; i++) {
+      var p = ps[i] || {};
+      var g = posGeom(p, i, n);
+      var zoom = S.view.zoom || 1;
+      var r0 = r0base * zoom;
+      var r1 = r0 + g.len * zoom;
+      var ca = Math.cos(g.ang), sa = Math.sin(g.ang);
+      var x0 = LAY.cx + ca * r0, y0 = LAY.cy + sa * r0;
+      var x1 = LAY.cx + ca * r1, y1 = LAY.cy + sa * r1;
+      var danger = g.liqPct > 0 && g.liqPct < 0.15;
+      var col = danger ? "#ff2d55" : g.col;
+
+      /* 杆：先画一层柔光（体现「有仓位在承重」），再画实心 */
+      ctx.globalAlpha = 0.22;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = g.w + 8;
+      ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+
+      ctx.globalAlpha = 0.9;
+      ctx.lineWidth = g.w;
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+
+      /* 无保护 → 杆变虚线（形状编码，不靠颜色） */
+      if (cov.tot > 0 && cov.frac <= 0) {
+        ctx.globalAlpha = 0.35;
+        ctx.strokeStyle = "#8b98a7";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 5]);
+        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      /* 远端标记（现价） */
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(x1, y1, Math.max(3, g.w * 0.62), 0, Math.PI * 2); ctx.fill();
+
+      /* 强平刻痕：在**亏损方向**（杆的反向）上，距离 = |liq − entry| / entry。
+         ★ 越近越红、越近闪得越快 —— 「离爆仓还有多远」是仓位唯一的生死线。 */
+      if (g.liqPct > 0) {
+        var lLen = moveLen(g.liqPct) * zoom;
+        var lx = x0 - ca * lLen, ly = y0 - sa * lLen;
+        var blink = danger ? (0.35 + 0.65 * Math.abs(Math.sin(now / 160))) : 0.55;
+        ctx.globalAlpha = blink;
+        ctx.strokeStyle = danger ? "#ff2d55" : "#f0b429";
+        ctx.lineWidth = danger ? 3 : 2;
+        ctx.beginPath();
+        ctx.moveTo(lx - sa * -7, ly + ca * -7);
+        ctx.lineTo(lx + sa * -7, ly - ca * -7);
+        ctx.stroke();
+        ctx.globalAlpha = 0.85;
+        ctx.fillStyle = danger ? "#ff2d55" : "#f0b429";
+        ctx.font = "10px " + monoFont();
+        ctx.textAlign = "left";
+        ctx.fillText("☠ " + fx(num(p.liq_price, 0)), lx + 6, ly - 4);
+      }
+
+      /* 文字：entry → mark 与 uPnL（精确值，不许插值） */
+      ctx.globalAlpha = 0.95;
+      ctx.font = "10px " + monoFont();
+      ctx.textAlign = "left";
+      ctx.fillStyle = col;
+      ctx.fillText(fx(num(p.entry, 0)) + " → " + fx(num(p.mark, 0)),
+                   x1 + 10, y1 - 3);
+      ctx.fillStyle = g.upnl >= 0 ? "#3ddc84" : "#ff4d6a";
+      ctx.fillText((g.upnl >= 0 ? "+" : "") + fx(g.upnl) + " U",
+                   x1 + 10, y1 + 10);
+
+      if (!HIT.pos) HIT.pos = [];
+      HIT.pos.push({ x: x1, y: y1, pos: p });
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ---- 层 7 · 保护气场（场景 S3 / S4）----
+     六边形而不是圆形：圆形已经被核心、轨道、权益壳层占满了，再用圆会和它们混。
+     用户 2026-12-02 确认六边形 + 「无保护」常驻显示。 */
+  function drawShield(now) {
+    var ps = S.snap.positions || [], po = protectOrders(), i;
+    if (!ps.length) {
+      if (noprotEl) noprotEl.classList.add("acct-hide");
+      return;
+    }
+    var cov = protectCoverage();
+    var dangerAll = false;
+    for (i = 0; i < ps.length; i++) {
+      var gg = posGeom(ps[i], i, ps.length);
+      if (gg.liqPct > 0 && gg.liqPct < 0.15) dangerAll = true;
+    }
+
+    /* 没有保护单：持仓体「裸奔」提示（用户要求常驻，不是闪一下） */
+    if (noprotEl) {
+      if (cov.frac <= 0) {
+        noprotEl.classList.remove("acct-hide");
+        noprotEl.textContent = "⚠ 无保护 · 持仓 " + ps.length + " 个";
+        noprotEl.className = "acct-noprot" + (dangerAll ? " danger" : "");
+      } else {
+        noprotEl.classList.add("acct-hide");
+      }
+    }
+    if (cov.frac <= 0) return;
+
+    var zoom = S.view.zoom || 1;
+    var r0base = LAY.coreR * 1.06 + 10;
+    for (i = 0; i < ps.length; i++) {
+      var p = ps[i] || {};
+      var g = posGeom(p, i, ps.length);
+      var r1 = r0base * zoom + g.len * zoom;
+      var mx = LAY.cx + Math.cos(g.ang) * r1;
+      var my = LAY.cy + Math.sin(g.ang) * r1;
+      var danger = g.liqPct > 0 && g.liqPct < 0.15;
+      var breathe = 1 + 0.06 * Math.sin(now / 380 + i * 1.7);
+      var R = clamp(g.len * 0.55, 26, 92) * breathe;
+      var col = danger ? "#ff2d55" : (String(p.purpose || "") === "止盈"
+                                     ? "#4dd0e1" : "#ffb82e");
+      var pts = hexPoints(mx, my, R, -Math.PI / 2);
+
+      /* 底：整圈极淡（「护盾存在」） */
+      ctx.globalAlpha = 0.13;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.5;
+      poly(pts, true);
+      ctx.stroke();
+
+      /* 覆盖：按覆盖率点亮前 N 条边。
+         ★ 半保护必须看得出「有缺口」—— 画成完整护盾就是在撒谎。 */
+      var edges = Math.round(cov.frac * 6);
+      ctx.globalAlpha = danger ? (0.42 + 0.38 * Math.abs(Math.sin(now / 130)))
+                               : 0.62;
+      ctx.lineWidth = 2.6;
+      ctx.strokeStyle = col;
+      for (var e = 0; e < edges; e++) {
+        ctx.beginPath();
+        ctx.moveTo(pts[e][0], pts[e][1]);
+        ctx.lineTo(pts[(e + 1) % 6][0], pts[(e + 1) % 6][1]);
+        ctx.stroke();
+      }
+
+      /* 填充 + 顶点流动光点（「系统在跑」） */
+      ctx.globalAlpha = 0.05;
+      ctx.fillStyle = col;
+      poly(pts, true);
+      ctx.fill();
+      ctx.globalAlpha = 0.75;
+      ctx.fillStyle = col;
+      var ph = (now / 1400 + i * 0.3) % 1;
+      var seg = ph * 6, si = Math.floor(seg) % 6, sf = seg - Math.floor(seg);
+      var ax = pts[si][0] + (pts[(si + 1) % 6][0] - pts[si][0]) * sf;
+      var ay = pts[si][1] + (pts[(si + 1) % 6][1] - pts[si][1]) * sf;
+      ctx.beginPath(); ctx.arc(ax, ay, 2.2, 0, Math.PI * 2); ctx.fill();
+
+      /* 名字（purpose 只用于显示） */
+      ctx.globalAlpha = 0.8;
+      ctx.font = "10px " + monoFont();
+      ctx.textAlign = "center";
+      ctx.fillStyle = col;
+      ctx.fillText(protectName(po[0]), mx, my - R - 8);
+    }
+    /* 半保护：把未保护的百分比写出来 */
+    if (cov.frac < 0.999) {
+      ctx.globalAlpha = 0.85;
+      ctx.font = "11px " + monoFont();
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#f0b429";
+      ctx.fillText("未保护 " + Math.round((1 - cov.frac) * 100) + "%",
+                   LAY.cx, LAY.cy - LAY.coreR - 30);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ---- 层 8 · 心跳扫描环（「系统活着」的证据）----
+     守卫巡检 10 秒一拍，环就 10 秒扫一圈。没有拍就画不出来 —— 不编运动。 */
+  function drawHeartbeat(now) {
+    if (!S.beat || !num(S.beat.ts, 0)) return;
+    var period = 10000;
+    var ph = ((now - num(S.beat.ts, 0)) % period) / period;
+    if (ph < 0) ph += 1;
+    var R = LAY.coreR * 1.12;
+    var a0 = -Math.PI / 2 + ph * Math.PI * 2;
+    ctx.globalAlpha = 0.26 * (1 - ph);
+    ctx.strokeStyle = "#3fe0d0";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(LAY.cx, LAY.cy, R, a0, a0 + Math.PI * 0.42);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  /* ---- 层 9 · 请求谱（「经过账户的各种请求」）---- */
+  function drawSpectrum(now) {
+    if (!specCv) return;
+    var w = specCv.clientWidth, h = specCv.clientHeight;
+    if (!w || !h) return;
+    if (specCv.width !== Math.round(w * DPR) ||
+        specCv.height !== Math.round(h * DPR)) {
+      specCv.width = Math.round(w * DPR);
+      specCv.height = Math.round(h * DPR);
+    }
+    var c2 = specCv.getContext("2d");
+    c2.setTransform(DPR, 0, 0, DPR, 0, 0);
+    c2.clearRect(0, 0, w, h);
+
+    var kinds = spectrumKinds();
+    var sig = kinds.map(function (k) { return k.kind; }).join(",");
+    if (sig !== specSig && specLegend) {
+      specSig = sig;
+      specLegend.textContent = "";
+      kinds.slice(0, 6).forEach(function (k) {
+        var el = document.createElement("button");
+        el.type = "button";
+        el.className = "spec-k" + (specFilter === k.kind ? " on" : "");
+        el.style.color = GC[k.group] || GC.other;
+        el.textContent = k.kind + " " + k.n;
+        el.onclick = function () {
+          specFilter = (specFilter === k.kind) ? "" : k.kind;
+          specSig = "";              /* 强制重建图例高亮 */
+          renderTable();
+        };
+        specLegend.appendChild(el);
+      });
+    }
+    if (specRate) {
+      specRate.textContent = spectrumRate().toFixed(1) + " 条/s";
+    }
+
+    var n = SPECTRUM.length;
+    if (!n) {
+      c2.globalAlpha = 0.4;
+      c2.fillStyle = "#8b98a7";
+      c2.font = "11px " + monoFont();
+      c2.textAlign = "left";
+      c2.fillText("等待 /ws/account 事件…", 6, h / 2 + 4);
+      return;
+    }
+
+    var maxV = 1, i, b, j;
+    for (i = 0; i < n; i++) {
+      b = SPECTRUM[i].m;
+      var sum = 0;
+      for (j in b) {
+        if (Object.prototype.hasOwnProperty.call(b, j)) sum += b[j];
+      }
+      if (sum > maxV) maxV = sum;
+    }
+    var cw = Math.max(1, w / SPEC_SPAN);
+    var order = ["balance", "pos", "order", "fill", "cancel", "risk",
+                 "loop", "stale", "other"];
+    for (i = 0; i < n; i++) {
+      var bucket = SPECTRUM[i];
+      var x = w - (n - i) * cw;
+      var y = h;
+      for (var oi = 0; oi < order.length; oi++) {
+        var grp = order[oi];
+        var cnt = 0, kk;
+        for (kk in bucket.m) {
+          if (!Object.prototype.hasOwnProperty.call(bucket.m, kk)) continue;
+          if ((GROUP[kk] || "other") === grp) cnt += bucket.m[kk];
+        }
+        if (!cnt) continue;
+        var hh = (cnt / maxV) * (h - 4);
+        c2.globalAlpha = 0.85;
+        c2.fillStyle = GC[grp] || GC.other;
+        c2.fillRect(x, y - hh, Math.max(1, cw - 0.7), hh);
+        y -= hh;
+      }
+    }
+    c2.globalAlpha = 1;
+  }
+
   /* ============================================================ 8. 权益曲线面板 */
   function drawEqPanel(now) {
     if (!S.eqOpen || !eqc) return;
@@ -1207,6 +1654,18 @@
     setTone(hud.upnl, has ? (sn.unrealized > 0 ? "up" : (sn.unrealized < 0 ? "down" : "dim")) : "dim");
     setText(hud.orders, has ? String((sn.orders || []).length) : "--");
     setText(hud.positions, has ? String((sn.positions || []).length) : "--");
+    /* 保护覆盖率：半保护比没保护更危险（看起来像保护了），必须一直显示。 */
+    var _cov = protectCoverage();
+    if (!has || !_cov.tot) {
+      setText(hud.protect, "--"); setTone(hud.protect, "dim");
+    } else if (_cov.frac <= 0) {
+      setText(hud.protect, "⚠ 无保护"); setTone(hud.protect, "down");
+    } else if (_cov.frac < 0.999) {
+      setText(hud.protect, Math.round(_cov.frac * 100) + "% 半保护");
+      setTone(hud.protect, "dim");
+    } else {
+      setText(hud.protect, "✓ 全保护"); setTone(hud.protect, "up");
+    }
 
     if (elChips.conn) {
       var cn = S.conn + (S.disabled ? "（账户模块未启用）" : "");
@@ -1464,6 +1923,8 @@
       r = evNewest(i);
       if (!r) continue;
       if (q && recHay(r).indexOf(q) < 0) continue;
+      /* 请求谱图例点选后只看该 kind（再点取消） */
+      if (specFilter && r.kind !== specFilter) continue;
       out.push(r);
       if (out.length >= limit) break;
     }
@@ -1705,12 +2166,65 @@
     S.view.panX = clamp(S.view.panX, -W * 1.6, W * 1.6);
     S.view.panY = clamp(S.view.panY, -LAY.playH * 1.2, LAY.playH * 1.2);
     if (quick) {
+      var posHit = hitTestPos(p.x, p.y);
+      if (posHit) { openPosition(posHit.pos); return; }
       var dot = hitTestDots(p.x, p.y);
       if (dot) { openSide(dot.id); return; }
       var dx = p.x - LAY.cx, dy = p.y - LAY.cy;
       if (Math.sqrt(dx * dx + dy * dy) < LAY.coreR * 1.35) { toggleEq(); return; }
       if (S.eqOpen) toggleEq(false);
     }
+  }
+
+
+  function hitTestPos(x, y) {
+    var i, d, dx, dy;
+    if (!HIT.pos) return null;
+    for (i = 0; i < HIT.pos.length; i++) {
+      d = HIT.pos[i];
+      dx = d.x - x; dy = d.y - y;
+      if (dx * dx + dy * dy < 14 * 14) return d;
+    }
+    return null;
+  }
+
+  /* 点持仓体 → 侧栏：持仓事实 + 保护它的挂单。
+     ★ 没有 mark 时显示「无行情」，不拿 entry 冒充（算不出来就不画）。 */
+  function openPosition(pos) {
+    if (!pos || !sideEl || !sideBody) return;
+    var cov = protectCoverage();
+    var po = protectOrders();
+    var rows = [
+      ["品种", String(pos.symbol || "-")],
+      ["方向", String(pos.side || "-")],
+      ["数量", fx(num(pos.qty, 0), 6)],
+      ["开仓均价", num(pos.entry, 0) ? fx(num(pos.entry, 0)) : "无行情"],
+      ["标记价", num(pos.mark, 0) ? fx(num(pos.mark, 0)) : "无行情"],
+      ["未实现盈亏", num(pos.mark, 0) ? fs(num(pos.upnl, 0)) + " U" : "无行情"],
+      ["强平价", num(pos.liq_price, 0) ? fx(num(pos.liq_price, 0)) : "无"],
+      ["杠杆", num(pos.leverage, 0) ? fx(num(pos.leverage, 0), 0) + "x" : "-"],
+      ["保护", cov.frac <= 0 ? "⚠ 无保护"
+        : (Math.round(cov.frac * 100) + "%（" + protectName(po[0]) + "）")]
+    ];
+    if (sideTitle) sideTitle.textContent = "持仓 " + String(pos.symbol || "");
+    sideBody.textContent = "";
+    rows.forEach(function (r) {
+      sideBody.appendChild(kv(r[0], r[1]));
+    });
+    if (po.length) {
+      var hd = document.createElement("div");
+      hd.className = "side-sec";
+      hd.textContent = "保护性挂单";
+      sideBody.appendChild(hd);
+      po.forEach(function (o) {
+        sideBody.appendChild(kv(
+          String(o.client_id || "-").slice(0, 24),
+          String(o.side || "") + " " + fx(num(o.qty, 0), 6) +
+          " @ " + fx(num(o.price, 0))));
+      });
+    }
+    sideEl.classList.remove("acct-hide");
+    S.sideOpen = true;
   }
 
   function hitTestDots(x, y) {

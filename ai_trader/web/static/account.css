@@ -272,3 +272,67 @@ main {
 .ev-row.gap { background: rgba(255,85,102,.13); border-bottom-color: rgba(255,85,102,.3); }
 .ev-row.gap .k, .ev-row.gap .x, .ev-row.gap .t { color: #ff9aa4; font-weight: 700; }
 .ev-empty { padding: 10px; color: #46576a; font-size: 11.5px; }
+
+/* ==================================================== 请求谱 / 无保护角标
+   2026-12-02 用户要求：「把经过账户请求的各种都列出来」「体现数据流转、
+   系统运行」。证据带是逐条流水，请求谱是**按 kind 汇总** —— 两者不重复。
+
+   ★ 位置：紧贴证据带之上（bottom = 证据带高度 + 26px 给 #acct-latest 让位）。
+     不能压住 HUD（top 区）也不能压住证据带（底部唯一「如实」的承载）。 */
+#acct-spectrum {
+  position: absolute; left: 0; right: 0;
+  bottom: calc(var(--band-h) + 26px);
+  height: 46px; z-index: 4;
+  display: flex; align-items: stretch; gap: 10px;
+  padding: 4px 12px;
+  background: linear-gradient(to top, rgba(6,10,16,.92), rgba(6,10,16,.35));
+  border-top: 1px solid rgba(27,37,48,.7);
+  pointer-events: none;
+}
+#acct-spectrum-canvas {
+  flex: 0 0 auto; width: 46%; height: 100%; display: block;
+  pointer-events: none;
+}
+#acct-spectrum-legend {
+  flex: 1 1 auto; min-width: 0;
+  display: flex; flex-wrap: wrap; align-content: center; gap: 3px 10px;
+  font: 10.5px/1.3 "JetBrains Mono","Cascadia Mono",Consolas,Menlo,monospace;
+  pointer-events: auto;
+}
+#acct-spectrum-rate {
+  flex: 0 0 auto; align-self: center; white-space: nowrap;
+  font: 11px/1 "JetBrains Mono","Cascadia Mono",Consolas,Menlo,monospace;
+  color: #6b7f95;
+}
+.spec-k {
+  background: none; border: 0; padding: 0; margin: 0; cursor: pointer;
+  font: inherit; color: inherit; opacity: .78;
+  border-bottom: 1px solid transparent;
+}
+.spec-k:hover { opacity: 1; }
+.spec-k.on { opacity: 1; border-bottom-color: currentColor; }
+
+/* 无保护角标：常驻（用户 2026-12-02 确认「一直显示」）。
+   ★ 为什么不做成闪一下：持仓裸奔时屏幕上一切正常 —— 数字是新的、杆还在、
+     心跳还在跳，唯一看不见的就是「没有止损在保护」。和硬停当初
+     一模一样的失效模式，所以它必须**一直在**。 */
+#acct-noprot {
+  position: absolute; left: 50%; transform: translateX(-50%);
+  top: 10px; z-index: 6;
+  padding: 4px 12px; border-radius: 4px;
+  font: 11.5px/1.4 "JetBrains Mono","Cascadia Mono",Consolas,Menlo,monospace;
+  color: #ffd7a0; background: rgba(240,180,41,.16);
+  border: 1px solid rgba(240,180,41,.55);
+  letter-spacing: .6px; white-space: nowrap;
+}
+#acct-noprot.danger {
+  color: #ffc2cc; background: rgba(255,45,85,.2);
+  border-color: rgba(255,45,85,.7);
+}
+
+/* 持仓侧栏的小节标题 */
+.side-sec {
+  margin: 10px 0 3px; padding-top: 8px;
+  border-top: 1px solid rgba(27,37,48,.9);
+  font-size: 10.5px; letter-spacing: 1.1px; color: #55677a;
+}

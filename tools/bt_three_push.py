@@ -44,16 +44,19 @@ BAR5_MS = 5 * 60 * 1000
 
 # ---------------------------------------------------------------- 数据
 
-def load_bars5(db: str) -> List[Any]:
-    """读 5m K 线。
+def load_bars(db: str, interval_ms: int = BAR5_MS) -> List[Any]:
+    """读 K 线（``interval_ms`` 决定周期：5m / 15m）。
 
     ★ 不自己写 SQL：转调 `bt_zero_decomp.load_evolution` —— 那个函数
       已经处理了 `symbol` / `interval_ms` / `vol` 为空这三个坑。
       本仓库为「同一份取数逻辑两处实现」吃过的亏够多了（口径自检
       `diag_caliber_audit.py` 就是专门抓这个的）。
+
+    ★ 周期是**参数**（用户 2026-12-02：「看 5m 或 15m 的三推就行了」）：
+      15m 上一根更粗，同样 N 小时回看的根数少 3 倍，三推的判定完全不同。
     """
     import bt_zero_decomp as ZD
-    return ZD.load_evolution(db, ZD.M5)
+    return ZD.load_evolution(db, int(interval_ms))
 
 
 # ---------------------------------------------------------------- 统计
@@ -129,12 +132,13 @@ def settle_r(bars: Sequence[Any], idx: int, direction: str,
 def run(db: str, n_hours_list: Sequence[float], vol_mult_list: Sequence[float],
         horizon_bars: int, vol_win: int = 24,
         risk_frac: float = 0.005, rr: float = 2.0,
-        pullback_frac: float = 0.5) -> int:
+        pullback_frac: float = 0.5,
+        interval_ms: int = BAR5_MS) -> int:
     from ai_trader.trading import three_push as TP
 
-    bars = load_bars5(db)
+    bars = load_bars(db, interval_ms)
     if len(bars) < 100:
-        print("样本太少（%d 根 5m），无法评价。" % len(bars))
+        print("样本太少（%d 根），无法评价。" % (len(bars),))
         return 2
     span_days = (bars[-1].ts - bars[0].ts) / 86_400_000.0
     print("=" * 92)
@@ -230,6 +234,8 @@ def run(db: str, n_hours_list: Sequence[float], vol_mult_list: Sequence[float],
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="带量三推的可证伪检验")
     ap.add_argument("--db", default="data/kbar.db")
+    ap.add_argument("--interval", default="5m", choices=("5m", "15m"),
+                    help="K 线周期（用户口径：5m 或 15m 的三推）")
     ap.add_argument("--n-hours", default="4,8,24",
                     help="创新高/新低的回看小时数（逗号分隔，默认 4,8,24）")
     ap.add_argument("--vol-mult", default="2,3",
@@ -246,11 +252,12 @@ def main(argv=None) -> int:
                     help="两推之间必须回撤上一推幅度的几成（默认 0.5；"
                          "0 = 只判更极端，旧行为）")
     a = ap.parse_args(argv)
+    iv = 5 * 60 * 1000 if a.interval == "5m" else 15 * 60 * 1000
     return run(a.db,
                [float(x) for x in a.n_hours.split(",")],
                [float(x) for x in a.vol_mult.split(",")],
                a.horizon_bars, a.vol_win, a.risk_frac, a.rr,
-               a.pullback_frac)
+               a.pullback_frac, iv)
 
 
 if __name__ == "__main__":

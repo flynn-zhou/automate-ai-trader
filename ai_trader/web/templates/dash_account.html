@@ -55,6 +55,23 @@
     <span id="acct-stale-extra"></span>
   </div>
 
+  {# 请求谱：经过账户的**各种请求**按 kind 堆叠（2026-12-02 用户要求
+     「把经过账户请求的各种都列出来」「体现数据流转、系统运行」）。
+     证据带是逐条流水，看不出「系统在跑什么」；请求谱回答的是
+     「最近两分钟哪几种请求、各多少条、什么速率」。
+     ★ 点图例会过滤证据带（再点取消）—— 两处联动，不各说各话。 #}
+  <section id="acct-spectrum" aria-label="账户请求谱">
+    <canvas id="acct-spectrum-canvas"></canvas>
+    <div id="acct-spectrum-legend"></div>
+    <div id="acct-spectrum-rate">-- 条/s</div>
+  </section>
+
+  {# 无保护常驻角标（用户 2026-12-02 确认：一直显示，不是闪一下）。
+     ★ 为什么常驻：持仓裸奔时屏幕上一切正常 —— 数字是新的、杆还在、
+       心跳还在跳，唯一看不见的就是「没有止损在保护」。和硬停当初
+       一模一样的失效模式。 #}
+  <div id="acct-noprot" class="acct-noprot acct-hide">⚠ 无保护</div>
+
   <div id="acct-hud">
     <span class="hud-k">EQUITY</span><span class="hud-v" id="acct-equity">--</span>
     <span class="hud-sep"></span>
@@ -66,6 +83,8 @@
     <span class="hud-sep"></span>
     <span class="hud-k">挂单</span><span class="hud-v dim" id="acct-orders">--</span>
     <span class="hud-k">持仓</span><span class="hud-v dim" id="acct-positions">--</span>
+    {# 保护：护盾覆盖率。★ 半保护比没保护更危险 —— 它看起来像保护了。 #}
+    <span class="hud-k">保护</span><span class="hud-v dim" id="acct-protect">--</span>
   </div>
 
   <div id="acct-status">

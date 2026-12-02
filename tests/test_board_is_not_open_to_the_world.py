@@ -56,13 +56,18 @@ class _Feed:
 
 
 class _Guard:
-    """只看「reset 有没有被真的调用」。"""
+    """只看「复位/解除有没有被真的调用」。"""
 
     def __init__(self):
         self.reset_calls = 0
+        self.release_calls = 0
 
     def reset(self, reason=""):
         self.reset_calls += 1
+
+    def release_mismatch(self, reason=""):
+        self.release_calls += 1
+        return True, "ok"
 
     def can_open(self, now_ms=None):
         return True, ""
@@ -125,6 +130,7 @@ PROTECTED = [
     ("get", "/api/guard", None),
     ("get", "/api/journal", None),
     ("post", "/api/guard/reset", None),
+    ("post", "/api/guard/release-mismatch", None),
 ]
 
 
@@ -155,6 +161,24 @@ def test_the_reset_button_does_not_actually_reset_without_a_token():
     r = c.post("/api/guard/reset", headers={"X-Auth-Token": TOKEN})
     assert r.status_code == 200
     assert g.reset_calls == 1, u"带着令牌也复位不了"
+
+
+def test_the_release_button_does_not_actually_release_without_a_token():
+    """★ 新端点必须和老端点一样受令牌保护。
+
+    这一族的老形状（第 129 轮记录）：防护写好了，但没接到所有入口上。
+    每多一个**能开闸**的端点，就多一个漏口 —— 所以它进 PROTECTED，
+    并且和老端点共用同一条「不带令牌不许动真格」的测试。
+    """
+    app, g = _with_token()
+    c = app.test_client()
+    c.post("/api/guard/release-mismatch")
+    assert g.release_calls == 0, (
+        u"没带令牌的 POST /api/guard/release-mismatch 真的执行了解除")
+    r = c.post("/api/guard/release-mismatch",
+               headers={"X-Auth-Token": TOKEN})
+    assert r.status_code == 200, r.get_data(as_text=True)[:200]
+    assert g.release_calls == 1, u"带着令牌也解除不了"
 
 
 def test_the_token_is_not_shipped_inside_the_page():

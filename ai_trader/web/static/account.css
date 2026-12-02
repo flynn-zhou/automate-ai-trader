@@ -108,6 +108,23 @@ main {
   background: rgba(0,0,0,.35); border: 1px solid #a33340;
   border-radius: 3px; padding: 0 5px; color: #fff;
 }
+/* 解除按钮：只在 kind=mismatch 时出现（见 account.js renderHaltBand）。
+   ★ 用 `margin-left:auto` 挂在标题行右侧 —— 横幅是 top:0 绝对定位、
+   HUD 偏移写死在 118px，按钮多占一行就会压住下面的字。 */
+#acct-halt-band .halt-release {
+  margin-left: auto; align-self: center;
+  font: inherit; font-size: 11.5px; letter-spacing: .4px;
+  color: #fff; background: rgba(0,0,0,.42);
+  border: 1px solid #ff8a98; border-radius: 4px;
+  padding: 3px 11px; cursor: pointer; white-space: nowrap;
+  transition: background .15s, border-color .15s;
+}
+#acct-halt-band .halt-release:hover:not(:disabled) {
+  background: #b3222f; border-color: #ffd0d6;
+}
+#acct-halt-band .halt-release:disabled {
+  opacity: .55; cursor: progress;
+}
 /* 硬停带出现时把 HUD/状态行整体推下去，绝不压字 */
 #acct-root.acct-halt-mode #acct-hud,
 #acct-root.acct-halt-mode #acct-status { top: 118px; }

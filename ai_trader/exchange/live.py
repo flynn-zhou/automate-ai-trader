@@ -25,6 +25,20 @@ from .base import Executor, FillResult, PendingOrder
 
 logger = logging.getLogger(__name__)
 
+#: 认定成交归属时，往回找挂单的时间跨度。
+#:
+#: ★ 为什么是 7 天而不是「成交时间前 1 分钟」（2026-12-02 生产事故）：
+#:   用户手工挂的限价单可以在交易所上挂几天才成交，下单时间远早于成交时间。
+#:   窗口太窄 → 那张单查不到 clientOrderId → 成交判 unknown → 硬停，
+#:   而 mismatch 永不自动解除。7 天是 `/fapi/v1/allOrders` 单次跨度上限。
+_ORDER_LOOKBACK_MS = 7 * 86400 * 1000
+#: allOrders 单次请求允许的最大时间跨度（币安硬限制 7 天）。
+_ORDER_CHUNK_MS = 7 * 86400 * 1000
+#: 一次归属查询最多发几个 allOrders 请求（对账链路里，不能打光配额）。
+_ORDER_MAX_REQUESTS = 6
+#: allOrders 查不到时，最多再逐笔问多少张单。
+_ORDER_MAX_LOOKUPS = 12
+
 
 class LiveError(RuntimeError):
     pass
@@ -637,33 +651,145 @@ class LiveExecutor(Executor):
         want = [f for f in fills if f.get("ts") and f.get("client_id") == ""]
         if not want:
             return
-        try:
-            end_ms = max(f["ts"] for f in want) + 1000
-            start_ms = min(f["ts"] for f in want) - 60000
-            rows = await self._req("GET", "/fapi/v1/allOrders",
-                                   {"symbol": self.cfg.trading.symbol,
-                                    "startTime": start_ms,
-                                    "endTime": end_ms, "limit": 1000})
-        except Exception as e:                      # noqa: BLE001
-            logger.warning("[实盘] 补成交归属失败（allOrders）：%s；"
-                           "本批 %d 笔成交归因未知", e, len(want))
-            for f in want:
-                f["client_id"] = None
-            return
-        by_id = {}
-        for o in (rows or []):
-            try:
-                by_id[str(int(o.get("orderId")))] = str(
-                    o.get("clientOrderId") or "")
-            except (TypeError, ValueError):
-                continue
+        # ★★ 2026-12-02（生产事故：手工做 T 必硬停）：窗口必须往回找挂单，
+        #   不能只取「成交时间前 1 分钟」。
+        #
+        #   原来 start_ms = min(成交ts) - 60000。用户手工挂的限价单可以在
+        #   交易所上挂几天才成交，**下单时间远早于成交时间** —— 那张单根本
+        #   不在窗口里，orderId 查不到 clientOrderId，成交被判 unknown。
+        #   一次手工做 T 会拆成很多笔小额成交，只要其中一笔是这样，
+        #   整笔差额就判 unknown → 硬停，而 mismatch **永不自动解除**。
+        #
+        #   实测对照（同一账号、同一小时）：
+        #     07:37 差 0.035 / 49 笔解释 → unknown → 硬停
+        #     07:44 差 0.015 / 1 笔解释  → manual  → 只记事件
+        #   差额越大要凑的成交越多，越容易碰上一张「早挂晚成」的单。
+        end_ms = max(f["ts"] for f in want) + 1000
+        start_ms = min(f["ts"] for f in want) - _ORDER_LOOKBACK_MS
+        by_id = await self._orders_client_ids(start_ms, end_ms)
+        misses = []
         for f in want:
             cid = by_id.get(str(f.get("order_id")))
-            f["client_id"] = None if cid is None else cid
+            if cid is None:
+                misses.append(f)
+            else:
+                f["client_id"] = cid
+        # 兜底：allOrders 仍查不到的，逐笔问交易所（限次）。
+        if misses:
+            await self._lookup_client_ids_by_order(misses)
+        # ★★ 仍然查不到归属的，必须**显式置 None**。
+        #
+        #   这是本次改动最容易漏、后果最坏的一格：`want` 里这些成交的
+        #   `client_id` 初始值是 `""`（userTrades 本来就没有这个字段）。
+        #   如果这里只是「查到就赋值、查不到就不动」，那些成交会**保持空串**
+        #   —— 而空串在 `classify_delta` 里的语义是「交易所明确说这是手单」。
+        #   等于把「我们不知道」当成了「不是我们的」：真漏账（我们发过单、
+        #   回报丢了）将不再硬停。方向正好反了。
+        #
+        #   （自我审查发现：写完之后我把测试替身补齐，两个「查不到」的用例
+        #    立刻报 `assert '' is None` —— 判据没生效。如果只看「查到了」的
+        #    用例，这条会带着一个反向的安全洞上线。）
+        for f in want:
+            if f.get("client_id") == "":
+                f["client_id"] = None
         unknown = sum(1 for f in want if f["client_id"] is None)
         if unknown:
-            logger.warning("[实盘] %d/%d 笔成交在 allOrders 里查不到归属"
+            logger.warning("[实盘] %d/%d 笔成交查不到归属"
                            "（按 unknown 保守处理）", unknown, len(want))
+
+    async def _orders_client_ids(self, start_ms: int, end_ms: int) -> dict:
+        """查 ``[start_ms, end_ms]`` 内的 ``orderId -> clientOrderId`` 映射。
+
+        ★ 两个坑都踩过，表现一模一样（成交归属未知 → 硬停），成因却是两个：
+
+          1. **窗口太窄**：早挂晚成的限价单不在窗口里（见调用处注释）；
+          2. **limit 1000 截断**：窗口够宽但单量超过一页，后面的永远查不到。
+
+        所以这里既分块（`/fapi/v1/allOrders` 单次时间跨度上限 7 天），
+        也分页（返回满 1000 条就用本批最小 `time` 往回翻）。
+        请求数有硬上限：这是在对账链路里，不能为一个归属把配额打光。
+        """
+        out = {}
+        cur_end = int(end_ms)
+        reqs = 0
+        while cur_end > start_ms and reqs < _ORDER_MAX_REQUESTS:
+            cur_start = max(int(start_ms), cur_end - _ORDER_CHUNK_MS)
+            page_end = cur_end
+            while reqs < _ORDER_MAX_REQUESTS:
+                try:
+                    rows = await self._req(
+                        "GET", "/fapi/v1/allOrders",
+                        {"symbol": self.cfg.trading.symbol,
+                         "startTime": cur_start,
+                         "endTime": page_end, "limit": 1000})
+                    reqs += 1
+                except Exception as e:              # noqa: BLE001
+                    # 查失败就用手上已有的部分映射；剩下的交给逐笔兜底 /
+                    # unknown。绝不因为「这一次没查到」就放弃整批。
+                    logger.warning("[实盘] 补成交归属失败（allOrders）：%s", e)
+                    return out
+                _min_t = None
+                for o in (rows or []):
+                    try:
+                        oid = str(int(o.get("orderId")))
+                        t = int(o.get("time") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    out[oid] = str(o.get("clientOrderId") or "")
+                    if t and (_min_t is None or t < _min_t):
+                        _min_t = t
+                # 没满一页 = 这一块查完了；最小时间没前进 = 再翻也是同一批。
+                if len(rows or []) < 1000 or not _min_t or _min_t <= cur_start:
+                    break
+                page_end = _min_t - 1
+            cur_end = cur_start - 1
+        return out
+
+    async def _lookup_client_ids_by_order(self, fills) -> None:
+        """对 allOrders 查不到的成交，按 ``orderId`` 逐笔问交易所补 ``client_id``。
+
+        ★ 为什么值得多发几次请求：查不到的唯一后果是「成交归属未知」，
+          而那个后果是硬停（mismatch 永不自动解除，只能人工介入）。
+          用几次请求换掉一次人工介入是划算的 —— 但**必须有上限**，
+          否则一次大范围补查会把配额打光。
+
+        ★ 查不到 / 查失败一律**保持 None**：None 的含义是「我们不知道」，
+          不是「不是我们的」。这一格只能往保守方向错。
+
+        ★ 必须按 orderId 建映射再**回填到每一笔**，不能「查一笔填一笔」：
+          一张单的多次部分成交共享同一个 orderId，逐笔查既浪费配额，
+          也只会填到循环里那一个 dict 上，同组的其它成交流在空串上
+          （= 被判成人工仓，方向反了）。
+        """
+        # key=str(orderId) 用于去重；请求里仍传**原始值**（int），少一层转换。
+        todo = {}
+        for f in fills:
+            raw = f.get("order_id")
+            key = str(raw)
+            if key in ("None", ""):
+                continue
+            if key in todo:
+                continue                 # 同一张单的多笔部分成交只问一次
+            todo[key] = raw
+            if len(todo) >= _ORDER_MAX_LOOKUPS:
+                break
+        got = {}
+        for key, raw in todo.items():
+            try:
+                cur = await self._req(
+                    "GET", "/fapi/v1/order",
+                    {"symbol": self.cfg.trading.symbol, "orderId": raw})
+            except Exception:                # noqa: BLE001
+                continue                     # 保持未知（保守）
+            if not isinstance(cur, dict):
+                continue
+            if "clientOrderId" not in cur:
+                continue                     # 形状不对：宁可未知，不猜
+            got[key] = str(cur.get("clientOrderId") or "")
+        for f in fills:
+            cid = got.get(str(f.get("order_id")))
+            if cid is not None:
+                f["client_id"] = cid
 
     async def _fill_truth(self, r: dict, px: float, want_qty: float):
         """取真实成交量 / 成交价 / 手续费；取不到就按保守口径补齐。

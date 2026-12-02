@@ -329,6 +329,61 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         guard.reset("人工复位（看板按钮）")
         return jsonify({"ok": True})
 
+    @app.post("/api/guard/release-mismatch")
+    def guard_release_mismatch():
+        """解除「账实不符」硬停 —— **先对账对齐，再放行**。
+
+        ★ 为什么不是「点一下就把闸抬起来」（用户 2026-12-02 要求的功能）：
+
+          硬停的含义是「我们不知道真实敞口」。用户手工做 T 造成的错配，
+          账其实是能对齐的（同一轮里就会接管并算出加权价）——
+          那种情况该让他一键放行；但如果账**对不齐**，放行就等于
+          既不知道敞口、又允许继续下注。
+
+          所以这个端点做三件事，缺一不可：
+            1. 强制跑一次对账（`reconcile_live`），把本地账按交易所修对；
+            2. **对账期间只要又报了一次硬停（halt_ts 变了）就拒绝** ——
+               那说明账没对齐（来源不明/我方漏账），人还是得看；
+            3. 只清硬停四件套，峰值基线一概不动（见 `release_mismatch`）。
+
+        ★ 为什么用 halt_ts 变化当判据：`_halt_hard` 每次都刷新 halt_ts。
+          对账成功时它不会再报，halt_ts 保持旧值 → 可以放行。
+          这比事后自己去比「持仓相不相等」可靠 —— 那段比较逻辑
+          已经在 `_reconcile_positions` 里写过一遍了，重写一份就是
+          「同一概念两处计算」，迟早两边判得不一样。
+        """
+        if guard is None:
+            return jsonify({"error": "no guard"}), 404
+        eng = current_app.config.get("ENGINE")
+        lp = current_app.config.get("LOOP")
+        # 用 getattr 取而不是 guard.st.xxx：守卫在测试/降级环境下可能是替身，
+        # 少一个属性就让端点 500，比「读不到就当没有」糟得多。
+        _st = getattr(guard, "st", None)
+        _halt_ts_before = int(getattr(_st, "halt_ts", 0) or 0)
+        reconciled = None
+        err = ""
+        if eng is not None and lp is not None:
+            try:
+                import asyncio as _aio
+                fut = _aio.run_coroutine_threadsafe(eng.reconcile_live(), lp)
+                fut.result(timeout=60)
+                reconciled = True
+            except Exception as e:                       # noqa: BLE001
+                reconciled = False
+                err = str(e)[:160]
+                logger.warning("解除前强制对账失败: %s", err)
+        _halt_ts_after = int(getattr(_st, "halt_ts", 0) or 0)
+        if _halt_ts_after and _halt_ts_after != _halt_ts_before:
+            return jsonify({"ok": False, "reconciled": reconciled,
+                            "error": "对账后仍然不一致（闸又报了一次），"
+                                     "请先核查持仓再解除",
+                            "halt_reason": getattr(_st, "halt_reason", ""),
+                            "detail": err}), 409
+        ok, why = guard.release_mismatch(
+            "账户看板按钮" + ("（对账已通过）" if reconciled else ""))
+        return jsonify({"ok": ok, "reason": why, "reconciled": reconciled,
+                        "can_open": guard.can_open()[0]}), (200 if ok else 409)
+
     @app.get("/api/journal")
     def journal_list():
         if journal is None:

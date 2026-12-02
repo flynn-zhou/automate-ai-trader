@@ -115,11 +115,17 @@ async def test_manual_fill_still_classified_manual(fake):
 
 @pytest.mark.asyncio
 async def test_unknown_attribution_backs_up_to_unknown(fake):
-    """allOrders 查不出来的成交 → client_id=None → unknown（硬停方向）。
+    """两条查询都查不出来 → client_id=None → unknown（硬停方向）。
 
     ★ 这里钉的是「不知道 ≠ 不是我们的」：
       把 None 当成空串，就等于**替交易所断言**「这是用户手单」，
       而真实情况可能是我们自己的成交回报丢了 —— 必须保守地停。
+
+    ★ 2026-12-02 起必须**两条路都断掉**才算「补不出来」：
+      加了逐笔兜底（`/fapi/v1/order?orderId=`）之后，只挂 allOrders
+      已经不影响归属了 —— 那其实是变好（能认出是我方单）。
+      所以这里把两条路一起打断，才仍然测得到「真的补不出来」。
+      配套的正向测试见 `test_allOrders挂了但逐笔查得到仍然补上归属`。
     """
     ex = _ex(fake)
     try:
@@ -127,8 +133,8 @@ async def test_unknown_attribution_backs_up_to_unknown(fake):
         orig = ex._req
 
         async def _broken(method, path, params=None, **kw):
-            if path == "/fapi/v1/allOrders":
-                raise RuntimeError("allOrders 挂了")
+            if path in ("/fapi/v1/allOrders", "/fapi/v1/order"):
+                raise RuntimeError("%s 挂了" % path)
             return await orig(method, path, params, **kw)
 
         ex._req = _broken
@@ -143,6 +149,37 @@ async def test_unknown_attribution_backs_up_to_unknown(fake):
         await ex.close()
 
 
+@pytest.mark.asyncio
+async def test_allOrders挂了但逐笔查得到仍然补上归属(fake):
+    """allOrders 挂了不等于归属未知 —— 逐笔问单是能认出我方单的。
+
+    ★ 为什么这条值得单独钉：它守的是**安全方向**。
+      如果哪天有人把逐笔兜底删了，上面那条「补不出来 → unknown」照样绿
+      （它自己就把两条路都打断了），而生产上「早挂晚成的单」又会变回
+      未知 → 硬停。两条测试一条守保守、一条守完整，缺一条都能悄悄退化。
+    """
+    ex = _ex(fake)
+    try:
+        await _fill_one(ex, fake, client_id="AI-pend-abc")
+        orig = ex._req
+
+        async def _no_all_orders(method, path, params=None, **kw):
+            if path == "/fapi/v1/allOrders":
+                raise RuntimeError("allOrders 挂了")
+            return await orig(method, path, params, **kw)
+
+        ex._req = _no_all_orders
+        fills = await ex.recent_fills(hours=24)
+        assert fills and fills[0]["client_id"] == "AI-pend-abc", (
+            "allOrders 挂了，逐笔查询本来能补出归属，结果却丢了：%r"
+            % (fills[0]["client_id"] if fills else None,))
+        prov, _used = E.classify_delta(fills, 0.01)
+        assert prov == E.PROV_OURS, (
+            "补出是我方单之后必须判 ours（真漏账要硬停），实际 %r" % (prov,))
+    finally:
+        await ex.close()
+
+
 def test_classify_delta_three_way():
     """纯函数层：ours / manual / unknown 三态各归各位。"""
     ours = [{"side": "BUY", "qty": 0.01, "client_id": "AI-pend-x"}]
@@ -151,6 +188,25 @@ def test_classify_delta_three_way():
     assert E.classify_delta(ours, 0.01)[0] == E.PROV_OURS
     assert E.classify_delta(man, 0.01)[0] == E.PROV_MANUAL
     assert E.classify_delta(unk, 0.01)[0] == E.PROV_UNKNOWN
+
+
+def test_手工做T的成组成交不会被判成未知():
+    """生产事故（2026-12-02 07:37）的最小复现：差额由**多笔**系统外成交解释。
+
+    实况是 49 笔，其中只要有一笔 `client_id` 是 None，`classify_delta`
+    就整笔判 unknown → 硬停（mismatch 永不自动解除）。
+    差额越大要凑的成交越多 → 越容易碰上一张查不到归属的单 ——
+    也就是**用户手工做 T 做得越勤，越必然踩中**。
+
+    这里钉住的方向是：只要这几笔的归属都**查得到**（aos_/空串都算系统外），
+    结论就是 manual → §13.2 接管、不硬停。
+    """
+    fills = [{"side": "BUY", "qty": 0.0078125, "client_id": cid}
+             for cid in ("aos_coin_a", "aos_coin_b", "", "aos_coin_c")]
+    prov, used = E.classify_delta(fills, 0.03125)
+    assert len(used) == 4, "四笔应该全部被用到：%r" % (len(used),)
+    assert prov == E.PROV_MANUAL, (
+        "多笔系统外成交被判成 %r —— 又会被硬停" % (prov,))
 
 
 def test_unknown_wins_over_manual_when_mixed():

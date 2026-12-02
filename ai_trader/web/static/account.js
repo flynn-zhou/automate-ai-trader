@@ -1334,16 +1334,75 @@
     var fixEl = $("acct-halt-fix");
     if (fixEl) {
       if (halted && (g.halt_kind === "mismatch")) {
-        /* 账实不符：不能一点就解 —— 它意味着「我们不知道真实敞口」，
-           自动/随手放行等于赌没人动过仓位。所以先说清要先做什么。 */
-        fixEl.innerHTML = "先核对：本地账 vs 交易所持仓（<code>/api/account/state</code> 看 snapshot）· " +
-          "确认后解除：<code>POST /api/guard/reset</code> 或飞书复位";
+        /* 账实不符：点按钮后端会**先强制对账**，对账通过才解除。
+           仍然要把「为什么它需要确认」写在脸上 —— 按钮不是万能钥匙。 */
+        fixEl.innerHTML = "手工做 T 造成的错配可以一键解除（按钮会先按交易所持仓" +
+          "强制对账，<b>对账通过才放行</b>）；对账后仍不一致说明来源查不清，" +
+          "会拒绝解除并告诉你差多少。";
       } else if (halted) {
         fixEl.innerHTML = "解除：<code>POST /api/guard/reset</code>（冷却期内也可人工复位）";
       } else {
         fixEl.innerHTML = "临时限制会自行到期，无需操作";
       }
     }
+
+    /* 解除按钮：只对 mismatch 出现。回撤硬停/止损失效硬停不给按钮——
+       那些必须人真复盘过，不能一点就开（第 122/123/127 轮的闸）。 */
+    var relBtn = $("acct-halt-release");
+    if (relBtn) {
+      if (halted && (g.halt_kind === "mismatch")) {
+        relBtn.classList.remove("acct-hide");
+        if (!relBtn.disabled) {
+          relBtn.textContent = "⟳ 按交易所账对齐并解除";
+          relBtn.onclick = function () { releaseMismatch(relBtn); };
+        }
+      } else {
+        relBtn.classList.add("acct-hide");
+        relBtn.onclick = null;
+      }
+    }
+  }
+
+  /* 解除「账实不符」硬停：后端先强制对账，账对不齐返回 409。
+     ★ 不做本地乐观清状态再等推送：这道闸是拿真钱放的，
+       必须以接口返回的 ok 为准。解除成功后下一拍推送会重画横幅。 */
+  function releaseMismatch(btn) {
+    if (!window.confirm(
+      "将先按交易所真实持仓强制对账一次；\n" +
+      "对账通过才解除硬停（对账后仍不一致会拒绝）。\n" +
+      "只解这一道闸，历史峰值与回撤基线不动。\n\n继续？")) return;
+    var old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "对账中…";
+    fetch("/api/guard/release-mismatch", {
+      method: "POST",
+      headers: { "X-Auth-Token": TOKEN }
+    }).then(function (r) {
+      return r.json().then(function (j) {
+        return { status: r.status, body: j };
+      });
+    }).then(function (x) {
+      var b = x.body || {};
+      if (b.ok) {
+        btn.textContent = "已解除";
+        if (S.guard) {
+          S.guard.halted_hard = false;
+          S.guard.halt_kind = "";
+          S.guard.halt_reason = "";
+        }
+        renderHaltBand();
+        refreshHud();
+        return;
+      }
+      btn.disabled = false;
+      btn.textContent = old;
+      window.alert("未解除：" + (b.error || b.reason || ("HTTP " + x.status)) +
+        (b.halt_reason ? ("\n当前停因：" + b.halt_reason) : ""));
+    }).catch(function (e) {
+      btn.disabled = false;
+      btn.textContent = old;
+      window.alert("请求失败：" + e);
+    });
   }
 
   function fmtDur(sec) {

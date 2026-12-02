@@ -582,6 +582,49 @@ class Guard:
         self.st.daily_halt_day = ""
         self._event("guard_reset", reason)
 
+    def release_mismatch(self, reason: str = "人工解除（账户看板）"):
+        """人工解除**账实不符**硬停，返回 ``(是否解除, 一句说明)``。
+
+        ★ 为什么不能直接用 `reset()`（这就是它存在的全部理由）：
+
+          `reset()` 会 `baseline_ts = now` + `peak_equity = 0` —— 那是
+          「承认旧的那段回撤结案，从这笔钱重新起算」，是给**回撤硬停**用的。
+          而 `mismatch` 跟回撤毫无关系。生产实测（2026-12-02 07:37）：
+          用户手工做 T 触发 mismatch，用 reset 解除会把历史峰值
+          124.65 → 抹成当前权益，回撤率凭空归零。
+
+          一个复位动作被两种语义共用，代价是**用错的那个方向不会报错**，
+          只会悄悄丢掉一段历史。所以这里只清硬停四件套，
+          `baseline_ts` / `peak_equity` / `temp_reasons` / `daily_halt_day`
+          一概不碰（后两者的解除条件各自独立，见 `_release_hard_halt` 注释）。
+
+        ★ 只认 `kind == "mismatch"`：
+
+          回撤硬停（真亏了钱）和「止损通道失效」必须人真看过、走 reset。
+          让一个按钮把闸全开，等于把第 122/123/127 轮做的闸重新做成装饰。
+
+        调用方（web 端点）负责**先对账再放行**：账没按交易所对齐就解除，
+        等于我们既不知道真实敞口、又允许继续下注。
+        """
+        if not self.st.halted_hard:
+            return False, u"当前没有硬停，无需解除"
+        kind = str(self.st.halt_kind or "")
+        if kind != "mismatch":
+            return False, (u"这条硬停是 kind=%r，不属于账实不符；"
+                           u"只能用 reset()（人工复盘后）" % (kind or "unknown"))
+        was = self.st.halt_reason
+        self.st.halted_hard = False
+        self.st.halt_reason = ""
+        self.st.halt_kind = ""
+        self.st.halt_ts = 0
+        msg = u"账实不符硬停已人工解除（原停因：%s）｜%s" % (was or "-", reason)
+        self.st.history.append({"ts": int(time.time() * 1000),
+                                "what": "release_mismatch", "reason": msg})
+        # 解除必须落库，否则重启会把刚解除的硬停读回来（同 reset 的教训）。
+        self._persist_halt()
+        self._event("guard_release_mismatch", msg, alert=True)
+        return True, msg
+
     def snapshot(self) -> dict:
         last = self.st.last_equity
         dd = None

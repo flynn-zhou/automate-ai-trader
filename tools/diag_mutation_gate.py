@@ -916,6 +916,81 @@ MUTATIONS = [
         "且「冻结」与「没到条件」在日志里长得一模一样",
         "tests/test_pending_freeze_tail.py",
     ),
+    # ---- 2026-12-02：成交归属窗口 + 账实不符硬停的人工解除 ----
+    (
+        "归属窗口_又只往前一分钟",
+        "ai_trader/exchange/live.py",
+        '        start_ms = min(f["ts"] for f in want) - _ORDER_LOOKBACK_MS\n',
+        '        start_ms = min(f["ts"] for f in want) - 60000\n',
+        "★ 早挂晚成的手工限价单不在窗口里 → orderId 查不到 → client_id=None "
+        "→ classify_delta 判 unknown → 硬停，而 mismatch 永不自动解除。"
+        "生产实证：07:37 差 0.035/49 笔 → 硬停；07:44 差 0.015/1 笔 → 只记事件",
+        "tests/test_fill_attribution_window.py",
+    ),
+    (
+        "归属查询_满页也不再往回翻",
+        "ai_trader/exchange/live.py",
+        '                if len(rows or []) < 1000 or not _min_t or _min_t <= cur_start:\n'
+        '                    break\n',
+        '                if True:\n'
+        '                    break\n',
+        "★ allOrders 一页 1000 条；单量超过一页时后面的单永远查不到 → "
+        "同样落到 unknown 硬停。窗口改宽了但不翻页，等于只修了一半",
+        "tests/test_fill_attribution_window.py",
+    ),
+    (
+        "归属查询_查不到却留在空串",
+        "ai_trader/exchange/live.py",
+        '        for f in want:\n'
+        '            if f.get("client_id") == "":\n'
+        '                f["client_id"] = None\n',
+        '        for f in want:\n'
+        '            if f.get("client_id") == "" and False:\n'
+        '                f["client_id"] = None\n',
+        "★ 查不到就留在空串 → 空串的语义是「交易所明确说是手单」→ "
+        "真漏账（我们发过单、回报丢了）不再硬停。方向正好反了的那一格",
+        "tests/test_fill_attribution_window.py",
+    ),
+    (
+        "逐笔兜底_只填第一笔",
+        "ai_trader/exchange/live.py",
+        '        for f in fills:\n'
+        '            cid = got.get(str(f.get("order_id")))\n'
+        '            if cid is not None:\n'
+        '                f["client_id"] = cid\n',
+        '        for f in fills[:1]:\n'
+        '            cid = got.get(str(f.get("order_id")))\n'
+        '            if cid is not None:\n'
+        '                f["client_id"] = cid\n',
+        "★ 一张单的多次部分成交共享 orderId；只填第一笔，"
+        "同组其它成交流在空串上 → 被当成人工仓（方向反了）",
+        "tests/test_fill_attribution_window.py",
+    ),
+    (
+        "解除账实不符_顺手把基线推平",
+        "ai_trader/guard.py",
+        '            return False, (u"这条硬停是 kind=%r，不属于账实不符；"\n'
+        '                           u"只能用 reset()（人工复盘后）" % (kind or "unknown"))\n'
+        '        was = self.st.halt_reason\n'
+        '        self.st.halted_hard = False\n',
+        '            return False, (u"这条硬停是 kind=%r，不属于账实不符；"\n'
+        '                           u"只能用 reset()（人工复盘后）" % (kind or "unknown"))\n'
+        '        was = self.st.halt_reason\n'
+        '        self.st.baseline_ts = int(time.time() * 1000)\n'
+        '        self.st.halted_hard = False\n',
+        "★ 用 reset() 的语义去解账实不符 → 历史峰值被抹成当前权益"
+        "（生产那次是 124.65 → 110.80）。手工做 T 不该付这个代价",
+        "tests/test_guard_release_mismatch.py",
+    ),
+    (
+        "解除账实不符_不校验kind",
+        "ai_trader/guard.py",
+        '        if kind != "mismatch":\n',
+        '        if False:\n',
+        "★ 回撤硬停、止损失效硬停也能一键开闸 —— 第 122/123/127 轮做的闸"
+        "重新变成装饰。真亏了钱必须人真复盘过",
+        "tests/test_guard_release_mismatch.py",
+    ),
 ]
 
 

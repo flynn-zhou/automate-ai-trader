@@ -32,6 +32,16 @@
     <div class="halt-top">
       <span id="acct-halt-title">⛔ 系统已硬停</span>
       <span id="acct-halt-kind" class="halt-kind"></span>
+      {# 只对「账实不符」出现的按钮（2026-12-02 用户要求）。
+         ★ 为什么按钮不是「一键开闸」：它先调 /api/guard/release-mismatch，
+           后端会**强制对账一次**，账对不齐就拒绝（409）。而且只清硬停四件套，
+           峰值/回撤基线不动 —— 手工做 T 不该顺手把历史峰值抹掉。
+         回撤硬停、止损失效硬停**不会**显示这个按钮（那些必须人真复盘）。
+         ★ 放在 halt-top 这一行而不是塞进 halt-fix：横幅是 top:0 绝对定位，
+           HUD 的偏移是写死的 118px，多一行就会压住下面的字。 #}
+      <button id="acct-halt-release" class="halt-release acct-hide" type="button">
+        ⟳ 按交易所账对齐并解除
+      </button>
     </div>
     <div id="acct-halt-reason" class="halt-reason"></div>
     <div id="acct-halt-meta" class="halt-meta"></div>

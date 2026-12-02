@@ -127,6 +127,62 @@ def test_round_key_is_stable_across_rebuilds():
     assert "BTCUSDT" in a[0]["round_key"] and "long" in a[0]["round_key"]
 
 
+def test_round_key_does_not_change_when_open_round_gets_another_fill():
+    """★ 上面那条只证明了「同一份列表算两次一样」——那是**确定性**，
+    不是**身份稳定性**。真正要守的是这个方向：
+
+    给一笔**还没平**的仓再添一笔成交，key 必须一模一样。
+
+    以前 key 里带 qty（`symbol|entry_ts|side|qty`），而 qty 对未平仓的回合
+    是「当前累计数量」。生产实测（12-02）一笔 0.115 的多单在外驻留了
+    5 个 key：
+
+        BTCUSDT|1796164621505|long|0.03000000   ← 06:40
+        BTCUSDT|1796164621505|long|0.07000000   ← 07:05
+        BTCUSDT|1796164621505|long|0.08500000   ← 08:34
+        BTCUSDT|1796164621505|long|0.10000000   ← 09:06
+        BTCUSDT|1796164621505|long|0.11500000   ← 10:57（这笔才是真的）
+
+    前 4 个在库里永远挂着 exit_ts=NULL，看板「真实持仓」就把同一笔仓
+    显示成 4 笔「持仓中」。
+    """
+    one = [fill(T0, "BUY", 0.03, 60123.0, fee=0.01)]
+    two = one + [fill(T0 + MIN, "BUY", 0.04, 59875.0, fee=0.01)]
+    three = two + [fill(T0 + 2 * MIN, "BUY", 0.015, 59846.76, fee=0.01)]
+
+    keys = [L.build_rounds(f)[0]["round_key"] for f in (one, two, three)]
+    assert len(set(keys)) == 1, (
+        u"同一个未平仓回合每加一笔成交就换了身份：%r —— 每换一次，"
+        u"旧 key 就变成一条永远「持仓中」的僵尸行" % (keys,))
+    qtys = [L.build_rounds(f)[0]["qty"] for f in (one, two, three)]
+    assert qtys == pytest.approx([0.03, 0.07, 0.085]), (
+        u"数量本身当然要变（它是数据），只是不再是身份")
+
+
+def test_same_ms_reverse_does_not_collapse_two_rounds():
+    """同一毫秒内「开→平→再开→再平」两个回合不能拿到同一个 key。
+
+    ★ 去掉 qty 之后，身份只剩 (品种, 开仓毫秒, 方向)。撮合完全可能把
+      两笔放在同一毫秒：那就会有两个回合撞成同一个 key，第二个在 upsert
+      时把第一个**覆盖掉** —— 少记一单，方向还是「让账看起来更少」，
+      而且完全静默。所以撞车时必须加 `#2` 后缀，各占一行。
+    """
+    t = T0 + MIN
+    fills = [
+        fill(t, "BUY", 0.1, 100.0, fee=0.0, fid=1),     # 开多（entry_ts=t）
+        fill(t, "SELL", 0.1, 101.0, rp=0.1, fee=0.0, fid=2),   # 平多
+        fill(t, "BUY", 0.1, 102.0, fee=0.0, fid=3),     # 再开多（entry_ts=t）
+        fill(t, "SELL", 0.1, 103.0, rp=0.1, fee=0.0, fid=4),   # 再平多
+    ]
+    rounds = L.build_rounds(fills)
+    keys = [r["round_key"] for r in rounds]
+    assert len(rounds) == 2, "同一毫秒的两笔往返应还原成两个回合"
+    assert len(set(keys)) == 2, (
+        u"两个回合撞成同一个 key，其中一个会被 upsert 静默覆盖：%r" % (keys,))
+    assert keys[1].endswith("#2"), (
+        u"撞车时没有加后缀，仍然会互相覆盖：%r" % (keys,))
+
+
 def test_zero_qty_fills_are_ignored():
     rounds = L.build_rounds([
         fill(T0, "BUY", 0.0, 100.0),
@@ -636,5 +692,155 @@ def test_summary_counts_only_closed_rounds_for_win_rate(tmp_path):
         assert s["n_win"] == 1 and s["win_rate"] == pytest.approx(1.0)
         assert s["net"] == pytest.approx(0.9), "未平仓的浮动净额不能算进合计"
         assert s["avg_score"] == pytest.approx(70.0)
+    finally:
+        db.stop()
+
+
+# ------------------------------------------- 同步必须权威（12-02「持仓中」事件）
+#
+# 现象：看板「真实持仓」显示 4 笔「持仓中」，可交易所上是空仓。
+# 根因两条，缺一不可：
+#   ① round_key 把 qty 编进主键 → 未平仓的仓每加一笔成交就换一次 key，
+#      旧 key 变成永远 exit_ts=NULL 的僵尸行
+#   ② upsert 只写不删 → 「这次没算出来的行」永远留着
+# 下面这组测试钉住「一条同步之后，库里必须只有本次的真相」。
+
+
+def _legacy_row(key, entry_ts, qty, side="long", exit_ts=None):
+    """造一条**旧格式 key** 的行（key 里带 qty），模拟生产库里的历史脏数据。
+
+    ★ 为什么测试要专门造这种行：新 key 稳定之后，同一笔仓反复同步会
+      命中同一个 key、靠 upsert 覆盖，看起来"什么都不用删"。
+      真正需要退休的是**库里已经存在的旧 key 行** —— 它们永远不会再
+      被本次重建命中，只能靠退休逻辑清掉。不造这种行，就没有任何测试
+      在守 `retire_live_rounds`。
+    """
+    return {"round_key": key, "symbol": "BTCUSDT", "side": side, "qty": qty,
+            "entry_ts": entry_ts, "entry_price": 60000.0,
+            "exit_ts": exit_ts, "exit_price": None, "gross": 0.0,
+            "fee": 0.01, "funding": 0.0, "net": -0.01, "hold_sec": 0,
+            "n_fills": 1, "notional": 60000.0 * qty,
+            "source": "manual", "analyzed_ts": 0}
+
+
+@pytest.mark.asyncio
+async def test_growing_open_round_leaves_exactly_one_row(tmp_path):
+    """加仓 3 次只同步 → 库里只能有 1 行（而且是最新的数量）。"""
+    db = _db(tmp_path)
+    try:
+        f1 = fill(T0, "BUY", 0.03, 60123.0, fee=0.01, fid=1)
+        f2 = fill(T0 + MIN, "BUY", 0.04, 59875.0, fee=0.01, fid=2)
+        f3 = fill(T0 + 2 * MIN, "BUY", 0.015, 59846.76, fee=0.01, fid=3)
+
+        for fills in ([f1], [f1, f2], [f1, f2, f3]):
+            await L.sync(FakeEx(fills, bars=[]), db,
+                         now_ms=T0 + 5 * MIN)
+            time.sleep(0.8)
+
+        rows = db.recent_live_rounds(20)
+        assert len(rows) == 1, (
+            u"同步了 3 次却留下 %d 行（%r）—— 同一笔仓的历史快照全被"
+            u"当成了不同的仓，看板因此显示多笔「持仓中」"
+            % (len(rows), [r["round_key"] for r in rows]))
+        assert rows[0]["qty"] == pytest.approx(0.085)
+        assert rows[0]["exit_ts"] is None, "这笔确实还没平"
+    finally:
+        db.stop()
+
+
+@pytest.mark.asyncio
+async def test_legacy_duplicate_open_rows_are_retired(tmp_path):
+    """**库里已有的旧 key 僵尸行**必须被退休 —— 这正是用户看到的那 4 笔。
+
+    生产实况（12-02）：同一笔 long 仓在库里留下 5 个 key，前 4 个
+    （0.030 / 0.070 / 0.085 / 0.100）全是 exit_ts=NULL，只有第 5 个
+    （0.115）是已平的真行。看板因此显示 4 笔「持仓中」。
+
+    新 key 不会再去命中这些旧行，它们只能靠退休清掉。
+    """
+    db = _db(tmp_path)
+    try:
+        entry = T0
+        db.upsert_live_rounds([
+            _legacy_row("BTCUSDT|%d|long|0.03000000" % entry, entry, 0.03),
+            _legacy_row("BTCUSDT|%d|long|0.07000000" % entry, entry, 0.07),
+            _legacy_row("BTCUSDT|%d|long|0.10000000" % entry, entry, 0.10),
+        ])
+        time.sleep(1.0)
+        assert db.live_rounds_summary(20)["n_open"] == 3, (
+            "前置条件没造好：应有 3 条假的「持仓中」")
+
+        # 交易所现在说：这笔已经全平了
+        await L.sync(FakeEx([
+            fill(entry, "BUY", 0.03, 60123.0, fee=0.01, fid=1),
+            fill(entry + MIN, "BUY", 0.04, 59875.0, fee=0.01, fid=2),
+            fill(entry + 2 * MIN, "BUY", 0.015, 59846.76, fee=0.01, fid=3),
+            fill(entry + 3 * MIN, "SELL", 0.085, 60500.0, rp=5.0,
+                 fee=0.04, fid=4),
+        ], bars=[[entry, 61000.0, 59500.0]]), db, now_ms=entry + 5 * MIN)
+        time.sleep(1.0)
+
+        s = db.live_rounds_summary(20)
+        assert s["n_open"] == 0, (
+            u"仓已经平了，汇总里还报 %d 笔「持仓中」—— 就是用户看到的那个现象"
+            % (s["n_open"],))
+        rows = db.recent_live_rounds(20)
+        assert len(rows) == 1, (
+            u"旧 key 的僵尸行没被退休，还剩 %d 行：%r"
+            % (len(rows), [r["round_key"] for r in rows]))
+        assert rows[0]["exit_ts"] is not None
+    finally:
+        db.stop()
+
+
+@pytest.mark.asyncio
+async def test_empty_fills_never_retires_anything(tmp_path):
+    """抓取返回空列表时**不许**退休。
+
+    ★ 空列表更像「接口坏了」，而不是「这个人从没交易过」。
+      如果照删，一次接口抖动就能把整段账抹掉，而页面看起来只是「没数据」。
+    """
+    db = _db(tmp_path)
+    try:
+        db.upsert_live_rounds([
+            _legacy_row("BTCUSDT|%d|long|0.03000000" % T0, T0, 0.03),
+        ])
+        time.sleep(1.0)
+        assert len(db.recent_live_rounds(20)) == 1
+
+        await L.sync(FakeEx([], bars=[]), db, now_ms=T0 + 10 * MIN)
+        time.sleep(1.0)
+        assert len(db.recent_live_rounds(20)) == 1, (
+            u"空成交把已有的账删了 —— 一次接口抖动就能抹掉整段历史")
+    finally:
+        db.stop()
+
+
+@pytest.mark.asyncio
+async def test_rounds_older_than_the_rebuilt_window_survive(tmp_path):
+    """比「本次最老一笔成交」更早的回合不受影响。
+
+    ★ 退休的范围必须用**本次真的重建到的那一段**（最老一笔成交），
+      不能用 `days_back` 请求窗口：交易所若只返回了 7 天，
+      按 30 天删就会把 7~30 天的账整段抹掉。
+    """
+    db = _db(tmp_path)
+    try:
+        # 一条 10 天前的旧回合（在 30 天请求窗口内，但在本次重建范围之外）
+        old_ts = T0 - 10 * 24 * 60 * MIN
+        db.upsert_live_rounds([
+            _legacy_row("BTCUSDT|%d|long|0.50000000" % old_ts, old_ts, 0.5,
+                        exit_ts=old_ts + MIN),
+        ])
+        time.sleep(1.0)
+        assert len(db.recent_live_rounds(20)) == 1
+
+        await L.sync(FakeEx([fill(T0, "BUY", 0.1, 100.0, fee=0.01)],
+                            bars=[]), db, now_ms=T0 + 5 * MIN)
+        time.sleep(1.0)
+        rows = db.recent_live_rounds(20)
+        assert len(rows) == 2, (
+            u"窗口外的历史回合被删了（只剩 %d 行）—— 退休范围用错了口径"
+            % (len(rows),))
     finally:
         db.stop()

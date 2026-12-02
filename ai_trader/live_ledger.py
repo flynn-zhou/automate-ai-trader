@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,25 @@ COST_BEST_PCT = 0.04
 COST_WORST_PCT = 0.40
 
 GRADE_CUTS = ((80, "A"), (65, "B"), (50, "C"))
+
+#: 上一次同步盖在行上的时间戳。只增不减（见 `_next_stamp`）。
+_last_stamp = 0
+
+
+def _next_stamp() -> int:
+    """给「本次同步写下的每一行」盖一个**严格递增**的时间戳。
+
+    ★ 为什么要严格递增而不是直接用 time.time()：
+      同步靠这个戳区分「这次写的」和「以前留下的」（退休逻辑用
+      `synced_ts < 本次戳` 判定）。两次同步落在同一毫秒时，
+      第二次会把第一次写的行也当成旧行删掉。测试里更容易撞上。
+    """
+    global _last_stamp
+    s = int(time.time() * 1000)
+    if s <= _last_stamp:
+        s = _last_stamp + 1
+    _last_stamp = s
+    return s
 
 
 def _round8(x: float) -> float:
@@ -136,9 +156,40 @@ def _close_round(cur: dict) -> dict:
     cur["notional"] = round(qty * entry_price, 8)
     if cur["exit_ts"] and cur["entry_ts"]:
         cur["hold_sec"] = max(0, int((cur["exit_ts"] - cur["entry_ts"]) // 1000))
-    cur["round_key"] = "%s|%d|%s|%.8f" % (
-        cur["symbol"], int(cur["entry_ts"] or 0), cur["side"], qty)
+    # ★★ 2026-12-02：身份里**不许有 qty**。
+    #
+    #   以前是 `symbol|entry_ts|side|qty`。而 qty 对一笔**未平仓**的回合
+    #   是「当前累计数量」—— 每来一笔新成交它就变一次。于是同一笔仓
+    #   每次同步换一个 key，旧 key 变成永远留在库里的历史快照，
+    #   `exit_ts` 还是 NULL → 看板的「真实持仓」把这些快照全显示成
+    #   「持仓中」。
+    #
+    #   生产实测（12-02）：一笔 0.115 的多单在外驻留了 5 个 key
+    #   （0.030 / 0.070 / 0.085 / 0.100 / 0.115）—— 前 4 个都挂在
+    #   「持仓中」，而它们 entry_ts、方向完全相同，只是数量不同。
+    #
+    #   身份只能用**建仓那一刻起就不再变**的东西：
+    #   品种 + 开仓时间 + 方向。数量是它的结果，不是它的名字。
+    cur["round_key"] = "%s|%d|%s" % (
+        cur["symbol"], int(cur["entry_ts"] or 0), cur["side"])
     return cur
+
+
+def _dedupe_round_keys(rounds: Sequence[dict]) -> None:
+    """同 (品种, 开仓毫秒, 方向) 真撞车时，给后面的加 `#2`/`#3`。
+
+    ★ 为什么要留这一步：同一毫秒先平后开（撮合把两笔放在同一毫秒）会让
+      两个回合拿到同一个 key，第二个在 upsert 时把第一个**覆盖掉** ——
+      少记一单，而且方向是「让账看起来更少」。这种撞车极罕见，
+      但一旦发生是完全静默的，所以宁可加个后缀。
+    """
+    seen: dict = {}
+    for r in rounds:
+        k = r["round_key"]
+        n = seen.get(k, 0) + 1
+        seen[k] = n
+        if n > 1:
+            r["round_key"] = "%s#%d" % (k, n)
 
 
 def build_rounds(fills: Sequence[dict],
@@ -215,6 +266,7 @@ def build_rounds(fills: Sequence[dict],
         cur["_close_notional"] = 0.0
         rounds.append(_close_round(cur))
 
+    _dedupe_round_keys(rounds)
     _apply_funding(rounds, funding, now_ms)
     return rounds
 
@@ -529,6 +581,25 @@ async def sync(ex, tdb, days_back: int = 30, analysis_limit: int = 20,
             except Exception as e:
                 logger.warning("算在持仓浮盈失败: %s", str(e)[:120])
 
-    tdb.upsert_live_rounds(rounds)
+    # ★★ 2026-12-02：这次同步必须**权威**，不只是「把算出来的写进去」。
+    #
+    #   以前只 upsert，从不删除 → 任何「这次没产生的行」永远留在库里。
+    #   生产实测：一张表里 37 条 `exit_ts IS NULL`，最早到 10-30，
+    #   看板上的「真实持仓」就把几周前的中间态全显示成「持仓中」。
+    #
+    #   退休的范围只用**本次真的重建到的那一段**（最老一笔成交之后），
+    #   不用 `days_back` 请求窗口：万一交易所只返回了 7 天，
+    #   按 30 天删就会把 7~30 天的账整段抹掉。
+    #
+    #   ★ 两个护栏：
+    #     · fills 为空**不退休** —— 空列表更像抓取坏了，而不是「从没交易过」
+    #     · 只删 `entry_ts >= 最老成交时间` 的行 —— 更早的这次没重建，不动
+    stamp = _next_stamp()
+    tdb.upsert_live_rounds(rounds, synced_ts=stamp)
+    if fills:
+        oldest = min(int(f.get("ts") or 0) for f in fills)
+        if oldest > 0:
+            tdb.retire_live_rounds(symbol, since_ms=oldest,
+                                   older_than_synced=stamp)
     return {"fills": len(fills), "funding": len(funding),
             "rounds": len(rounds), "analyzed": analyzed, "ts": now}

@@ -998,6 +998,20 @@ class TradeDB:
                          d.get("daily_halt_day") or "",
                          int(d.get("close_fail_streak") or 0),
                          int(d.get("baseline_ts") or 0)))
+                elif kind == "live_round_retire":
+                    # 「本次重建覆盖到的那一段」里，凡不是这次写的行都退休。
+                    # 用时间戳水位线而不是 NOT IN(...)：回合数接近 SQLite
+                    # 变量上限（999）时 NOT IN 会抛异常，而 _flush 把异常
+                    # 吞成一行日志 —— 那就成了「退休看起来接好了、其实没生效」。
+                    cur = c.execute(
+                        "DELETE FROM live_rounds WHERE symbol=?"
+                        " AND entry_ts>=? AND synced_ts<?",
+                        (d["symbol"], d["since"], d["stamp"]))
+                    if cur.rowcount:
+                        logger.info(
+                            "真账：退休 %d 条已被重建覆盖的旧回合（%s，"
+                            "开仓时间 >= %d，旧于本次同步）",
+                            cur.rowcount, d["symbol"], d["since"])
                 elif kind == "live_round":
                     # 幂等 upsert。同一个回合每个对账周期都会重抓一次，
                     # 没有 ON CONFLICT 就会一天写 288 条重复（见建表注释）。
@@ -1239,13 +1253,42 @@ class TradeDB:
         return out
 
     # ---------------- 真实持仓回合（第 130 轮） ----------------
-    def upsert_live_rounds(self, rows: List[dict]) -> None:
-        """把从交易所还原出来的回合写进去。幂等（按 round_key）。"""
-        now = int(time.time() * 1000)
+    def upsert_live_rounds(self, rows: List[dict],
+                           synced_ts: Optional[int] = None) -> None:
+        """把从交易所还原出来的回合写进去。幂等（按 round_key）。
+
+        `synced_ts` 可以由调用方指定：同步靠它区分「本次写的」和
+        「以前留下的」，所以同一批必须是**同一个**戳，不能每行各取一次时钟
+        （见 `retire_live_rounds`）。
+        """
+        now = int(synced_ts or time.time() * 1000)
         for r in rows or ():
             d = dict(r)
-            d.setdefault("synced_ts", now)
+            d["synced_ts"] = now
             self._put(("live_round", d))
+
+    def retire_live_rounds(self, symbol: str, since_ms: int,
+                           older_than_synced: int) -> None:
+        """退休「本次重建覆盖到了、但这次没算出来」的行。
+
+        ★ 为什么必须有这一步：`upsert_live_rounds` 只 upsert、从不删除，
+          于是任何「这次没产生的行」会永远留在库里。生产 12-02 实测：
+          表里 37 条 `exit_ts IS NULL`，最早到 10-30，看板的「真实持仓」
+          因此把几周前的中间态全显示成「持仓中」。
+
+        ★ 为什么用 `synced_ts` 而不是「把这次的所有 key 传进来」：
+          一条 `NOT IN (...)` 在回合数接近 SQLite 变量上限（999）时会直接
+          报错，而报错是静默吞掉的（`_flush` 只记日志）—— 那正好会变成
+          "退休功能看起来接好了、其实从来没生效"。用同一批共享的时间戳
+          做水位线，参数只有一个整数，没有这个上限。
+
+        ★ `since_ms` 必须是**本次真的重建到的最早时间**（最老一笔成交），
+          不能是 `days_back` 请求窗口：交易所若只返回了 7 天，按 30 天删
+          就会把 7~30 天的账整段抹掉。
+        """
+        self._put(("live_round_retire",
+                   {"symbol": symbol, "since": int(since_ms or 0),
+                    "stamp": int(older_than_synced or 0)}))
 
     # ---------------- 挂单账本 ----------------
     WORKING_ORDER_COLS = (

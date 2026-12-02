@@ -1142,6 +1142,69 @@ MUTATIONS = [
         "= 保护静默消失，仓位会一直挂到跌破 SMA 才出场",
         "tests/test_restart_adopt_merge.py",
     ),
+    # ---- 2026-12-02：真账回合的身份与「同步必须权威」（ROUNDS-1）----
+    (
+        "回合key_把数量当成身份",
+        "ai_trader/live_ledger.py",
+        '    cur["round_key"] = "%s|%d|%s" % (\n'
+        '        cur["symbol"], int(cur["entry_ts"] or 0), cur["side"])\n',
+        '    cur["round_key"] = "%s|%d|%s|%.8f" % (\n'
+        '        cur["symbol"], int(cur["entry_ts"] or 0), cur["side"], qty)\n',
+        "★ qty 对未平仓回合是「当前累计数量」，每加一笔成交就变一次 → "
+        "同一笔仓每次同步换一个 key，旧 key 变成永远 exit_ts=NULL 的僵尸行"
+        "（生产 12-02：一笔 0.115 的多单留下 4 条假的「持仓中」）",
+        "tests/test_live_ledger.py",
+    ),
+    (
+        "回合key_撞车不加后缀",
+        "ai_trader/live_ledger.py",
+        '        if n > 1:\n'
+        '            r["round_key"] = "%s#%d" % (k, n)\n',
+        '        if False:\n'
+        '            r["round_key"] = "%s#%d" % (k, n)\n',
+        "★ 同一毫秒两个同向回合撞成同一个 key，第二个在 upsert 时把第一个"
+        "静默覆盖 —— 少记一单，方向还是「让账看起来更少」",
+        "tests/test_live_ledger.py",
+    ),
+    (
+        "同步_不再退休旧行",
+        "ai_trader/live_ledger.py",
+        "    if fills:\n"
+        "        oldest = min(int(f.get(\"ts\") or 0) for f in fills)\n",
+        "    if False:\n"
+        "        oldest = min(int(f.get(\"ts\") or 0) for f in fills)\n",
+        "★ 只 upsert 不删除 → 「这次没算出来的行」永远留着，"
+        "生产表里积了 37 条 exit_ts IS NULL（最早到 10-30）",
+        "tests/test_live_ledger.py",
+    ),
+    (
+        "同步_空成交也退休",
+        "ai_trader/live_ledger.py",
+        '    if fills:\n'
+        '        oldest = min(int(f.get("ts") or 0) for f in fills)\n',
+        '    if True:\n'
+        '        oldest = min([int(f.get("ts") or 0) for f in fills] or [1])\n',
+        "★ 空列表更像接口坏了而不是「从没交易过」；照删就是一次抖动"
+        "抹掉整段账，而页面看起来只是「没数据」",
+        "tests/test_live_ledger.py",
+    ),
+    (
+        "同步_退休范围扩大到请求窗口",
+        "ai_trader/live_ledger.py",
+        '        oldest = min(int(f.get("ts") or 0) for f in fills)\n',
+        '        oldest = int(now - days_back * 86400 * 1000)\n',
+        "★ 交易所若只返回 7 天，按 30 天删会把 7~30 天的账整段抹掉",
+        "tests/test_live_ledger.py",
+    ),
+    (
+        "退休_忘记按同步戳区分新旧",
+        "ai_trader/trade_db.py",
+        '                        " AND entry_ts>=? AND synced_ts<?",\n',
+        '                        " AND entry_ts>=? AND ?<?",\n',
+        "★ 不按 synced_ts 区分就是「把本次刚写的行也当旧行删掉」，"
+        "同步一次清空一次，页面永远空白",
+        "tests/test_live_ledger.py",
+    ),
 ]
 
 

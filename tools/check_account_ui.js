@@ -121,9 +121,61 @@ console.log("\n[8] 性能：请求谱只在新事件时重建图例（不许每�
 has(body("drawSpectrum"), "specSig", "图例用签名短路");
 has(body("drawSpectrum"), "specLegend.textContent = \"\"", "只在签名变化时清空重建");
 
+console.log("\n[9] 现价：位置 / 来源诚实性 / 动效重启动");
+[
+  ["acct-px", "现价容器"],
+  ["acct-px-k", "现价标签"],
+  ["acct-px-v", "现价数值"],
+  ["acct-px-d", "现价增量"]
+].forEach(function (p) {
+  has(html, 'id="' + p[0] + '"', "HTML 有 " + p[0] + "（" + p[1] + "）");
+  has(js, '"' + p[0] + '"', "JS 取了 " + p[0]);
+});
+/* ★ 位置：必须在「已连接」chip 之前 —— 用户明确要求放在它左边。
+   用「两者在 HTML 里的下标」判定，不靠 CSS 顺序猜。 */
+(function () {
+  var iConn = html.indexOf('id="acct-chip-conn"');
+  var iPx = html.indexOf('id="acct-px"');
+  ok(iPx > 0 && iConn > 0 && iPx < iConn,
+     "现价在「已连接」之前（DOM 顺序 = 视觉左侧）",
+     "acct-px@" + iPx + " / acct-chip-conn@" + iConn);
+})();
+/* ★ 来源诚实性：现价只允许 mark（持仓）→ 限价单价格，
+   **不许**退回 entry / liq_price / 余额 —— 那是别的语义，冒充现价就是撒谎。 */
+(function () {
+  var b = body("currentPrice");
+  ok(/mark/.test(b), "现价优先取持仓 mark");
+  ok(/orders/.test(b), "无持仓时退回挂单价格");
+  ok(!/entry/.test(b), "现价**不许**退回 entry（成交价 ≠ 现价）");
+  ok(!/liq_price/.test(b), "现价**不许**退回强平价");
+  ok(!/balance|equity|available/.test(b), "现价**不许**退回账户金额字段");
+})();
+has(body("refreshPrice"), "cur.src === \"order\"",
+    "无持仓时标签改成「挂单价」（标注来源，不冒充现价）");
+/* ★ 动效：同一帧内连续两次变化必须都能重启动画 → 必须有强制 reflow。
+   去掉它的话浏览器会合并 class 变化，第二次跳动不闪（看起来像卡住了）。 */
+has(body("refreshPrice"), "void el.offsetWidth",
+    "挂 px-tick 前强制 reflow（否则连续两次变化只闪一次）");
+has(body("refreshPrice"), "px-tick", "变化时挂 px-tick 触发动画");
+has(body("refreshPrice"), "className = cls", "价格不变时清掉上色（不许残留涨跌色）");
+has(css, "@keyframes acctPxPop", "有数字弹出动画");
+has(css, "@keyframes acctPxSweep", "有扫光动画");
+has(css, "@keyframes acctPxRing", "有光环扩散动画");
+has(css, ".px-up", "涨用青色");
+has(css, ".px-down", "跌用琥珀色");
+/* ★ 可读性：价格数字必须比正文大得多、且等宽（跳动时不抖）。 */
+has(css, "#acct-status .acct-px .px-v", "现价数值有独立样式");
+has(css, "font-variant-numeric: tabular-nums", "现价等宽数字（跳动不抖）");
+ok(/px-v\s*\{[^}]*font-size:\s*3[0-9]px/.test(css),
+   "现价字号 ≥30px（用户要求：字号大一些）");
+/* ★ 底衬：画布上的价格标记必须有底板，否则压在高频流场上读不清。 */
+has(body("txtPlate").length ? js : js, "function txtPlate", "有带底衬的文字绘制助手");
+ok(/txtPlate\(ctx,\s*"☠ "/.test(js), "强平价标记用了底衬");
+ok(/txtPlate\(ctx,\s*fx\(num\(p\.entry/.test(js), "entry→mark 标记用了底衬");
+
 console.log("\n" + "-".repeat(78));
 if (bad) {
   console.log("❌ " + bad + " 项不成立");
   process.exit(1);
 }
-console.log("✅ 全部成立（" + 8 + " 组）");
+console.log("✅ 全部成立（" + 9 + " 组）");

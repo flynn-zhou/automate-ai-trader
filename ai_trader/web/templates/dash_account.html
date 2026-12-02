@@ -88,6 +88,14 @@
   </div>
 
   <div id="acct-status">
+    {# 现价：放在「已连接」左边，字号最大。★ 它的来源只有一个 ——
+       持仓的 mark price；没有持仓时退回最近一张限价单的价格并**标注来源**，
+       两者都没有就显示 "—"。绝不用别的数冒充现价。 #}
+    <span id="acct-px" class="acct-px" title="现价：优先取持仓标记价 mark，其次取挂单价格">
+      <span class="px-k" id="acct-px-k">现价</span>
+      <span class="px-v" id="acct-px-v">--</span>
+      <span class="px-d" id="acct-px-d"></span>
+    </span>
     <span class="chip2" id="acct-chip-conn">连接中</span>
     <span class="chip2" id="acct-chip-stale">stale --</span>
     <span class="chip2 acct-hide" id="acct-chip-stream">推流降级</span>

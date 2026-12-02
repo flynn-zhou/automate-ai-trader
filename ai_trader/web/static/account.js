@@ -72,6 +72,10 @@
     upnl: $("acct-upnl"), orders: $("acct-orders"), positions: $("acct-positions"),
     protect: $("acct-protect")
   };
+  /* 现价区块（在「已连接」左边，字号最大的一处数字）。
+     PX 记住上一次的价格/方向，用来判定涨跌与是否重启动画。 */
+  var pxEl = $("acct-px"), pxK = $("acct-px-k"), pxV = $("acct-px-v"), pxD = $("acct-px-d");
+  var PX = { last: 0, src: "", lastShownAt: 0 };
   var specCv = $("acct-spectrum-canvas"), specLegend = $("acct-spectrum-legend");
   var specRate = $("acct-spectrum-rate"), noprotEl = $("acct-noprot");
 
@@ -1129,6 +1133,49 @@
     return '"JetBrains Mono","Cascadia Mono",Consolas,Menlo,monospace';
   }
 
+  /* 带底衬的文字 —— 画布上的数字直接压在高频流场背景上根本读不清
+     （用户反馈「连价格标记都看不清」）。做法：先铺一块半透明深色圆角底，
+     再写亮色文字。★ 底衬不参与 hover / 命中测试，纯粹是给眼睛用的。 */
+  function txtPlate(ctx, text, x, y, color, size, opt) {
+    var o = opt || {};
+    var fs = size || 12.5;
+    ctx.save();
+    ctx.font = (o.bold === false ? "" : "700 ") + fs + "px " + monoFont();
+    var w = ctx.measureText(text).width;
+    var pad = 5, h = fs + 7;
+    var bx = o.align === "center" ? x - w / 2 : x;
+    var by = o.baseline === "middle" ? y - h / 2 : y - fs;
+    ctx.globalAlpha = (o.alpha === undefined ? 0.86 : o.alpha);
+    ctx.fillStyle = "#050a10";
+    var r = 3;
+    ctx.beginPath();
+    ctx.moveTo(bx - pad + r, by);
+    ctx.lineTo(bx + w + pad - r, by);
+    ctx.quadraticCurveTo(bx + w + pad, by, bx + w + pad, by + r);
+    ctx.lineTo(bx + w + pad, by + h - r);
+    ctx.quadraticCurveTo(bx + w + pad, by + h, bx + w + pad - r, by + h);
+    ctx.lineTo(bx - pad + r, by + h);
+    ctx.quadraticCurveTo(bx - pad, by + h, bx - pad, by + h - r);
+    ctx.lineTo(bx - pad, by + r);
+    ctx.quadraticCurveTo(bx - pad, by, bx - pad + r, by);
+    ctx.closePath();
+    ctx.fill();
+    if (o.border) {
+      ctx.strokeStyle = o.border;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = color || "#e4eefa";
+    ctx.textAlign = o.align === "center" ? "center" : "left";
+    ctx.textBaseline = o.baseline === "middle" ? "middle" : "alphabetic";
+    ctx.fillText(text, o.align === "center" ? x : bx + pad - 3,
+                 o.baseline === "middle" ? y : y - 4);
+    ctx.restore();
+    ctx.textAlign = "start";
+    ctx.textBaseline = "alphabetic";
+  }
+
 
   /* ==================================================== 7b. 持仓 / 保护 / 请求谱
      ------------------------------------------------------------------ 为什么有这块
@@ -1351,21 +1398,18 @@
         ctx.stroke();
         ctx.globalAlpha = 0.85;
         ctx.fillStyle = danger ? "#ff2d55" : "#f0b429";
-        ctx.font = "10px " + monoFont();
-        ctx.textAlign = "left";
-        ctx.fillText("☠ " + fx(num(p.liq_price, 0)), lx + 6, ly - 4);
+        /* ★ 价格标记必须有底衬 + 更大字号：原来 10px 压在流场上读不清。 */
+        txtPlate(ctx, "☠ " + fx(num(p.liq_price, 0)), lx + 7, ly - 5,
+                 danger ? "#ff6072" : "#f5bd3c", 12.5, { border: danger ? "#6d2830" : "#6b5624" });
       }
 
       /* 文字：entry → mark 与 uPnL（精确值，不许插值） */
       ctx.globalAlpha = 0.95;
-      ctx.font = "10px " + monoFont();
-      ctx.textAlign = "left";
-      ctx.fillStyle = col;
-      ctx.fillText(fx(num(p.entry, 0)) + " → " + fx(num(p.mark, 0)),
-                   x1 + 10, y1 - 3);
-      ctx.fillStyle = g.upnl >= 0 ? "#3ddc84" : "#ff4d6a";
-      ctx.fillText((g.upnl >= 0 ? "+" : "") + fx(g.upnl) + " U",
-                   x1 + 10, y1 + 10);
+      txtPlate(ctx, fx(num(p.entry, 0)) + " → " + fx(num(p.mark, 0)),
+               x1 + 10, y1 - 5, col, 12.5, {});
+      txtPlate(ctx, (g.upnl >= 0 ? "+" : "") + fx(g.upnl) + " U",
+               x1 + 10, y1 + 19, g.upnl >= 0 ? "#3ddc84" : "#ff4d6a", 12.5,
+               { border: g.upnl >= 0 ? "#1d5a3f" : "#6d2830" });
 
       if (!HIT.pos) HIT.pos = [];
       HIT.pos.push({ x: x1, y: y1, pos: p });
@@ -1644,6 +1688,87 @@
     el.className = cls + (tone ? " " + tone : "");
   }
 
+
+  /* ---------------- 现价（大号 + 跳动动效） ----------------
+     ★ 来源优先级：持仓 mark > 限价单 price > 无。
+       三者语义不同，所以标签会变（"现价" / "挂单价"），不给用户假货。
+     ★ 为什么不在 tick 里直接改 DOM：报价频率远高于屏幕刷新。
+       这里只记录最新值，由 refreshHud（跟随 rAF 的 hudDirty 节流）落地。 */
+  function currentPrice() {
+    var sn = S.snap || emptySnap();
+    var ps = sn.positions || [], i;
+    for (i = 0; i < ps.length; i++) {
+      var m = num(ps[i].mark, 0);
+      if (m > 0) return { px: m, src: "mark", sym: String(ps[i].symbol || "") };
+    }
+    var os = sn.orders || [];
+    for (i = 0; i < os.length; i++) {
+      var q = num(os[i].price, 0);
+      if (q > 0) return { px: q, src: "order", sym: String(os[i].symbol || "") };
+    }
+    return { px: 0, src: "", sym: "" };
+  }
+
+  function refreshPrice() {
+    if (!pxEl) return;
+    var cur = currentPrice();
+    var el = pxEl;
+    if (!cur.px) {
+      /* 无行情：清掉动效与颜色，避免残留上一次的绿/琥珀让人误读。 */
+      if (PX.last !== 0) { PX.last = 0; }
+      setText(pxK, "现价");
+      setText(pxV, "--");
+      setText(pxD, "");
+      el.className = "acct-px";
+      el.title = "现价：当前没有任何持仓或挂单，拿不到标记价";
+      return;
+    }
+    var prev = PX.last;
+    var dir = 0;
+    if (prev > 0 && cur.px !== prev) dir = cur.px > prev ? 1 : -1;
+    PX.last = cur.px;
+
+    setText(pxK, cur.src === "order" ? "挂单价" : "现价");
+    setText(pxV, fx(cur.px, decOf(cur.px)));
+    el.title = (cur.src === "order"
+      ? "现价：无持仓，取挂单价格（" + (cur.sym || "-") + "）"
+      : "现价：持仓标记价 mark（" + (cur.sym || "-") + "）");
+
+    /* 增量：绝对点位 + 相对 bp —— 只显示「这次跳动」，不累计。 */
+    if (dir && prev > 0) {
+      var d = cur.px - prev;
+      var bp = Math.abs(d) / prev * 10000;
+      setText(pxD, (d > 0 ? "▲ +" : "▼ −") + fx(Math.abs(d), decOf(cur.px))
+              + " · " + bp.toFixed(1) + "bp");
+    } else if (!dir) {
+      setText(pxD, "");
+    }
+
+    var cls = "acct-px" + (dir > 0 ? " px-up" : (dir < 0 ? " px-down" : ""));
+    el.className = cls;
+    if (dir) {
+      /* 强制 reflow 再挂 px-tick：同一帧内连续两次变化也能重启动画
+         （去掉 class 不 reflow 的话浏览器会把两次变化合并 → 第二次不闪）。 */
+      void el.offsetWidth;
+      el.className = cls + " px-tick";
+      PX.lastShownAt = simNow;
+      /* 动画结束就摘掉 px-tick，留着会让下一次 className 覆盖失效/残留。 */
+      if (el._pxT) clearTimeout(el._pxT);
+      el._pxT = setTimeout(function () {
+        if (pxEl) pxEl.className = pxEl.className.replace(" px-tick", "");
+      }, 620);
+    }
+  }
+
+  /* 按数量级选小数位：BTC 2 位够，DOGE 要 5 位 —— 写死 2 位会把小额币显示成同一个数。 */
+  function decOf(v) {
+    v = Math.abs(num(v, 0));
+    if (v >= 1000) return 1;
+    if (v >= 10) return 2;
+    if (v >= 1) return 4;
+    return 5;
+  }
+
   function refreshHud() {
     var sn = S.snap;
     var has = S.hasSnap;
@@ -1666,6 +1791,8 @@
     } else {
       setText(hud.protect, "✓ 全保护"); setTone(hud.protect, "up");
     }
+
+    refreshPrice();
 
     if (elChips.conn) {
       var cn = S.conn + (S.disabled ? "（账户模块未启用）" : "");

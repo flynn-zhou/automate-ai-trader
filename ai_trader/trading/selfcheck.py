@@ -323,8 +323,13 @@ async def fire_once(engine: Any, b15, cfg: Any, b5=None) -> Dict[str, Any]:
         return {"fired": False, "reason": reason, "thesis_id": tid}
 
     from . import pending_thesis_store as _PTS
+    # ★ CURSOR-1（2026-12-02）：`next_index` 是「下一根要判的」，所以
+    #   「已判过的最后一根」是 `idx - 1`（idx = 最后一根）。这里写的是
+    #   绝对时间戳，不是下标 —— 自检单可能活好几轮，缓冲一滚下标就错位。
+    _prev_ts = int(getattr(bars[idx - 1], "ts", 0) or 0) if idx > 0 else 0
     engine.pending.add_if_new(_PTS.row_of(
-        th, state=T.ARMED, next_index=idx, armed_at_bar=idx,
+        th, state=T.ARMED, next_index=idx, next_bar_ts=_prev_ts,
+        armed_at_bar=idx,
         armed_ref_close=price, bar_ts=bar_ts, note="selfcheck"))
 
     detail = ("%s %s %.2f（止损 %.2f 距离 %.3f%% / 止盈 %.2f）"
@@ -410,6 +415,11 @@ def _mark_cancelled(engine: Any, row: Dict[str, Any], closed_ok: bool) -> None:
         #   行一旦被任何未来逻辑复活，锚点也已经没了。
         engine.pending.upsert_thesis(_PTS.row_of(
             th, state=state, next_index=int(prog.get("next_index") or 0),
+            # ★ CURSOR-1（2026-12-02）：游标时间戳同样必须原样带过去。
+            #   上面那条「没传 = 写成 0」的规矩对它一字不差 ——
+            #   少传这一格，自检单一落终态就会把自己的游标抹成「不知道判到哪」，
+            #   下轮退回按计划时间戳重扫（正是这次要治的病）。
+            next_bar_ts=int(prog.get("next_bar_ts") or 0),
             armed_at_bar=prog.get("armed_at_bar"),
             armed_at_sub_ts=row.get("armed_at_sub_ts"),
             armed_bar_ts=row.get("armed_bar_ts"),

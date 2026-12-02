@@ -117,6 +117,11 @@ _ENGINE_METHODS = ("_is_adopted", "_pending_place", "_pending_close",
                    # SIG-PARAMS（2026-11-25）：游标锚点与旧行参数修复。
                    # `_step_pending` 现在每条预期都要调这两个才能跑完。
                    "_pending_plan_ts", "_pending_repair_params",
+                   # CURSOR-1（2026-12-02）：游标不再存滚动缓冲下标，
+                   # 改成「已判过那根的绝对时间戳」。这两个是生产真实现，
+                   # 桩上不绑就会 AttributeError（那是"桩缺方法"，不是产品缺陷，
+                   # 所以绑真实现，而不是在桩上写个空壳掩盖过去）。
+                   "_resolve_pending_cursor", "_pending_cursor_ts",
                    # 2026-11-25 晚：策略仓地板单 + 飞书推送接进平仓/拒单路径。
                    # `_pending_close` / `_close` 现在还要调这三个（桩上没有
                    # 它们会 AttributeError —— 那是"桩缺方法"，不是产品缺陷，

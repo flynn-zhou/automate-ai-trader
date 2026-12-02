@@ -5704,6 +5704,106 @@ class DecisionEngine:
             return len(arr)
         return max(0, i)
 
+    @staticmethod
+    def _resolve_pending_cursor(b15, prog, plan_ts):
+        """把「库里存的游标」翻译成「本轮从第几根开始判」。
+
+        这是 `next_index` 语义的**唯一**出口 —— 抽成具名函数是为了能被
+        单独测（`tests/test_pending_cursor_ts.py`）。本仓库为「只改纯函数、
+        不在生产调用点接线」吃过两次亏（`is_ours`、`since_ts`），
+        而「写了具名函数但生产还在跑内联副本」是同一个病的另一种形态。
+
+        ★★ CURSOR-1（2026-12-02）：`next_index` 记的是「在**当时那个**
+           15m 缓冲里的第几根」，而 `b15` 是 `deque(maxlen=400)` ——
+           每来一根新 K 整体左移，同一个事实的下标就小一格。**下标不是身份。**
+
+           生产实证（12-02 同一条计划，每 5 分钟一轮）：
+
+               08:05 真实起点 399    08:10 真实起点 396    09:00 真实起点 395
+
+           而每轮落库的都是 400（= 缓冲长度）。写入方当它是「已经判到末尾」
+           的合法终态，读取方当它是「哨兵泄漏」的脏数据清回 0 重扫 ——
+           两块补丁互相打，于是每 5 分钟一条 WARNING，然后从计划那根重扫。
+
+           危害不只是噪声：漂移期间**中间那几根从来没被走到**
+           （399→395 之间跳过了 3 根），而本模块开篇的不变量就是
+           「跳过一根比重复一根危险得多」。
+
+           同表的 `armed_at_bar` 早已因完全相同的理由改成时间戳
+           （`armed_at_sub_ts` / `armed_bar_ts`），游标是漏项。
+
+        返回字典：
+          · ``next_index``    本轮从第几根开始判
+          · ``persist_next``  落库时要写的下标；None = 用状态机返回的 newp
+          · ``persist_bar_ts`` 落库时要写的「已判过那根」时间戳；
+                              None = 由 `next_index` 反推
+          · ``healed``        是否走了老口径自愈（要打 WARNING）
+          · ``lost_ts``       >0 表示已判过那根掉出缓冲（要打 ERROR + 风险事件）
+          · ``stale_index`` / ``buffer_len`` / ``buffer_oldest`` 只给日志用
+        """
+        ni = int(prog.get("next_index") or 0)
+        nb = len(b15)
+        last_done_ts = int(prog.get("next_bar_ts") or 0)
+        out = {"next_index": ni, "persist_next": None, "persist_bar_ts": None,
+               "healed": False, "lost_ts": 0, "stale_index": ni,
+               "buffer_len": nb, "buffer_oldest": 0}
+        if last_done_ts > 0:
+            # ---- 新口径：时间戳是身份，下标每次现算 ----
+            arr_ts = [int(getattr(b, "ts", 0) or 0) for b in b15]
+            out["buffer_oldest"] = arr_ts[0] if arr_ts else 0
+            # 严格大于：已判过那一根本身不能重判。重判虽然动作幂等，
+            # 但「已判过」会被算成「还没判」，语义就反了。
+            ni = bisect.bisect_right(arr_ts, last_done_ts)
+            if ni == 0 and nb > 0:
+                # 已判过那根已经掉出缓冲（进程停机超过 400×15m≈4 天）。
+                # 中间那些 K 从没被判过，而它们已经不在了 ——
+                # 既不重放（11-24：拿 4 天前的结论平今天的真实持仓），
+                # 也不假装判过（那就是静默跳根）。
+                out["lost_ts"] = last_done_ts
+                ni = nb
+                out["persist_bar_ts"] = last_done_ts
+            out["next_index"] = ni
+            return out
+        if ni and ni >= nb and nb > 0:
+            # ---- 老口径自愈（只对 next_bar_ts==0 的老行）----
+            # 游标停在缓冲末尾：只有在「重算能拿到合法下标」时才清 ——
+            # 拿不到就说明计划那根还没进来，保持不动是对的。
+            re_ = DecisionEngine._pending_start_index(b15, plan_ts)
+            if re_ < nb:
+                out["healed"] = True
+                ni = 0
+        if not ni:
+            start = DecisionEngine._pending_start_index(b15, plan_ts)
+            if start >= nb:
+                # ★ 计划那根比缓冲里所有 K 都新 → 本轮不推进。
+                #   但**必须照常走完一轮**（决策连续性：被压制/被闸门拦下的
+                #   计划也要逐条留痕），所以让 step 空转（start=len），
+                #   并把游标锁回 0 落库 —— 落 len 的话下一轮不重算，
+                #   就固化成永久冻结。
+                out["persist_next"] = 0
+                start = nb
+            ni = start
+        out["next_index"] = ni
+        return out
+
+    @staticmethod
+    def _pending_cursor_ts(b15, next_index, persist_bar_ts=None):
+        """落库时该写的「已判过那根」时间戳。
+
+        `next_index` 是**下一根要判的**，所以已判过的最后一根是
+        `b15[next_index - 1]`。差一就是**跳过一根** ——
+        本模块开篇写着「跳过一根比重复一根危险得多」，所以这一格必须精确。
+
+        `next_index == 0`（一根都没判过，或计划那根还没进缓冲）→ 写 0
+        =「不知道判到哪了」，下一轮退回按计划时间戳定位。这不是丢信息：
+        那两种情况本来就该从计划那根重新算。
+        """
+        if persist_bar_ts is not None:
+            return int(persist_bar_ts)
+        if 0 < int(next_index) <= len(b15):
+            return int(getattr(b15[int(next_index) - 1], "ts", 0) or 0)
+        return 0
+
     def _pending_plan_ts(self, row) -> int:
         """这条预期**最初那根计划 K** 的时间戳（稳定锚点）。
 
@@ -6230,35 +6330,69 @@ class DecisionEngine:
                 #   修法两件：
                 #     1. 哨兵值不再落库（否则 0 与非 0 的语义就混了）；
                 #     2. 已经落库的哨兵（下一句的重算能算进缓冲了）清回 0 重算。
-                _ni = int(prog.get("next_index") or 0)
-                _nb = len(b15)
+                #
+                # ★★★ CURSOR-1（2026-12-02）：上面那两件是**治标**。
+                #
+                #   真正的根在于「游标记的是第几根」，而第几根是会变的 ——
+                #   `b15` 是 `deque(maxlen=400)`，每来一根新 K 整体左移，
+                #   同一个事实（计划那根）的下标就小一格。生产实证（12-02
+                #   同一条计划，每 5 分钟一轮）：
+                #
+                #       08:05 真实起点 399    08:10 真实起点 396
+                #       08:15 真实起点 395 ……
+                #
+                #   而每轮落库的都是 400（= 缓冲长度）：写入方当它是「已经
+                #   判到末尾」的合法终态，读取方当它是「哨兵泄漏」的脏数据
+                #   清回 0 重扫 —— 两块补丁互相打，于是每 5 分钟一条
+                #   WARNING，然后从计划那根重扫一遍。
+                #
+                #   危害不只是噪声：漂移期间**中间那几根从来没被走到**
+                #   （399→395 之间跳过了 3 根），而本模块开篇的不变量就是
+                #   「跳过一根比重复一根危险得多」。
+                #
+                #   同表的 `armed_at_bar` 早已因为完全相同的理由改成时间戳
+                #   （`armed_at_sub_ts` / `armed_bar_ts`），游标是漏项。
+                #
+                #   ★ 现在的读法（见 `_resolve_pending_cursor`）：
+                #     · `next_bar_ts > 0`（新行）→ 用 `bisect_right` 现算
+                #       「第一根严格晚于已判过那根」的下标。这是**唯一**
+                #       语义，不再有「哨兵」这回事：判到末尾时算出来的
+                #       下标就等于 `len(b15)`，那是**合法**的「本轮没新 K」。
+                #     · `next_bar_ts == 0`（老行）→ 退回按计划时间戳定位 +
+                #       上面那套自愈。老行第一次步进就会写上真实时间戳，
+                #       自然迁移。
+                _cur = self._resolve_pending_cursor(b15, prog, _plan_ts)
+                _ni = _cur["next_index"]
                 #: 落库时要写的游标。None = 用状态机返回的 newp；
                 #: 数字 = 「计划那根还没进缓冲」，本轮空转且**不许前移游标**。
-                _persist_next = None
-                if _ni and _ni >= _nb and _nb > 0:
-                    # 游标停在缓冲末尾：只有在「重算能拿到合法下标」时才清 —
-                    # 拿不到就说明计划那根还没进来，保持不动是对的。
-                    _re = self._pending_start_index(b15, _plan_ts)
-                    if _re < _nb:
-                        logger.warning(
-                            "[挂单] %s 游标卡在 %d（=缓冲长度 %d），哨兵值被误落库 → "
-                            "清回重算（真实起点 %d）", tid, _ni, _nb, _re)
-                        _ni = 0
-                        prog = dict(prog)
-                        prog["next_index"] = 0
-                if not _ni:
-                    prog = dict(prog)
-                    _start = self._pending_start_index(b15, _plan_ts)
-                    if _start >= _nb:
-                        # ★ 计划那根比缓冲里所有 K 都新 → 本轮不推进。
-                        #   但**必须照常走完一轮**（决策连续性：被压制/被闸门
-                        #   拦下的计划也要逐条留痕），所以让 step 空转
-                        #   （start=len），并把游标锁回 0 落库 ——
-                        #   落 len 的话下一轮 `if not next_index` 不重算，
-                        #   就固化成上面那个永久冻结。
-                        _persist_next = 0
-                        _start = _nb
-                    prog["next_index"] = _start
+                _persist_next = _cur["persist_next"]
+                #: 落库时要写的「已判过那根」时间戳。None = 由 `_next_index` 反推。
+                _persist_bar_ts = _cur["persist_bar_ts"]
+                if _cur["lost_ts"] > 0:
+                    # 已判过那根已经掉出缓冲（进程停机超过 400×15m≈4 天）。
+                    # 中间那些 K **从没被判过**，而它们已经不在了 ——
+                    # 既不能重放（11-24：拿 4 天前的结论平今天的真实持仓），
+                    # 也不能假装判过（那就是静默跳根）。本轮空转 + 留痕。
+                    logger.error(
+                        "[挂单] %s 的游标时间戳 %d 早于行情缓冲最早一根 %d"
+                        "→ 中间有 K 从未被判过，拒绝从历史重放，本轮跳过该 thesis",
+                        tid, _cur["lost_ts"], _cur["buffer_oldest"])
+                    try:
+                        self.db.log_risk(
+                            "pending_cursor_lost",
+                            ("%s: next_bar_ts=%d 早于缓冲最早 %d，"
+                             "中间有 K 从未被判过" %
+                             (tid, _cur["lost_ts"],
+                              _cur["buffer_oldest"]))[:300])
+                    except Exception:                   # noqa: BLE001
+                        pass
+                if _cur["healed"]:
+                    logger.warning(
+                        "[挂单] %s 游标卡在 %d（=缓冲长度 %d），哨兵值被误落库 → "
+                        "清回重算（真实起点 %d）", tid, _cur["stale_index"],
+                        _cur["buffer_len"], _cur["next_index"])
+                prog = dict(prog)
+                prog["next_index"] = _ni
                 if _force_start is not None:
                     # 重定价：从当下这一根开始，绝不回放计划那根之后的历史。
                     prog = dict(prog)
@@ -6678,9 +6812,14 @@ class DecisionEngine:
 
             _next_index = newp["next_index"] if _persist_next is None \
                 else int(_persist_next)
+            # ★ CURSOR-1（2026-12-02）：游标时间戳 = 「已判过的最后一根」。
+            #   口径见 `_pending_cursor_ts` 的 docstring（差一 = 跳过一根）。
+            _next_bar_ts = self._pending_cursor_ts(
+                b15, _next_index, _persist_bar_ts)
             try:
                 self.pending.upsert_thesis(_PTS.row_of(
                     th, state=_p_state, next_index=_next_index,
+                    next_bar_ts=_next_bar_ts,
                     armed_at_bar=_p_armed,
                     armed_at_sub_ts=_p_armed_sub,
                     armed_bar_ts=_p_armed_ts,

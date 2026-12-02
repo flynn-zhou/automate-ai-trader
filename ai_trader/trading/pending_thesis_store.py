@@ -93,6 +93,27 @@ CREATE TABLE IF NOT EXISTS pending_theses (
     --   状态机自己「亲眼看到成交」那条路径是**精确**的（`res.fill_bar_ts`），
     --   落库之后重启也还在，引擎的推断降级成兜底。
     fill_bar_ts    INTEGER NOT NULL DEFAULT 0,
+    -- 状态机游标的**绝对时间戳**：「已判过的最后一根」的 open_time。
+    --
+    -- ★★★ 2026-12-02 补（CURSOR-1）：`next_index` 是**滚动缓冲里的下标**，
+    --   而缓冲是 `deque(maxlen=400)` —— 每来一根新 K 整体左移，
+    --   同一根 K 的下标就小一格。下标不是身份，时间戳才是。
+    --
+    --   生产实证（12-02 同一条计划，每 5 分钟一轮）：
+    --     08:05  真实起点 399      08:10  真实起点 396      09:00  真实起点 395
+    --   而每轮落库的都是 `next_index=400`（= 缓冲长度）。于是：
+    --     · 写入方认为 400 是「缓冲内的都判完了」（合法终态）；
+    --     · 读取方认为 >= len 是「哨兵值泄漏」（脏数据，清回 0 重算）；
+    --   两块补丁互相打 —— 每 5 分钟 WARNING 一次，然后从计划那根重扫。
+    --   漂移期间中间那几根**从来没被走到**（静默跳根），而
+    --   `pending_thesis_store` 自己开篇就写着「跳过一根比重复一根危险得多」。
+    --
+    --   同一张表里的 `armed_at_bar` 早已因为同样的理由改成时间戳
+    --   （`armed_at_sub_ts` / `armed_bar_ts`，见上面两段），游标是漏项。
+    --
+    --   0 表示「不知道判到哪了」（老行）—— 由引擎退回按计划时间戳定位，
+    --   老行第一次步进就会写上真实值，自然迁移。
+    next_bar_ts    INTEGER NOT NULL DEFAULT 0,
     -- 成交与出场的事实（引擎侧写，状态机侧只读）
     filled_ts       INTEGER NOT NULL DEFAULT 0,
     filled_price    REAL NOT NULL DEFAULT 0,
@@ -187,6 +208,20 @@ class PendingThesisStore:
                 "ALTER TABLE pending_theses"
                 " ADD COLUMN fill_bar_ts INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
+        # ★ CURSOR-1（2026-12-02）：游标的绝对时间戳。
+        #   与上面三列同款，SCHEMA 改了但老库不会自动长列。
+        #
+        #   ★ 这里**不回填**：`next_index` 是一个滚动缓冲里的下标，
+        #     光有它、没有「当时缓冲的第 0 根是哪一根」，就推不出它对应的
+        #     时间戳 —— 任何反推都是猜（拿当前缓冲去套历史下标，
+        #     正好会把「已经判过的」错算成「还没判到的」，也就是跳根）。
+        #     老行保持 0，由引擎退回按计划时间戳定位；它们第一次步进时
+        #     就会写上真实值，自然迁移。
+        if "next_bar_ts" not in have:
+            self._conn.execute(
+                "ALTER TABLE pending_theses"
+                " ADD COLUMN next_bar_ts INTEGER NOT NULL DEFAULT 0")
+            self._conn.commit()
         self.backfill_armed_bar_ts()
 
     def backfill_armed_bar_ts(self) -> int:
@@ -249,7 +284,8 @@ class PendingThesisStore:
         cols = ", ".join(FIELDS)
         marks = ", ".join("?" for _ in FIELDS)
         sets = ", ".join("%s=excluded.%s" % (f, f) for f in FIELDS)
-        extra = ("state", "next_index", "armed_at_bar", "armed_at_sub_ts",
+        extra = ("state", "next_index", "next_bar_ts", "armed_at_bar",
+                 "armed_at_sub_ts",
                  "armed_bar_ts", "fill_bar_ts",
                  "armed_ref_close", "ambiguous", "note", "updated_ts")
         cols2 = cols + ", " + ", ".join(extra)
@@ -257,6 +293,7 @@ class PendingThesisStore:
         sets2 = sets + ", " + ", ".join("%s=excluded.%s" % (f, f) for f in extra)
         vals = [row.get(f, 0) for f in FIELDS]
         vals += [row.get("state", "EXPECTED"), int(row.get("next_index", 0)),
+                 int(row.get("next_bar_ts") or 0),
                  row.get("armed_at_bar"), row.get("armed_at_sub_ts"),
                  row.get("armed_bar_ts"),
                  int(row.get("fill_bar_ts") or 0),
@@ -395,6 +432,7 @@ class PendingThesisStore:
 
 
 def row_of(thesis, *, state: str, next_index: int,
+           next_bar_ts: int = 0,
            armed_at_bar: Optional[int] = None,
            armed_at_sub_ts: Optional[int] = None,
            armed_bar_ts: Optional[int] = None,
@@ -407,6 +445,11 @@ def row_of(thesis, *, state: str, next_index: int,
     `bar_ts` 要**显式给**：`Thesis` 里没有这个字段（它属于计划，
     `run()` 只认「从第几根开始」）。默认 0 只是为了让单测好写，
     生产路径必须传计划那根的时间戳 —— 否则重启后按时间查不到它。
+
+    ★ `next_bar_ts`（2026-12-02，CURSOR-1）：**已判过的最后一根**的
+      open_time。`next_index` 仍然照写（观测/复盘用），但**不再被读回来
+      当下标押**—— 它指向的是「当时那个缓冲」的第几根，缓冲一滚就错位。
+      0 表示「不知道判到哪了」（老行），引擎会退回按计划时间戳定位。
     """
     return {
         "thesis_id": thesis.thesis_id,
@@ -419,6 +462,7 @@ def row_of(thesis, *, state: str, next_index: int,
         "surprise_pts": float(getattr(thesis, "surprise_pts", 0.0) or 0.0),
         "bar_ts": int(bar_ts or 0),
         "state": state, "next_index": int(next_index),
+        "next_bar_ts": int(next_bar_ts or 0),
         "armed_at_bar": armed_at_bar, "armed_at_sub_ts": armed_at_sub_ts,
         "armed_bar_ts": armed_bar_ts,
         "fill_bar_ts": int(fill_bar_ts or 0),
@@ -445,6 +489,11 @@ def thesis_of(row: Dict[str, Any]):
 def progress_of(row: Dict[str, Any]) -> Dict[str, Any]:
     """库里的行 → `thesis.step()` 认的 progress 字典。"""
     return {"state": row["state"], "next_index": int(row["next_index"]),
+            # ★ CURSOR-1（2026-12-02）：游标的**绝对时间戳**。
+            #   引擎用它现算下标（`bisect_right`），不再信任 `next_index` ——
+            #   那个下标指的是「当时那个滚动缓冲」的第几根，缓冲一滚就错位。
+            #   老行没有这列值时补 0，引擎退回按计划时间戳定位。
+            "next_bar_ts": int(row.get("next_bar_ts") or 0),
             "armed_at_bar": row["armed_at_bar"],
             # ★ 旧行没有这一列值时补 None：`step()` 里 None 会退回
             #   `armed_at_bar` 判据（见 thesis.step 的 elif 分支），

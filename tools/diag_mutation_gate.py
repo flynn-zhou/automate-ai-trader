@@ -1263,6 +1263,74 @@ MUTATIONS = [
         "人工仓再也接管不了",
         "tests/test_fill_explanation_window.py",
     ),
+    # ---- 2026-12-02：挂单游标改用绝对时间戳（CURSOR-1）----
+    (
+        "游标_读回来还用旧下标",
+        "ai_trader/trading/engine.py",
+        "            ni = bisect.bisect_right(arr_ts, last_done_ts)\n",
+        "            ni = int(prog.get(\"next_index\") or 0)\n",
+        "★ 生产 12-02：每轮落库 next_index=400（=缓冲长度），下一轮被判成"
+        "哨兵泄漏清回 0 重扫，中间那几根从来没被走到（静默跳根）",
+        "tests/test_pending_cursor_ts.py",
+    ),
+    (
+        "游标_边界写成了bisect_left",
+        "ai_trader/trading/engine.py",
+        "            ni = bisect.bisect_right(arr_ts, last_done_ts)\n",
+        "            ni = bisect.bisect_left(arr_ts, last_done_ts)\n",
+        "★ 用 left 会把「已判过那根」再判一遍 —— 同一根出两次动作",
+        "tests/test_pending_cursor_ts.py",
+    ),
+    (
+        "游标_落库时取了下一根而不是已判过那根",
+        "ai_trader/trading/engine.py",
+        '            return int(getattr(b15[int(next_index) - 1], "ts", 0) or 0)\n',
+        '            return int(getattr(b15[int(next_index)], "ts", 0) or 0)\n',
+        "★ 差一就是跳过一根 —— 本模块开篇写着「跳过一根比重复一根危险得多」",
+        "tests/test_pending_cursor_ts.py",
+    ),
+    (
+        "游标_掉出缓冲时从0重放",
+        "ai_trader/trading/engine.py",
+        "                out[\"lost_ts\"] = last_done_ts\n"
+        "                ni = nb\n",
+        "                out[\"lost_ts\"] = last_done_ts\n"
+        "                ni = 0\n",
+        "★ 进程停机超过 4 天后中间那些 K 已经不在缓冲里，从 0 重放 = "
+        "11-24 拿 4 天前的结论平今天的真实持仓",
+        "tests/test_pending_cursor_ts.py",
+    ),
+    (
+        "游标_判到末尾仍当哨兵自愈",
+        "ai_trader/trading/engine.py",
+        "            if ni == 0 and nb > 0:\n",
+        "            if ni >= nb and nb > 0:\n",
+        "★ 判到末尾本来是合法的「本轮没新 K」，当哨兵自愈就变成每 5 分钟"
+        "一条 WARNING + 从计划那根重扫",
+        "tests/test_pending_cursor_ts.py",
+    ),
+    (
+        "游标_补列时瞎回填",
+        "ai_trader/trading/pending_thesis_store.py",
+        '                " ADD COLUMN next_bar_ts INTEGER NOT NULL DEFAULT 0")\n',
+        '                " ADD COLUMN next_bar_ts INTEGER NOT NULL DEFAULT 0")\n'
+        '            self._conn.execute(\n'
+        '                "UPDATE pending_theses SET next_bar_ts=bar_ts")\n',
+        "★ 拿当前 bar_ts 回填 = 把「已判过的」错算成「还没判到的」，"
+        "也就是跳根；老行必须保持 0 由引擎按计划时间戳定位",
+        "tests/test_pending_cursor_ts.py",
+    ),
+    (
+        "游标_写库时没带时间戳",
+        "ai_trader/trading/pending_thesis_store.py",
+        '        vals += [row.get("state", "EXPECTED"), int(row.get("next_index", 0)),\n'
+        '                 int(row.get("next_bar_ts") or 0),\n',
+        '        vals += [row.get("state", "EXPECTED"), int(row.get("next_index", 0)),\n'
+        '                 0,\n',
+        "★ DO UPDATE 里「没传 = 写成 0」：少传这一格，游标就永远停在"
+        "「不知道判到哪」，每轮从计划那根重扫",
+        "tests/test_pending_cursor_ts.py",
+    ),
 ]
 
 

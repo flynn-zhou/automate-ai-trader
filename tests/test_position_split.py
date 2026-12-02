@@ -111,6 +111,9 @@ def _engine_stub(adopted=None, pos=None, ex=None):
                   "_adopted_stop_state", "_adopted_stop_cid",
                   "_sync_adopted_stop_order", "_cancel_adopted_stop_order",
                    "_pending_plan_ts", "_pending_repair_params",
+                  # CURSOR-1（2026-12-02）：游标改存「已判过那根的时间戳」。
+                  # 桩上绑产品真实现（不绑会 AttributeError）。
+                  "_resolve_pending_cursor", "_pending_cursor_ts",
                   # 2026-11-25 晚：成交落账/平仓现在还会推飞书、撤地板单。
                   # 桩上绑产品真实现（空壳会让"接线是否发生"测成空白）。
                   "_push", "_system_stop_state", "_cancel_system_stop_order",

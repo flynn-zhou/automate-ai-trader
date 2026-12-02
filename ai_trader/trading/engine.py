@@ -3529,6 +3529,37 @@ class DecisionEngine:
         #   「只有接管仓存在时才保护策略仓」，而没有接管仓恰恰是最常见的
         #   情形。这种"放对了顺序、放错了作用域"的错误，源码看着很合理，
         #   所以必须靠一行位置断言 + 一个行为测试钉住。
+        # ★★★ 2026-12-03：**成交确认前移到 3 秒链路**。
+        #
+        #   查实的问题：成交原本只在 5m 收盘状态机里被识别
+        #   （`_should_book_fill` → `_pending_book_fill`），而挂地板单在
+        #   这里（3 秒）。于是一笔限价单在两根 5m 之间成交后，
+        #   仓位会有**最坏约 5 分钟**没有任何交易所侧保护。
+        #   31.3 倍杠杆下走 3.2% 就归零 —— 那 5 分钟是真实敞口。
+        #
+        #   修法不是重写记账，而是把**已经存在**的 `_attribute_own_fills()`
+        #   也调到这里：它的判据全部问交易所（`query_order(client_id=)`），
+        #   与状态机的推断无关，本来就适合提前跑。原来它只挂在
+        #   5 分钟墙钟对账里（`_reconcile` 那一侧）。
+        #
+        #   ★ 节流 12 秒：`_attribute_own_fills` 每条 ARMED 预期一次 REST
+        #     查单。3 秒一次会把请求量抬到 20 次/分钟，没必要 ——
+        #     12 秒已经把最坏窗口从 300 秒压到 12 秒（降 25 倍）。
+        #   ★ 放在 `_maintain_system_protection` **之前**：同一 tick 里
+        #     刚落账，紧接着就能把地板单挂上去，窗口再少一个 3 秒。
+        try:
+            _now_s = time.time()
+            if _now_s - float(getattr(self, "_fast_fill_ts", 0.0) or 0.0) >= 12.0:
+                self._fast_fill_ts = _now_s
+                # ★ 判「没有仓」必须用 `not self.pos`，不能用 `is None` ——
+                #   `self.pos` 的空态是 `{}` 或 None 两种都存在（见
+                #   `_maintain_system_protection` 里的 `if not pos:`）。
+                #   写 `is None` 会在空字典时静默跳过，等于这条链路没接上。
+                if self._is_pending() and not self.pos:
+                    await self._attribute_own_fills()
+        except Exception as e:                           # noqa: BLE001
+            logger.error("[挂单] 3 秒链路成交确认失败（下一 tick 重试）：%s", e)
+
         try:
             await self._maintain_system_protection(price)
         except Exception as e:                           # noqa: BLE001
@@ -7087,6 +7118,13 @@ class DecisionEngine:
         """把「我方挂单已成交但还没落账」的量落成策略仓，返回落账条数。
 
         OWN-1 的执行体。调用于 `_reconcile_positions()` 判人工仓接管**之前**。
+
+        ★★ 2026-12-03：本函数现在有**两个**调用方 ——
+           · 5 分钟墙钟对账（原调用方，逻辑不变）
+           · `_step` 的 3 秒链路（新增，节流 12 秒）
+           后者是为了把「成交 → 挂地板单」的窗口从 5 分钟压到 12 秒。
+           ★ 因此本函数必须保持**幂等**：`self.pos` 已含该预期时直接跳过
+             （见下面的 `_thesis_in_pos` 判据），重复调用不能重复记账。
 
         为什么要单独一次遍历而不是复用状态机的判断：
           状态机判成交的依据是 5m 收盘，而对账是按 5 分钟墙钟跑的。

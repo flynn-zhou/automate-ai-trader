@@ -4,8 +4,8 @@
  *   · signal    → 哪条策略产生的这个决策（策略塔的分组键）
  *   · action    → 决策结果（pending / pending_blocked / skip ...）
  *   · reason    → 人话解释（总线上的文字）
- *   · gate_json → 被哪道闸拦下（总线的红点 + 拒绝原因）
- *   · risk_json → 定仓过程（演算面板的**唯一**数据源）
+ *   · gates     → 被哪道闸拦下（总线的红点 + 拒绝原因）
+ *   · risk      → 定仓过程（演算面板的**唯一**数据源）
  *
  * ★ 三条纪律（写在这里是为了让以后改的人先看到）：
  *   1. 前端**不重算**任何定仓数字。`risk_json` 里有什么就画什么，
@@ -64,10 +64,17 @@
     var now = Date.now();
     var buckets = {};
     rows.forEach(function (r) {
-      var sig = String(r.signal || "");
-      if (!sig) return;
+      // ★★ 分组键必须是 `signal + reason`，不能只看 `signal`：
+      //
+      //   实测 200 行里 `signal` 有 75 行是 `pending` / `pending_adopted`
+      //   这类**动作名**，只有 2 行是真形态名。形态名实际写在 `reason` 里
+      //   （"下跌三引线假突破限价单|up|1796205900000|59598.0000：ARMED → …"）。
+      //
+      //   只看 signal 的后果：8 条通道**全部显示空转**，而系统明明在处理
+      //   三引线 —— 那比没有塔更坏，它会让人误判策略全死了。
+      var text = String(r.signal || "") + " " + String(r.reason || "");
       CHANNELS.forEach(function (c) {
-        if (sig.indexOf(c.match) >= 0) {
+        if (text.indexOf(c.match) >= 0) {
           (buckets[c.key] = buckets[c.key] || []).push(r);
         }
       });
@@ -148,16 +155,26 @@
 
       var k = document.createElement("span");
       k.className = "fb-k";
-      k.textContent = String(r.signal || a || "--");
+      // 优先显示形态名（在 reason 里），没有就退回 signal / action
+      var kn = String(r.signal || "");
+      if (!kn || kn === "pending" || kn === "pending_adopted"
+          || kn.indexOf("pending") === 0) {
+        var mt = String(r.reason || "").match(/^([^|：:]{2,24})/);
+        kn = (mt && mt[1]) || kn || a || "--";
+      }
+      k.textContent = kn;
+      k.title = String(r.signal || "") + " / " + String(r.reason || "");
       item.appendChild(k);
 
       var x = document.createElement("span");
       x.className = "fb-x";
       var why = "";
       // 被拦时把闸门名和原因摊开 —— 「被谁拦」比「被拦了」有用得多
-      if (r.gate_json) {
+      // ★ `/api/trade/decisions` 把 `gate_json` 列重命名成 `gates`
+      //   （`trade_db.recent_decisions` 的出口契约），不是原名。
+      if (r.gates) {
         try {
-          var gs = typeof r.gate_json === "string" ? JSON.parse(r.gate_json) : r.gate_json;
+          var gs = typeof r.gates === "string" ? JSON.parse(r.gates) : r.gates;
           (gs || []).forEach(function (g) {
             if (g && g.ok === false) why += "【" + (g.gate || "闸") + "】" + (g.detail || "");
           });
@@ -178,9 +195,12 @@
     host.innerHTML = "";
     var items = [];
     rows.forEach(function (r) {
-      if (!r.risk_json) return;
+      // ★ 同上：接口出口叫 `risk`（`trade_db.recent_decisions` 的重命名），
+      //   不是数据库列名 `risk_json`。读错键的后果是这块**永远空**，
+      //   而且看上去像「没有数据」—— 那种静默失效最难发现。
+      if (!r.risk) return;
       try {
-        var o = typeof r.risk_json === "string" ? JSON.parse(r.risk_json) : r.risk_json;
+        var o = typeof r.risk === "string" ? JSON.parse(r.risk) : r.risk;
         (o.items || []).forEach(function (it) {
           if (it && it.stop_pct !== undefined) {
             it._ts = r.ts;

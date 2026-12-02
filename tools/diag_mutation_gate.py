@@ -235,8 +235,9 @@ MUTATIONS = [
     (
         "归属_成交归因不注入账本_退回只看前缀",
         "ai_trader/trading/engine.py",
-        "        return classify_delta(fills, delta, is_ours=self._is_ours)\n",
-        "        return classify_delta(fills, delta)\n",
+        "        return classify_delta(fills, delta, is_ours=self._is_ours,\n"
+        "                              since_ts=floor)\n",
+        "        return classify_delta(fills, delta, since_ts=floor)\n",
         "对账硬停的归因退回「看名字」—— 网关给我们的单起了别的名字时，"
         "真漏账会被判成人工单而不硬停（敞口还在，没人知道）",
         "tests/test_account_single_source.py",
@@ -1204,6 +1205,63 @@ MUTATIONS = [
         "★ 不按 synced_ts 区分就是「把本次刚写的行也当旧行删掉」，"
         "同步一次清空一次，页面永远空白",
         "tests/test_live_ledger.py",
+    ),
+    # ---- 2026-12-02：解释差额的成交必须晚于本地账最后一笔记账（ATTR-1）----
+    (
+        "归因_不看成交时间",
+        "ai_trader/trading/engine.py",
+        '        if _floor > 0:\n'
+        '            try:\n'
+        '                if int(f.get("ts") or 0) <= _floor:\n'
+        '                    continue\n',
+        '        if False:\n'
+        '            try:\n'
+        '                if int(f.get("ts") or 0) <= _floor:\n'
+        '                    continue\n',
+        "★ 生产 12-02：仓建于 06:37，却用前一天 22:41/23:07 的成交解释差额，"
+        "同一笔还被用了两次；每「解释」成功一次就凭空多出一笔 lot —— "
+        "这正是「本地账 0.080 vs 交易所 0.050」与「4 笔持仓中」的共同根",
+        "tests/test_fill_explanation_window.py",
+    ),
+    (
+        "归因_界写成了严格小于",
+        "ai_trader/trading/engine.py",
+        '                if int(f.get("ts") or 0) <= _floor:\n',
+        '                if int(f.get("ts") or 0) < _floor:\n',
+        "★ 边界上那一笔恰好是「本地账最后一笔记账」自己，它已经入过账了，"
+        "再拿它解释一次就是重复记账",
+        "tests/test_fill_explanation_window.py",
+    ),
+    (
+        "归因_对账没把界传下去",
+        "ai_trader/trading/engine.py",
+        "        return classify_delta(fills, delta, is_ours=self._is_ours,\n"
+        "                              since_ts=floor)\n",
+        "        return classify_delta(fills, delta, is_ours=self._is_ours)\n",
+        "★ 只改纯函数、不在生产调用点接线，修复就只在文档里成立"
+        "（`is_ours` 那次已经吃过一次）",
+        "tests/test_fill_explanation_window.py",
+    ),
+    (
+        "归因界_取最小而不是最大",
+        "ai_trader/trade_db.py",
+        '                " UNION ALL SELECT MAX(ts) AS ts FROM fills" + where + ")",\n',
+        '                " UNION ALL SELECT MIN(ts) AS ts FROM fills" + where + ")",\n',
+        "★ 界取最小值会偏早 → 早于真实记账时刻 → 又放进本不该参与的旧成交",
+        "tests/test_fill_explanation_window.py",
+    ),
+    (
+        "归因界_不按品种过滤",
+        "ai_trader/trade_db.py",
+        '            if symbol:\n'
+        '                where += " AND symbol=?"\n'
+        '                sql_args.append(symbol)\n',
+        '            if False:\n'
+        '                where += " AND symbol=?"\n'
+        '                sql_args.append(symbol)\n',
+        "★ 别的品种的成交会把界抬高，把本品种的真成交挡在外面 → "
+        "人工仓再也接管不了",
+        "tests/test_fill_explanation_window.py",
     ),
 ]
 

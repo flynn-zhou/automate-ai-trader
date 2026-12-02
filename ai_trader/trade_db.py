@@ -1138,6 +1138,57 @@ class TradeDB:
                  "origin": r[12] or ""}
                 for r in rows]
 
+    def last_booked_fill_ts(self, symbol: str = "", paper: int = 0) -> int:
+        """本地账「已经认到的最后一刻」（毫秒）。0 表示账上查不到。
+
+        ★ 为什么需要这个界（2026-12-02 生产事故）：
+
+          对账判「交易所比本地少」时，要去成交历史里找**解释这个差额**的
+          那几笔。而原来的做法只校验「数量能不能凑上」，**完全不看时间**。
+          生产实证（12-02 同一天，本地账的仓建于 06:37）：
+
+              06:45  差额 +0.040  ← 用 12-01 22:41 的成交解释
+              07:10  差额 +0.015  ← 用 12-01 23:07 的成交解释
+              07:44  差额 +0.015  ← **又是 12-01 23:07 那一笔**
+              08:39  差额 +0.015  ← 用 12-02 00:37 的成交解释
+              09:11  差额 +0.015  ← 用 12-02 01:09 的成交解释
+
+          这些成交全都**早于仓本身**，物理上不可能是它的平仓。而每一次
+          「解释成人工加仓」都凭空长出一笔新 lot（+0.040/+0.015×4），
+          这就是后来「本地账 0.080 vs 交易所 0.050」重复记账的来源，
+          也是「真实持仓页 4 笔持仓中」的来源 —— 三个事故同一根。
+
+        ★ 口径：取三个时间里的**最大值**，因为它们各自代表「我们已经认过的
+          一个时刻」：
+            · `entry_ts`  —— 我们认下过的最后一次开仓
+            · `exit_ts`   —— 我们认下过的最后一次平仓
+            · `fills.ts`  —— 我们认下过的最后一笔成交流水
+          取最大值而不是只看其中一个：任何一条被漏掉，界就会偏早，
+          早于真实记账时刻 → 又放进了本不该参与的旧成交。
+        """
+        c = self._ro()
+        try:
+            sql_args: List = []
+            where = " WHERE 1=1"
+            if symbol:
+                where += " AND symbol=?"
+                sql_args.append(symbol)
+            if paper is not None:
+                where += " AND COALESCE(paper,0)=?"
+                sql_args.append(int(paper))
+            t = c.execute(
+                "SELECT MAX(ts) FROM ("
+                " SELECT MAX(entry_ts) AS ts FROM trades" + where +
+                " UNION ALL SELECT MAX(exit_ts) AS ts FROM trades" + where +
+                " UNION ALL SELECT MAX(ts) AS ts FROM fills" + where + ")",
+                tuple(sql_args) * 3).fetchone()
+        finally:
+            c.close()
+        try:
+            return int(t[0] or 0) if t else 0
+        except (TypeError, ValueError):
+            return 0
+
     def closed_trades(self, limit: int = 200) -> List[dict]:
         c = self._ro()
         try:

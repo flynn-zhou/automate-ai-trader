@@ -394,7 +394,7 @@ def _fmt_ms(ms) -> str:
         return "?"
 
 
-def fills_explaining_delta(fills, delta: float):
+def fills_explaining_delta(fills, delta: float, since_ts: int = 0):
     """从**最近**成交往回累加，找出解释「错配差额」的那组成交。
 
     为什么解释的是**差额**（``交易所 - 数据库``）而不是整笔持仓：
@@ -405,10 +405,34 @@ def fills_explaining_delta(fills, delta: float):
     返回 ``(used, ok)``：``used`` 是被用到的成交（最近优先），
     ``ok=False`` 表示凑不出正好等于 delta 的后缀（成交不够 7 天、
     或者差额被一笔成交切开），调用方必须当作未知，不能猜。
+
+    ★★ 2026-12-02：``since_ts`` ——「本地账已经认到的那一刻」。
+
+       只有**晚于它**的成交才有资格解释这次差额。生产实证（12-02 同一天，
+       本地账的仓建于 06:37）：
+
+           06:45  差额 +0.040  ← 用 12-01 22:41 的成交解释
+           07:10  差额 +0.015  ← 用 12-01 23:07 的成交解释
+           07:44  差额 +0.015  ← **又是 12-01 23:07 那一笔**
+           08:39  差额 +0.015  ← 用 12-02 00:37 的成交解释
+           09:11  差额 +0.015  ← 用 12-02 01:09 的成交解释
+
+       这些成交全都**早于仓本身**，物理上不可能是它的平仓。旧代码只校验
+       「数量能不能凑上」，于是「解释」退化成了记账幻觉：一笔旧成交可以
+       解释今天任何一个新差额，而且每次都能再被用一遍。每「解释」成功一次
+       就凭空多出一笔 lot —— 这是后来「本地账 0.080 vs 交易所 0.050」
+       和「真实持仓页 4 笔持仓中」这两个事故的同一个根。
+
+       ★ 方向：这个界只会让结论**更保守**。
+         扫描是从新到旧、命中即停，砍掉的是**旧的那一端**，
+         新成交的扫描顺序完全不变。所以命中集合要么不变，要么凑不出量
+         而变成 unknown。绝不会把「ours（硬停）」洗成「manual（静默对齐）」。
+         `manual → unknown` 是变严：从静默记账变成硬停等人解除。
     """
     need = float(delta)
     if abs(need) < _DELTA_EPS:
         return [], False
+    _floor = int(since_ts or 0)
     # ★ B8（2026-11-27 生产事故）：**差额的方向决定成交的语义**。
     #
     #   仓变大（need > 0）只能由**开仓成交**解释；
@@ -439,6 +463,14 @@ def fills_explaining_delta(fills, delta: float):
         qty = float(f.get("qty") or 0.0)
         if qty <= 0:
             continue
+        # ★ 早于「本地账已经认到的那一刻」的成交，不可能是这次差额的成因。
+        #   不能只把界当成"没见过的更早成交"，否则昨天那笔会被反复使用。
+        if _floor > 0:
+            try:
+                if int(f.get("ts") or 0) <= _floor:
+                    continue
+            except (TypeError, ValueError):
+                continue
         if _has_pnl:
             _is_close = abs(float(f.get("realized_pnl") or 0.0)) > 1e-12
             if _decreasing != _is_close:
@@ -506,7 +538,7 @@ def close_booking(pos: dict, exit_price: float, close_fee: float,
     return gross, fee_total, gross - fee_total
 
 
-def classify_delta(fills, delta: float, is_ours=None):
+def classify_delta(fills, delta: float, is_ours=None, since_ts: int = 0):
     """把错配差额归成 manual / ours / unknown，返回 ``(结论, 用到的成交)``。
 
     ★ 判据只有一条：解释差额的成交里有没有 **我们的单**。
@@ -544,7 +576,7 @@ def classify_delta(fills, delta: float, is_ours=None):
       因为误判成 ours 的代价是多停一次（人来解除就行），
       误判成 manual 的代价是我们不知道自己的敞口还在不在。
     """
-    used, ok = fills_explaining_delta(fills, delta)
+    used, ok = fills_explaining_delta(fills, delta, since_ts=since_ts)
     if not ok:
         return PROV_UNKNOWN, used
     saw_unknown = False
@@ -2357,7 +2389,24 @@ class DecisionEngine:
         except Exception as e:
             logger.warning("[对账] 查成交历史失败，按未知处理（仍会硬停）：%s", e)
             return PROV_UNKNOWN, []
-        return classify_delta(fills, delta, is_ours=self._is_ours)
+        # ★ 只认「本地账已经认到的那一刻之后」的成交（见 fills_explaining_delta）。
+        #   取不到界（0）时退回旧行为：宁可按老口径判，也不要因为查不到
+        #   界就把所有归因都变成 unknown（那会让每轮对账都硬停）。
+        try:
+            floor = int(self.db.last_booked_fill_ts(
+                symbol=getattr(self.tcfg, "symbol", "") or "") or 0)
+        except Exception as e:                              # noqa: BLE001
+            logger.warning("[对账] 取「本地账最后一笔记账时刻」失败，"
+                           "本次不设界（仍按旧口径归因）：%s", e)
+            floor = 0
+        if floor > 0:
+            _last = max((int(f.get("ts") or 0) for f in (fills or ())),
+                        default=0)
+            logger.info("[对账] 差额归因只认 %s 之后的成交"
+                        "（本地账最后一笔记账 %s，成交历史最新 %s）",
+                        _fmt_ms(floor + 1), _fmt_ms(floor), _fmt_ms(_last))
+        return classify_delta(fills, delta, is_ours=self._is_ours,
+                              since_ts=floor)
 
     async def _reconcile_positions(self) -> None:
         """实盘启动对账：数据库记的和交易所实际持仓必须一致，不一致以交易所为准。

@@ -26,8 +26,10 @@
         --range-db data/_x_btc2y_range.db --symbol BTCUSDT --interval 15m --follow
 """
 import argparse
+import http.client
 import json
 import os
+import socket
 import sqlite3
 import sys
 import time
@@ -56,15 +58,20 @@ def fetch(symbol, interval, start_ms, end_ms, quiet=False):
         url = ("%s?symbol=%s&interval=%s&startTime=%d&endTime=%d&limit=1500"
                % (API, symbol, interval, cur, end_ms))
         rows = None
-        for attempt in range(4):
+        for attempt in range(5):
             try:
                 with urllib.request.urlopen(url, timeout=30) as r:
                     rows = json.loads(r.read().decode("utf-8"))
                 break
-            except (urllib.error.URLError, OSError, ValueError) as e:
-                if attempt == 3:
+            except (urllib.error.URLError, OSError, ValueError,
+                    http.client.HTTPException, socket.timeout) as e:
+                # ★ `IncompleteRead` 是 `http.client.HTTPException`，**不是**
+                #   `URLError`/`OSError` —— 只捕前两个的话，一次网络抖动
+                #   就把整轮取数打断（实测 760 天中途必踩）。
+                if attempt == 4:
                     raise
-                print("    重试 %d/3（%s）" % (attempt + 1, e))
+                print("    重试 %d/4（%s: %s）"
+                      % (attempt + 1, type(e).__name__, e))
                 time.sleep(1.5 * (attempt + 1))
         if not rows:
             break

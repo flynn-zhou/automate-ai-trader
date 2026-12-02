@@ -145,7 +145,15 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
         push_tags: Sequence[str] = PUSH_TAGS,
         follow: bool = False,
         vol_mult: float = 0.0,
-        vol_win: int = 0) -> int:
+        vol_win: int = 0,
+        fee_bps: float = 4.0,
+        slip_bps: float = 1.0,
+        symbol: str = "") -> int:
+    # ★ 跨品种：`bt_zero_decomp` 的取数 SQL 用模块常量 `SYMBOL` 过滤。
+    #   这里**在取数之前**改它，而不是另写一份 SQL —— 取数逻辑只许有一处。
+    if symbol:
+        import bt_zero_decomp as _ZD
+        _ZD.SYMBOL = symbol
     bars = BT.load_bars(db, interval_ms)
     if len(bars) < 200:
         print("样本太少（%d 根），无法评价。" % len(bars))
@@ -159,12 +167,23 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
     iv_name = "5m" if interval_ms == BAR5_MS else "15m"
     hz_bars = max(1, int(round(float(horizon_min) * 60_000.0 / interval_ms)))
 
+    # ★ **净期望**：1R = 价格的 risk_frac，所以把费率换成 R 就是
+    #     cost_r = 2 × (fee + slip) / 10000 / risk_frac
+    #   这一步不做，报出来的 +0.35R 就是假的 —— 0.5% 的风险下，
+    #   往返 8bp 手续费 + 2bp 滑点 = 0.20R，能吃掉大半。
+    #   ★ 入场按 **taker** 算：突破延续策略必须用市价/止损单进场，
+    #     挂单（maker）虽然便宜但会错过突破。用 maker 费率是自欺。
+    cost_r = (2.0 * (float(fee_bps) + float(slip_bps)) / 10000.0
+              / float(risk_frac)) if risk_frac > 0 else 0.0
+
     print("=" * 88)
     print("带量三推 · 区间突破口径（含反包）")
     print("=" * 88)
     print("样本 %.1f 天 / %d 根 %s ｜ 存活 %.0f 分钟 = %d 根 ｜ 风险 %.2f%% ｜ "
           "止盈 %.1fR" % (span_days, len(bars), iv_name, horizon_min,
                           hz_bars, risk_frac * 100, rr))
+    print("成本：往返 %.1f bp 手续费 + %.1f bp 滑点 = **%.3fR**/笔"
+          % (1.0 * (2 * fee_bps), 1.0 * (2 * slip_bps), cost_r))
     print("一推 = tag ∈ %r ｜ direction = 市场实际走向 ｜ 交易 = %s"
           % (tuple(push_tags),
              "**顺着推**（突破延续）" if follow else "fade（力竭反转）"))
@@ -205,13 +224,17 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
     #     不归一的话会全部落进 else 分支 = 一律做空，两个方向混在一起。
     #   `follow=True` 时**顺着推做**（突破延续），当作对照：如果 fade 显著
     #   为负、follow 显著为正，那结论就是「突破延续」而不是「力竭反转」。
+    #   ★ **净期望**：毛 R 减掉「往返手续费 + 两侧滑点」（`cost_r` 在头部算好，
+    #     一处定义 —— 上方那段注释讲的就是它，不要再算第二遍）。
     for p in pushes:
         d = str(p["direction"]).lower()
         if follow:
             d = "up" if d == "down" else "down"
         p["trade_dir"] = d
-        p["r"] = BT.settle_r(bars, p["idx"], d, hz_bars,
-                             num_risk(bars, p["idx"], risk_frac), rr=rr)
+        g = BT.settle_r(bars, p["idx"], d, hz_bars,
+                        num_risk(bars, p["idx"], risk_frac), rr=rr)
+        p["r_gross"] = g
+        p["r"] = None if g is None else (g - cost_r)
 
     def bucket(no):
         return [p["r"] for p in pushes if p["push_no"] == no
@@ -270,8 +293,11 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
             allp = [p["r"] for p in pushes if p["r"] is not None]
             if len(allp) >= 3:
                 am = sum(allp) / len(allp)
-                print("  → 推的实际均值 = %+.3fR ｜ **扣掉漂移后 = %+.3fR**"
-                      % (am, am - mc))
+                gross = [p["r_gross"] for p in pushes
+                         if p["r_gross"] is not None]
+                gm = (sum(gross) / len(gross)) if gross else float("nan")
+                print("  → 推的实际均值：毛 %+.3fR ｜ 净 %+.3fR ｜ **净 − 漂移 = %+.3fR**"
+                      % (gm, am, am - mc))
                 print("  ★ 只有扣掉漂移后仍显著为正，才能说「突破有信息」。")
 
     # ---- 簇稳健版（★ 这一节才是能下结论的）----
@@ -504,6 +530,8 @@ def _var(xs, m):
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="带量三推（区间突破口径）")
+    ap.add_argument("--symbol", default="",
+                    help="品种（留空 = 用 bt_zero_decomp 默认值）")
     ap.add_argument("--db", default="data/kbar.db")
     ap.add_argument("--range-db", default=RANGE_DB)
     ap.add_argument("--interval", default="5m", choices=("5m", "15m"))
@@ -516,6 +544,10 @@ def main(argv=None):
                          "（0 = 不过滤，用于对比）")
     ap.add_argument("--vol-win", type=int, default=0,
                     help="均量回看根数（0 = 按 2 小时换算）")
+    ap.add_argument("--fee-bps", type=float, default=4.0,
+                    help="单边手续费（bp），默认 4 = 币安永续 taker VIP0")
+    ap.add_argument("--slip-bps", type=float, default=1.0,
+                    help="单边滑点（bp）")
     ap.add_argument("--follow", action="store_true",
                     help="顺着推做（突破延续）而不是 fade")
     ap.add_argument("--push-tags", default="突破,反转,反包",
@@ -524,7 +556,8 @@ def main(argv=None):
     iv = 5 * 60 * 1000 if a.interval == "5m" else 15 * 60 * 1000
     tags = tuple(x.strip() for x in a.push_tags.split(",") if x.strip())
     return run(a.db, a.range_db, iv, a.horizon_min, a.risk_frac, a.rr, tags,
-               a.follow, a.vol_mult, a.vol_win)
+               a.follow, a.vol_mult, a.vol_win, a.fee_bps, a.slip_bps,
+               a.symbol)
 
 
 if __name__ == "__main__":

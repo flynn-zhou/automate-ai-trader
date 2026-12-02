@@ -67,25 +67,29 @@ def test_hard_halt_threshold_sits_above_the_strategy_drawdown():
         % (g.max_drawdown_pct, mdd))
 
 
-def test_daily_loss_halt_stays_below_the_hard_halt():
-    """当日亏损闸不能比总体回撤闸更严，否则它才是真正的拦路虎。
+def test_daily_loss_halt_is_far_above_one_trade_risk():
+    """★★ 2026-12-03 新口径：单日熔断 80%（用户裁决）。
 
-    当日亏损是临时限制（次日自动解除），硬停是永久限制（要人工 reset）。
-    如果当日闸比回撤闸还严，那么实际起作用的永远是那个临时闸，
-    而"回撤到 X% 才停"这条设计根本没机会执行——等于阈值写错了地方。
+    旧不变式「当日闸 <= 总体回撤闸」已经**不再成立，也不重要**了：
+
+      · 用户 2026-11-28 裁决后，`main.py` 显式 `equity_halts_block=False`，
+        总体回撤硬停降级为**只告警**，它并不拦开仓；
+      · 所以真正起作用的额度闸就是**当日熔断**。
+
+    现在唯一必须成立的是：熔断位要**远大于单笔风险**，
+    否则一笔正常的满额止损就把当天封掉 —— 那正是定在 20% 时犯的错
+    （20% 日闸 == 20U 单笔风险 = 本金 20%，一笔满额亏损当天收工）。
+
+    80% 意味着一天最多挨 4 笔满额 20U 亏损才停手。
     """
     g = Guard(load(), tdb=None)
-    assert g.daily_loss_halt_pct <= g.max_drawdown_pct, (
-        u"当日亏损闸 %.1f%% 比总体回撤闸 %.1f%% 还严"
-        % (g.daily_loss_halt_pct, g.max_drawdown_pct))
+    one_trade_pct = 20.0          # 单笔风险 20U / 本金 100U
+    assert g.daily_loss_halt_pct >= 2.0 * one_trade_pct, (
+        u"单日熔断 %.1f%% 离单笔风险 %.1f%% 太近："
+        u"一笔正常的满额止损就会封掉当天，策略在自己的正常亏损上被停手"
+        % (g.daily_loss_halt_pct, one_trade_pct))
 
 
-@pytest.mark.skip(reason="★ 这条被新口径**证伪**，保留为记录：2026-12-03 用户把"
-                        "单日亏损上限改成 20%，而单笔最大风险就是 20U（本金 100U 的 "
-                        "20%）。于是「一笔最坏情况打不满当日熔断」这个不变式不再成立 —— "
-                        "相反，一笔满额亏损正好打满当天熔断、当天停止开仓。"
-                        "这是用户明确选择的口径，不是 bug；要恢复该不变式需把"
-                        "单日上限调到 > 单笔风险%。")
 def test_a_single_worst_case_trade_cannot_trip_the_daily_halt():
     """★ 单笔最坏情况下也不该触到当日亏损闸。
 

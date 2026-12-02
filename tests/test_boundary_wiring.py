@@ -312,7 +312,7 @@ async def test_生产口径_当日亏六成会拦住(tmp_path):
     """
     from ai_trader.trading.policy import MAX_DAILY_LOSS_PCT
     eng, ex = _engine(
-        tmp_path, equity=39.0, day_start=100.0,
+        tmp_path, equity=15.0, day_start=100.0,
         boundary=Boundary(BoundaryCfg(kill_path=str(tmp_path / "KILL"),
                                       max_daily_loss_pct=MAX_DAILY_LOSS_PCT,
                                       shadow=False)))
@@ -326,7 +326,7 @@ async def test_生产口径_当日亏六成会拦住(tmp_path):
 async def test_生产口径_当日亏六成之下放行(tmp_path):
     from ai_trader.trading.policy import MAX_DAILY_LOSS_PCT
     eng, ex = _engine(
-        tmp_path, equity=85.0, day_start=100.0,
+        tmp_path, equity=41.0, day_start=100.0,
         boundary=Boundary(BoundaryCfg(kill_path=str(tmp_path / "KILL"),
                                       max_daily_loss_pct=MAX_DAILY_LOSS_PCT,
                                       shadow=False)))

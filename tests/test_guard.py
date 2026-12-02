@@ -83,6 +83,13 @@ def test_daily_loss_under_cap_allows():
     from ai_trader.trading.policy import MAX_DAILY_LOSS_PCT
 
     g = mk()
+    # ★★ 2026-12-03：单日熔断提到 80%，而**总体回撤硬停**还是 60%。
+    #   于是「亏 75%」这个点：没过日闸（80%），但过了回撤闸（60%）→
+    #   回撤闸先触发，把日闸挡在后面。
+    #   本用例只验「没到日闸就放行」，所以把回撤闸推到不参与的位置。
+    #   这不是迁就实现：生产 `main.py` 本来就把回撤闸设成
+    #   `equity_halts_block=False`（只告警），真正拦路的就是日闸。
+    g.max_drawdown_pct = 1000.0
     now = int(time.time() * 1000)
     start = 100.0
     g.update(start, "REST", now)

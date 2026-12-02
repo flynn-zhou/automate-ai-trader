@@ -237,6 +237,44 @@ def test_恢复时读的行数上限不再只有五行():
         u"8 行 × 0.01 应恢复成 0.08，实际 %r" % (e.adopted_pos["qty"],))
 
 
+def test_接管仓恢复不派生系统止损(caplog):
+    """裁决 C：接管仓的系统止损必须就是 0，恢复时不许「推一个再清掉」。
+
+    ★ 以前 `_pos_from_row` 照样调 `_fallback_stop(adopted=True)` 推一个
+      止损出来，紧接着 `_sync_adopted_stop_order` 一句
+      `if stop > 0: pos["stop"] = 0.0` 把它原地清零 —— 推出来只为了丢掉，
+      中间白打两条 CRITICAL「人工仓无止损价，按爆仓距离推导的 1.618%重算为
+      58686.7」（生产每次重启 2 条，一行 lot 一条）。
+
+      这不只是噪声：`stop=0` 在这里表达的是**裁决 C 的正常状态**
+      （止损不由系统管），不是「数据脏了」。用 CRITICAL 描述正常状态，
+      代价是这条日志再也提示不了真正的缺失。
+    """
+    with caplog.at_level(logging.DEBUG):
+        e, _, _ = _engine(PROD_ROWS)
+        e.attach()
+    slot = e.adopted_pos
+    assert float(slot.get("stop") or 0.0) == 0.0, (
+        u"接管仓恢复出了系统止损 %r —— 裁决 C 说它必须是 0"
+        % (slot.get("stop"),))
+    assert len(e._lots_of(slot)) == 4, "合并逻辑不该被这条改动影响"
+    crit = [r for r in caplog.records if r.levelno >= logging.CRITICAL]
+    assert not crit, (
+        u"恢复接管仓时打了 %d 条 CRITICAL（正常状态被报成告警）：%r"
+        % (len(crit), [r.getMessage()[:80] for r in crit]))
+
+
+def test_策略仓恢复仍然派生止损():
+    """★ 别改过头：策略仓缺止损确实该补一个（那是真缺失，不是裁决 C）。"""
+    row = dict(PROD_ROWS[0], open_reason="", origin="SYSTEM",
+               stop_price=0.0)
+    e, _, _ = _engine([row])
+    e.attach()
+    assert e.pos is not None
+    assert float(e.pos.get("stop") or 0.0) > 0, (
+        u"策略仓缺止损时没有兜底 —— 仓位会一直挂到跌破 SMA 才出场")
+
+
 # ======================================================================
 # 二、合并出来的「本地 > 交易所」靠既有路径收敛（不许硬停）
 # ======================================================================

@@ -1063,6 +1063,85 @@ MUTATIONS = [
         "精确关账静默失效",
         "tests/test_restart_adopt_merge.py",
     ),
+    # ---- 2026-12-02：I3 的 1R 口径（RESTART-2）----
+    (
+        "I3_没有用户止损就判致命",
+        "ai_trader/trading/invariants.py",
+        '            out.append(Violation(\n'
+        '                "I3", WARN,\n'
+        '                "%s的 1R 无法确定（既没有用户止损，也没有爆仓预算）" % name,\n',
+        '            out.append(Violation(\n'
+        '                "I3", FATAL,\n'
+        '                "%s的 1R 无法确定（既没有用户止损，也没有爆仓预算）" % name,\n',
+        "★ 算不出来 ≠ 1R 坏了（那件事 I2 已经报过）。用查不出问题的判据"
+        "喊致命，代价是每次重启刷一条，人很快学会无视这条闸",
+        "tests/test_adopt_risk_1r.py",
+    ),
+    (
+        "I3_用户止损已知时不兜底算",
+        "ai_trader/trading/invariants.py",
+        '        if not _finite_positive(risk) and user_stop > 0 and entry > 0:\n'
+        '            risk = abs(entry - user_stop) * qty\n',
+        '        if False:\n'
+        '            risk = abs(entry - user_stop) * qty\n',
+        "★ 刚重启、桥接还没跑时 1R 明明算得出来，却退化成「无法确定」",
+        "tests/test_adopt_risk_1r.py",
+    ),
+    (
+        "I3_与用户止损不符不再致命",
+        "ai_trader/trading/invariants.py",
+        '            if expect > 0 and abs(risk - expect) > max(1e-9, 0.02 * expect):\n',
+        '            if False:\n',
+        "★ 闸变哑：1R 被换成名义金额/爆仓预算时不再报警，"
+        "按 R 的止盈静默死亡（11-30 那次 55 倍的偏差就是被这道闸抓到的）",
+        "tests/test_adopt_risk_1r.py",
+    ),
+    (
+        "I3_文案又写成差几倍",
+        "ai_trader/trading/invariants.py",
+        '                    "是它的 %.2f 倍（相差 %.1f%%）"\n',
+        '                    "差 %.1f 倍"\n',
+        "★ 把比值当倍数差印出来：3% 的偏差写成「差 1.0 倍」，"
+        "会让人去查「谁换了口径」，真凶只是 entry 变了",
+        "tests/test_adopt_risk_1r.py",
+    ),
+    (
+        "桥接_止损没变就不刷新r_dist",
+        "ai_trader/trading/engine.py",
+        '                    entry_now = float(slot.get("entry") or 0.0)\n'
+        '                    if entry_now > 0:\n'
+        '                        slot["r_dist"] = abs(entry_now - real)\n'
+        '                        slot["initial_risk"] = slot["r_dist"] * qty\n'
+        '                    if abs(real - float(slot.get("user_stop") or 0.0)) < 1e-6:\n'
+        '                        continue\n',
+        '                    if abs(real - float(slot.get("user_stop") or 0.0)) < 1e-6:\n'
+        '                        continue\n',
+        "★ r_dist 是 (entry, 用户止损) 的派生值，不是常量；entry 一变就漂，"
+        "于是 I3 每 5 分钟报一次「1R 与你的止损不符」（12-02 生产实测）",
+        "tests/test_adopt_risk_1r.py",
+    ),
+    (
+        "恢复接管仓_又派生系统止损",
+        "ai_trader/trading/engine.py",
+        '        if stop <= 0 and _is_adopted_row:\n',
+        '        if False:\n',
+        "★ 推一个止损出来只为了被 `_sync_adopted_stop_order` 原地清零，"
+        "中间白打两条 CRITICAL「人工仓无止损价…」（生产每次重启 2 条，"
+        "一行 lot 一条）。用 CRITICAL 描述裁决 C 的正常状态，"
+        "这条日志就再也提示不了真正的缺失",
+        "tests/test_restart_adopt_merge.py",
+    ),
+    (
+        "恢复策略仓_不再兜底止损",
+        "ai_trader/trading/engine.py",
+        '        elif stop <= 0:\n'
+        '            # 止损价绝不能是 0。0 的含义是"价格跌到 0 才止损"，\n',
+        '        elif False:\n'
+        '            # 止损价绝不能是 0。0 的含义是"价格跌到 0 才止损"，\n',
+        "★ 改过头：策略仓缺止损是真缺失，0 的含义是「跌到 0 才止损」"
+        "= 保护静默消失，仓位会一直挂到跌破 SMA 才出场",
+        "tests/test_restart_adopt_merge.py",
+    ),
 ]
 
 

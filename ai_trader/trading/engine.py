@@ -1272,6 +1272,16 @@ class DecisionEngine:
         self.pos = self._merge_open_rows(_sys_rows, adopted=False)
         if self.pos:
             logger.info("恢复未平仓持仓: %s", self.pos)
+        # ★ 2026-12-02：接管仓一恢复就桥接一次用户真实止损。
+        #   数据在 `working_orders` 表里（已经落库），**不需要等交易所**，
+        #   所以这一步是零成本的。不这么做的话，第一轮的 I3 只能说
+        #   「1R 无法确定」—— 而那是一个本来就可以算出来的数。
+        if self.adopted_pos:
+            try:
+                self._bridge_real_stop()
+            except Exception:                          # noqa: BLE001
+                logger.warning("重启后桥接用户止损失败（不影响持仓恢复）",
+                               exc_info=True)
 
     def _merge_open_rows(self, rows: list, adopted: bool) -> Optional[dict]:
         """把**同一来源**的多笔未平仓行合并成一个持仓槽（按 lots 全量）。
@@ -1345,13 +1355,33 @@ class DecisionEngine:
         # 策略仓 -> 仍用已回测的 trend_stop_pct。
         _is_adopted_row = (str(open_trade.get("open_reason") or "").strip()
                            == ADOPT_REASON)
-        if stop <= 0:
+        if stop <= 0 and _is_adopted_row:
+            # ★★ 2026-12-02 裁决 C：接管仓的止损**归用户**，系统不派生。
+            #
+            #   以前这里照样调 `_fallback_stop(adopted=True)` 推一个出来，
+            #   然后 `_sync_adopted_stop_order`（L10031）一句
+            #   `if stop > 0: pos["stop"] = 0.0` 把它原地清零 ——
+            #   推导出来只为了丢掉，中间白白打两条 CRITICAL
+            #   「人工仓无止损价，按爆仓距离推导的 1.618%重算为 58686.7」
+            #   （生产每次重启 2 条，一行 lot 一条）。
+            #
+            #   为什么这不只是噪声：`stop=0` 在**这里**表达的是裁决 C 的
+            #   正常状态（止损不由系统管），而不是「数据脏了」。用 CRITICAL
+            #   描述正常状态，代价是这条日志再也提示不了真正的缺失 ——
+            #   同一个教训在这个仓库已经吃过三次（arming 埋点、
+            #   `pending_armed_without_sub_anchor`、I3 的 risk=None）。
+            #
+            #   安全吗：更安全。`stop=0` 会让 `position_guard` 走 `_no_stop`
+            #   分流（裁决 C 要的就是这个），而不是让一个马上要被清掉的
+            #   假止损先骗过一轮决策。
+            logger.debug("[恢复] 接管仓无系统侧止损（裁决 C：止损由用户管理）")
+        elif stop <= 0:
             # 止损价绝不能是 0。0 的含义是"价格跌到 0 才止损"，
             # 等于这道保护静默消失，仓位会一直挂到跌破 SMA 才出场。
             # 脏数据（早期 bug 遗留、人工插入）真的会出现这一列是 NULL 的情况，
             # 事故 2 只修了 reconcile_live 的接管路径，attach() 这条被漏掉了。
             stop = self._fallback_stop(open_trade.get("side"), entry,
-                                       adopted=_is_adopted_row)
+                                       adopted=False)
         if stop > 0:
             # 恢复出来的止损也要过一遍「是否还在爆仓之内」的检查：
             # 库里可能躺着一条 22 倍杠杆下永远触发不了的止损。
@@ -1940,6 +1970,22 @@ class DecisionEngine:
                 #      · 不落 `stop`，因此不会触发清零、不会重新挂单；
                 #      · 只在真的变化时记一条 `adopted_user_stop` 事件。
                 if which == "adopted":
+                    # ★★ 2026-12-02：`r_dist` 是 (entry, 用户止损) 的**派生值**，
+                    #    不是可以缓存的常量。entry 会因为合并接管、加仓、
+                    #    部分平仓而变，而用户止损通常不变 —— 所以
+                    #    「止损没变就不刷新」会把一个过期的距离一直留在槽里。
+                    #
+                    #    生产实测（12-02 10:12 合并接管之后）：
+                    #      entry 从 59965.98 变成 59947.24，
+                    #      而 r_dist 还是 765.98（按旧 entry 算的），
+                    #      于是 I3 每 5 分钟报一次「1R 与你的止损不符」：
+                    #      38.2988 vs 37.1694 —— 差 3%，日志却印成「差 1.0 倍」。
+                    #
+                    #    所以：每次桥接都按**当前** entry 重算一遍，哪怕止损没动。
+                    entry_now = float(slot.get("entry") or 0.0)
+                    if entry_now > 0:
+                        slot["r_dist"] = abs(entry_now - real)
+                        slot["initial_risk"] = slot["r_dist"] * qty
                     if abs(real - float(slot.get("user_stop") or 0.0)) < 1e-6:
                         continue
                     slot["user_stop"] = real
@@ -1949,6 +1995,7 @@ class DecisionEngine:
                     r_dist0 = abs(entry0 - real) if entry0 > 0 else 0.0
                     if r_dist0 > 0:
                         slot["r_dist"] = r_dist0
+                        slot["initial_risk"] = r_dist0 * qty
                     logger.info(
                         "[止损桥接] adopted 用户真实止损 %.2f（本地 stop 保持 0，"
                         "裁决 C：系统不管止损）；1R=%.2f 点", real, r_dist0)
@@ -9227,10 +9274,30 @@ class DecisionEngine:
                     1 if side == "long" else -1) < 0:
                 # 必须落在亏损侧才算这个仓的止损（防止桥到别的仓的价位）
                 init_risk = abs(entry - _user_stop) * qty
+                _r_ref = abs(entry - _user_stop)
             else:
                 _mult = float(getattr(self._guard_config_for_observe(),
                                       "safety_multiple", 2.5) or 2.5)
                 init_risk = (abs(entry - liq) / max(_mult, 1.0)) * qty
+                _r_ref = abs(entry - liq) / max(_mult, 1.0)
+            # ★★ 2026-12-02：把这个数**写回槽里**。
+            #   I3 要检查的是「引擎真正会用的那个 1R」，不检查就没意义；
+            #   而在此之前槽里从来没有 `initial_risk`，I3 只能退到
+            #   `r_dist × qty` —— 那是桥接时刻按**当时** entry 算的缓存值，
+            #   entry 一变就漂，于是每 5 分钟一条「1R 与你的止损不符」。
+            #   同一概念（1R）曾经有两处各算一遍，这里让它收敛成一处。
+            try:
+                pos["initial_risk"] = init_risk
+                pos["r_dist"] = _r_ref
+            except (TypeError, AttributeError):        # 只读槽/测试替身
+                pass
+        else:
+            # 策略仓：1R 就是「入场到系统止损」那段距离。
+            try:
+                pos["initial_risk"] = init_risk
+                pos["r_dist"] = abs(entry - stop)
+            except (TypeError, AttributeError):        # 只读槽/测试替身
+                pass
         return GuardPosition(
             symbol=str(self.tcfg.symbol), direction=side, avg_entry=entry,
             qty=qty, stop_price=stop, liq_price=liq,

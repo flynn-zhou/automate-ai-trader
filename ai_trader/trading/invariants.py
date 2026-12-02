@@ -58,6 +58,16 @@ FATAL = "fatal"
 WARN = "warn"
 
 
+def _finite_positive(x: float) -> bool:
+    """x 是有限正数吗（NaN / inf / 0 / 负数 全算否）。
+
+    ★ 单独提出来是因为 I3 要在三个来源之间挑「第一个能用的 1R」，
+      每处都写一遍 `risk <= 0 or risk != risk or risk == inf`
+      就是同一判据抄三次 —— 抄漏一处（比如忘了 NaN）就会静默放过坏值。
+    """
+    return x > 0 and x == x and x != float("inf")
+
+
 @dataclass(frozen=True)
 class Violation:
     """一条被打破的不变量。"""
@@ -165,15 +175,29 @@ def _check_i3_risk_basis(snap: Snapshot) -> list:
             continue
         entry = float(slot.get("entry") or 0.0)
         qty = abs(float(slot.get("qty") or 0.0))
+        user_stop = float(slot.get("user_stop") or 0.0)
+        # ★ 1R 的取值顺序（2026-12-02）：
+        #   1) `initial_risk` —— 守卫每次决策时按 (entry, 用户止损/爆仓预算)
+        #      算出来并写回槽里的值，也就是引擎**真正会用**的那个数；
+        #   2) `r_dist`（点距离）× 数量 —— 守卫还没算时的近似；
+        #   3) 用户止损已知就**当场算**：|entry - user_stop| × qty。
+        #      这一档专门兜「刚重启、桥接还没跑」的那几秒：此时 1R 明明
+        #      可以算出来，只是还没人算，不能因此判成「1R 坏了」。
         risk = float(slot.get("initial_risk") or 0.0)
-        if risk <= 0 or risk != risk or risk in (float("inf"),):
+        if not _finite_positive(risk):
             risk = float(slot.get("r_dist") or 0.0) * qty
-        if risk <= 0 or risk != risk or risk == float("inf"):
+        if not _finite_positive(risk) and user_stop > 0 and entry > 0:
+            risk = abs(entry - user_stop) * qty
+        if not _finite_positive(risk):
+            # ★ 这里以前是 FATAL（"1R 不是有限正数"）。但它守的前提是
+            #   「1R 算得出来」——算不出来 ≠ 1R 坏了，那件事 I2 已经报过。
+            #   拿一个查不出问题的判据去喊致命，代价是每次重启都刷一条，
+            #   人很快学会无视这条告警（这条闸本来是防"R 静默死亡"的）。
             out.append(Violation(
-                "I3", FATAL,
-                "%s的 1R 不是有限正数（risk=%r，entry=%.2f，qty=%g）"
-                % (name, slot.get("initial_risk"), entry, qty),
-                "1R 坏了，所有按 R 的止盈（2R 分批/棘轮）都不会触发"))
+                "I3", WARN,
+                "%s的 1R 无法确定（既没有用户止损，也没有爆仓预算）" % name,
+                "R 口径缺失：按 R 的止盈（2R 分批/棘轮）此刻不会触发；"
+                "用户止损桥接成功后自动恢复"))
             continue
         floor = 2.0 * fee_frac * entry * qty
         if floor > 0 and risk <= floor:
@@ -189,16 +213,22 @@ def _check_i3_risk_basis(snap: Snapshot) -> list:
         #   于是 profit_R 恒 ≈ 0，按 R 的止盈全部静默死亡。
         #   光看「1R 是不是有限正数」抓不到它（59.59 也是有限正数），
         #   必须拿它跟一个**独立来源的真实距离**比。
-        user_stop = float(slot.get("user_stop") or 0.0)
         if name == "接管仓" and user_stop > 0 and entry > 0:
             expect = abs(entry - user_stop) * qty
             if expect > 0 and abs(risk - expect) > max(1e-9, 0.02 * expect):
+                # ★ 文案（2026-12-02 修）：原来写「差 %.1f 倍」，
+                #   印出来是「差 1.0 倍」——而实际只是 3% 的偏差。
+                #   把**比值**当**倍数差**说，会让人去查「谁把口径换成了
+                #   名义金额」，而真凶只是 entry 变了、r_dist 是旧值。
                 out.append(Violation(
                     "I3", FATAL,
                     "%s的 1R（%.6f）与你自己止损那一档（%.6f）不一致，"
-                    "差 %.1f 倍" % (name, risk, expect,
-                                    (risk / expect) if expect else 0.0),
-                    "1R 被换成了别的口径（名义金额/爆仓预算），"
+                    "是它的 %.2f 倍（相差 %.1f%%）"
+                    % (name, risk, expect,
+                       (risk / expect) if expect else 0.0,
+                       abs(risk - expect) / expect * 100.0 if expect else 0.0),
+                    "1R 被换成了别的口径（名义金额/爆仓预算），或者"
+                    "r_dist 是旧 entry 算出来的缓存值；"
                     "按 R 的止盈（2R 分批/棘轮）会一直不触发"))
     return out
 

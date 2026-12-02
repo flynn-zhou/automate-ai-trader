@@ -363,23 +363,21 @@ def test_guard_uses_the_pattern_position_not_just_the_direction():
     import collections
     Bar = collections.namedtuple("Bar", "ts o h l c v")
     # 价格 100，快线 200 → 价格在线**下方**
-    # ★ ema20@30m 的 ts 要按 30m 桶对齐：它的 ready_ms = ts + 30m，
-    #   而 guard 取的是 bar 收盘（T0+15m）时「已就绪」的值。
-    #   第一版按 15m 步长放线，ready_ms = T0+15m+30m > T0+15m → 判成
-    #   no_fast_line，测到的是「线没准备好」而不是极性。
-    M30 = 1_800_000
+    # ★ GLINE-1（2026-12-02）：守卫线是常量 `P.GUARD_LINE_KEY`（ema20@15m）。
+    #   这里原来造的是 `ema20@30m` —— 那是本地库有、生产**从来没有**的线，
+    #   拿它当夹具等于在测一个生产不存在的世界。改用生产那条线，
+    #   并保留「线必须早于 bar 收盘就绪」这个前提（否则测到的是没就绪，不是极性）。
     book = T.LineBook()
-    base = T0 - (T0 % M30)
     for k in range(6):
-        ts = base - (k + 2) * M30          # 全部在 bar 之前就已收盘
-        book.add({"line_key": T.FAST_LINE_KEY, "ts": ts,
+        ts = T0 - (k + 2) * 900_000        # 15m 步长，全部在 bar 之前就已收盘
+        book.add({"line_key": P.GUARD_LINE_KEY, "ts": ts,
                   "line_price": 200.0,
-                  "line_ready_ms": ts + M30})
+                  "line_ready_ms": ts + 900_000})
     bar = Bar(T0, 100.0, 101.0, 99.0, 100.0, 1.0)
     kind = P._variant_name(P.KIND_WICKS, P.UP)      # 下跌三引线（抄底做多）
     ok, why = P.guard_preconditions(None, bar, book, direction=P.UP, kind=kind)
     assert ok, (
-        "抄底做多在 ema20@30m 下方是对的（§23.2），却被拦成 %r —— "
+        "抄底做多在 ema20@15m 下方是对的（§23.2），却被拦成 %r —— "
         "这是把极性写反了" % (why,))
     """窗口外的跳过必须**记账**（禁止静默过滤）。"""
     bars = [H(T0 + k * 900_000, 100.0) for k in range(8)]

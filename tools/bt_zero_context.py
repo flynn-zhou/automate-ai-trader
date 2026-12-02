@@ -62,22 +62,22 @@ STREAK_LOOKBACKS = (72 * 3_600_000, 0)
 # ---------------------------------------------------------------- 距离（③）
 
 def guard_line(book, close_ms):
-    """按生产同一条回退链取「判位置用的那条线」。
+    """判「价格离得够远吗」用的那条线 —— **直接调生产的唯一来源**。
 
-    ★ 这里**复制**了 `guard_preconditions` 的取值优先级
-    （`FAST_LINE_KEY` → `GUARD_LINE_FALLBACKS`），因为生产没有把它单独
-    暴露成函数。这本身就是「同一判定两个来源」的隐患 ——
-    记在报告里，后续应当把它抽成 `pending_plan.guard_line()` 让两边共用。
-    在抽出来之前，本工具只拿它算**距离**，不改任何放行/拒绝的判定。
+    ★★ 2026-12-02（GLINE-1）：这里原来**复制**了一份取值逻辑，理由写在旧
+    注释里「生产没有把它单独暴露成函数」。那份副本有两个问题：
+
+      1. 少了 `explicit_key`（EMA 拒绝族「被拒绝的那条线」）分支 ——
+         拿它去分析 EMA 拒绝族，距离会算到**另一条线**上；
+      2. 更隐蔽的是，本地 `kbar.db` 有 `ema20@30m`、生产没有，
+         而当时的判据是「有 @30m 就用 @30m」—— 于是**回测与生产用了
+         不同的守卫线**。本工具量出的「三形态零期望」就建立在那个偏差上。
+
+    现在生产把它抽成了 `pending_plan.guard_line()`，判据钉死为
+    `GUARD_LINE_KEY`（ema20@15m，与生产一致）。这里只做一次转调，
+    不再保留任何副本 —— 两份实现迟早分叉，这一轮就是分叉的代价。
     """
-    p = book.at(T.FAST_LINE_KEY, int(close_ms))
-    if p is not None:
-        return float(p.price), T.FAST_LINE_KEY
-    for alt in P.GUARD_LINE_FALLBACKS:
-        p = book.at(alt, int(close_ms))
-        if p is not None:
-            return float(p.price), alt
-    return None, None
+    return P.guard_line(book, int(close_ms))
 
 
 def distance_pct(close, line):

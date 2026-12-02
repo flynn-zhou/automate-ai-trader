@@ -168,10 +168,14 @@ def test_gate_uses_the_plans_own_clock_not_a_hardcoded_15m():
           for j in range(20)]
     book = book_of(slow=[PX])
     # fast：第一格 100000（决策时刻可读），第二格 99000（+15m 后才可读）
+    # ★ GLINE-1：守卫线现在是常量 `P.GUARD_LINE_KEY`（ema20@15m），不再
+    #   「有 @30m 就用 @30m」。夹具里必须造生产真正有的那条线，否则测的是
+    #   一个生产不存在的世界（本地 kbar.db 有 @30m、生产没有，正是这个偏差
+    #   让 ZERO 系列量错了）。
     p = P.PendingParams()
-    book.add({"line_key": T.FAST_LINE_KEY, "ts": T0 - M30,
+    book.add({"line_key": P.GUARD_LINE_KEY, "ts": T0 - M30,
               "line_price": PX, "line_ready_ms": T0})
-    book.add({"line_key": T.FAST_LINE_KEY, "ts": T0,
+    book.add({"line_key": P.GUARD_LINE_KEY, "ts": T0,
               "line_price": PX - 1_000.0, "line_ready_ms": T0 + M30})
     ctx = P.PlanContext(bars15=bars, book=book,
                         bars_1h=[(T0 - H1, PX, PX + 160, PX - 160, PX)],
@@ -198,9 +202,9 @@ def test_gate_default_clock_follows_bar_space():
 
     b5 = [Bar(T0 + j * M5, PX, PX + 20, PX - 20, PX - 100, 1.0) for j in range(4)]
     book = book_of()
-    book.add({"line_key": T.FAST_LINE_KEY, "ts": T0 - M30,
+    book.add({"line_key": P.GUARD_LINE_KEY, "ts": T0 - M30,
               "line_price": PX, "line_ready_ms": T0})
-    book.add({"line_key": T.FAST_LINE_KEY, "ts": T0,
+    book.add({"line_key": P.GUARD_LINE_KEY, "ts": T0,
               "line_price": PX - 5_000.0, "line_ready_ms": T0 + M30})
     # 5m 决策时刻 = T0 + M5 → 拿到 PX（通过）
     ok, why = P.guard_preconditions(_FakePlan(), b5[0], book, direction=P.DOWN,

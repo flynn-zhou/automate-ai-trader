@@ -1768,12 +1768,25 @@ BAR_SPACE: Dict[str, str] = {
 #:   镜像版（上涨里摸顶做空）同理，按 **kind** 豁免，不是按方向。
 WINDOW_GATE: Dict[str, bool] = {KIND_WICKS: False}
 
-#: 前置条件闸查「价格在 ema 哪一侧」时，按顺序取第一条**存在**的线。
+#: 前置条件闸判「价格在 ema 哪一侧」时用的那条线。**显式常量，唯一来源。**
 #:
-#: ★ 2026-11-20：`thesis.FAST_LINE_KEY` 是 `ema20@30m`，生产库从来没写过
-#:   这条线（见 `guard_preconditions` 里的长注释）。回退到 `ema20@15m`
-#:   —— 那正是用户原话「价格远离 **15m 的 ema20**」。
-GUARD_LINE_FALLBACKS = (T.SLOW_LINE_KEY,)
+#: ★★ 2026-12-02（GLINE-1）：这里原来是一条**按数据可用性降级**的链 ——
+#:   先试 `thesis.FAST_LINE_KEY`（`ema20@30m`），拿不到再退 `ema20@15m`。
+#:   听起来很稳，实际是**判据跟着数据漂**：
+#:
+#:     · 生产 `kbar_line` 的 28 条线里**从来没有** `ema20@30m`
+#:       → 生产一直用 `ema20@15m`（= 用户原话「价格远离 **15m 的 ema20**」）
+#:     · 本地 `data/kbar.db` **有** `ema20@30m`（实测 7329 行、共 50 个 key）
+#:       → 回测/探针一直用 `ema20@30m`
+#:
+#:   于是 ZERO 系列在**生产永远不可能产生的那批计划**上量出了「三形态零期望」。
+#:   `tools/_diag_ab_delta.py` 早就量到过这个影子：装回 @30m 让计划数从
+#:   1552 回到 1766（+214 条/天，全在三引线）。
+#:
+#:   现在判据就是这一个常量。数据里有没有 `ema20@30m` **不再影响任何判断** ——
+#:   某天有人把它补进线上，也不会有判据被悄悄换掉。
+#:   只有 EMA 拒绝族需要「被拒绝的那条线」，那走 `guard_line(explicit_key=...)`。
+GUARD_LINE_KEY: str = T.SLOW_LINE_KEY          # ema20@15m
 
 
 # ---------------------------------------------------------------- 趋势背景
@@ -2648,6 +2661,36 @@ def run_plan(plan: Plan, bars15: Sequence[Any], book: T.LineBook,
     return T.run(th, bars15, book, claim=claim, start_at=start_at, trace=trace)
 
 
+def guard_line(book: T.LineBook, close_ms: int,
+               explicit_key: Optional[str] = None
+               ) -> Tuple[Optional[float], Optional[str]]:
+    """取「判价格位置用的那条线」在 ``close_ms`` 时刻的值。
+
+    返回 ``(price, key)``；取不到返回 ``(None, None)``。
+
+    ★★ 这是本条判据的**唯一来源**。抽出来的理由有两条，缺一不可：
+
+    1. **判据不许跟着数据漂。** 原来是一条「先试 ema20@30m，没有就退
+       ema20@15m」的可用性降级链。生产 `kbar_line` 从来没有 @30m，本地
+       `data/kbar.db` 有（7329 行）—— 同一份代码在两边得出**不同的判据**，
+       而回测据此量出了「三形态零期望」。现在默认线是常量
+       ``GUARD_LINE_KEY``，有没有 @30m 都一样。
+
+    2. **不许两份实现。** `tools/bt_zero_context.py` 曾经复制过一份取值逻辑
+       （只算距离，不做放行），两份迟早分叉 —— 而且它**少了 explicit_key
+       这个分支**，拿它去分析 EMA 拒绝族就量到了错的线上。现在两边调同一个
+       函数，回测和生产在结构上不可能再不一样。
+
+    ``explicit_key``：EMA 拒绝族必须用「被拒绝的那条线」。取不到就返回
+    None 让调用方**拒**，绝不静默退回默认线（那正是本判据 2026-11-20 修掉的缺陷）。
+    """
+    key = str(explicit_key or GUARD_LINE_KEY)
+    pt = book.at(key, int(close_ms))
+    if pt is None:
+        return None, None
+    return float(pt.price), key
+
+
 def guard_preconditions(plan: Optional[Plan], bar: Any, book: T.LineBook,
                         direction: str = DOWN,
                         kind: Optional[str] = None,
@@ -2725,37 +2768,14 @@ def guard_preconditions(plan: Optional[Plan], bar: Any, book: T.LineBook,
         if _space not in ("5m", "15m"):
             _space = BAR_SPACE.get(kind, "15m") if kind else "15m"
         _close_ms = int(bar.ts) + _space_ms(_space)
-    if line_key:
-        # ★ 显式指定的线（EMA 拒绝族的「被拒绝的那条」）。
-        #   取不到就拒 —— 不许静默退回 ema20，那正好是这轮修掉的缺陷。
-        fast = book.at(line_key, _close_ms)
-        if fast is None:
-            return False, "no_guard_line:%s" % line_key
-        _side_note = line_key
-    else:
-        fast = book.at(T.FAST_LINE_KEY, _close_ms)
-        _side_note = T.FAST_LINE_KEY
-        if fast is None:
-            # ★★ 2026-11-20 修：`FAST_LINE_KEY` 是 `ema20@30m`，而生产的
-            #    `kbar_line` 里**根本没有 @30m 这条线**（28 个 key，只有
-            #    ema20/50/144/169/200 的 @5m 与 @15m、donchian、prior_high/low、
-            #    range_*、swing_high）。于是 `book.at()` 恒为 None →
-            #    这道闸对**每一条候选**都返回 `no_fast_line` → `_build` 全部拒绝。
-            #
-            #    也就是说：即便窗口、形状、价位全对，生产也**永远出不了计划**
-            #    （107 天 0 单的直接原因）。这是一条只能靠「查线拿到 None 就
-            #    直接拒」这种写法长期隐藏的死路 —— 拒得越干脆，越没人怀疑。
-            #
-            #    判据本身用户说的是「价格远离 **15m 的 ema20**」，`ema20@15m`
-            #    是存在的（也是 `SLOW_LINE_KEY`）。所以按**存在性**逐级回退：
-            #    有 @30m 就用 @30m（保持原设计），没有就用 @15m（用户原话）。
-            for _alt in GUARD_LINE_FALLBACKS:
-                fast = book.at(_alt, _close_ms)
-                if fast is not None:
-                    _side_note = _alt
-                    break
+    fast, _line_key = guard_line(book, _close_ms, explicit_key=line_key)
     if fast is None:
+        # ★ 两条失败理由必须分开：显式线取不到 = 那个形态的数据缺失；
+        #   默认线取不到 = 整条 ema 线都没就绪。混成一个会看不出是哪边坏。
+        if line_key:
+            return False, "no_guard_line:%s" % line_key
         return False, "no_fast_line"
+    _side_note = _line_key
     close = float(bar.c)
     # ★ 2026-11-17：**去掉「只看方向」的兼容分支**。
     #
@@ -2782,8 +2802,8 @@ def guard_preconditions(plan: Optional[Plan], bar: Any, book: T.LineBook,
     #   拒绝原因长得一模一样，统计里分不出「哪条线上的位置不对」——
     #   这正是「同一事实两个来源」那类排查困境。
     _tag = "" if not line_key else "@%s" % line_key
-    if bg == DOWN and not (close < float(fast.price)):
+    if bg == DOWN and not (close < float(fast)):
         return False, "not_below_ema30m_for_down_background%s" % _tag
-    if bg == UP and not (close > float(fast.price)):
+    if bg == UP and not (close > float(fast)):
         return False, "not_above_ema30m_for_up_background%s" % _tag
     return True, "ok"

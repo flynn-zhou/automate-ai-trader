@@ -1331,6 +1331,50 @@ MUTATIONS = [
         "「不知道判到哪」，每轮从计划那根重扫",
         "tests/test_pending_cursor_ts.py",
     ),
+    # ---- 2026-12-02：守卫线不许跟着数据可用性漂（GLINE-1）----
+    (
+        "守卫线_退回按数据降级",
+        "ai_trader/trading/pending_plan.py",
+        "    key = str(explicit_key or GUARD_LINE_KEY)\n",
+        "    key = str(explicit_key or (T.FAST_LINE_KEY"
+        " if book.at(T.FAST_LINE_KEY, int(close_ms)) is not None"
+        " else GUARD_LINE_KEY))\n",
+        "★ 这就是被修掉的那条降级链：本地 kbar.db 有 ema20@30m、生产没有，"
+        "于是回测与生产用了不同的守卫线，ZERO 系列据此量出「三形态零期望」",
+        "tests/test_wicks_rewrite.py",
+    ),
+    (
+        "守卫线_忽略显式指定",
+        "ai_trader/trading/pending_plan.py",
+        "    key = str(explicit_key or GUARD_LINE_KEY)\n",
+        "    key = str(GUARD_LINE_KEY)\n",
+        "★ EMA 拒绝族必须用「被拒绝的那条线」；忽略它就等于所有族共用 ema20，"
+        "拒绝原因里的 @line 标签也会撒谎",
+        "tests/test_wicks_rewrite.py",
+    ),
+    (
+        "守卫线_取不到静默退回默认线",
+        "ai_trader/trading/pending_plan.py",
+        "    pt = book.at(key, int(close_ms))\n"
+        "    if pt is None:\n"
+        "        return None, None\n",
+        "    pt = book.at(key, int(close_ms))\n"
+        "    if pt is None:\n"
+        "        pt = book.at(GUARD_LINE_KEY, int(close_ms))\n"
+        "    if pt is None:\n"
+        "        return None, None\n",
+        "★ 显式线取不到就退默认线 = 静默换判据，正是 2026-11-20 修掉的那个缺陷",
+        "tests/test_wicks_rewrite.py",
+    ),
+    (
+        "守卫线_默认线选成生产没有的那条",
+        "ai_trader/trading/pending_plan.py",
+        "GUARD_LINE_KEY: str = T.SLOW_LINE_KEY          # ema20@15m\n",
+        "GUARD_LINE_KEY: str = T.FAST_LINE_KEY          # ema20@30m\n",
+        "★ ema20@30m 在生产 kbar_line 里从来没写过 → 整道闸对每条候选都返回 "
+        "no_fast_line → 生产永远出不了计划",
+        "tests/test_wicks_rewrite.py",
+    ),
 ]
 
 

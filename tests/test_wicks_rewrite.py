@@ -173,17 +173,103 @@ def test_guard_rejects_wrong_side():
     assert "not_below" in why
 
 
-def test_guard_prefers_30m_line_when_present():
-    """有 @30m 就用 @30m（保持原设计），不能被回退逻辑覆盖。"""
+def test_guard_line_does_not_change_when_the_30m_line_appears():
+    """★★ GLINE-1（2026-12-02）：判据**不许**跟着数据可用性变。
+
+    这条测试下面那份旧版叫 `test_guard_prefers_30m_line_when_present`，
+    守的是「有 @30m 就用 @30m（保持原设计）」。那个设计是个陷阱：
+
+      · 生产 `kbar_line` 的 28 条线里**从来没有** `ema20@30m` → 用 @15m
+      · 本地 `data/kbar.db` **有** `ema20@30m`（实测 7329 行）→ 用 @30m
+
+    同一份代码在两边得出**不同的守卫线**，而 ZERO 系列的回测就建立在
+    那个偏差上（`tools/_diag_ab_delta.py` 量到 +214 条/天，全在三引线）。
+    更糟的是：哪天有人把 @30m 补进线上数据，守卫的判据会**自己换一条线**，
+    没有任何测试、告警或日志会提醒。
+
+    所以现在判据是常量 `P.GUARD_LINE_KEY`（ema20@15m = 用户原话）。
+    这条测试造一个「@30m 在、且会得出相反裁决」的 book，要求裁决**不变**。
+    """
     b5 = _golden_5m()
     ts = 1795140300000
-    ctx = _ctx(b5, lines=[("ema20@30m", 1795139100000, 61000.0),      # 线上方 → 应拒
-                          ("ema20@15m", 1795139100000, 69000.0)])     # 线下方 → 会放行
     bar = next(b for b in b5 if int(b.ts) == ts)
-    ok, why = P.guard_preconditions(None, bar, ctx.book, direction=P.UP,
-                                    kind=P._variant_name(P.KIND_WICKS, P.UP),
-                                    close_ms=ts + M5)
-    assert not ok and "not_below" in why
+    kind = P._variant_name(P.KIND_WICKS, P.UP)
+
+    # 只有 @15m：价格在线下方 → 放行
+    only15 = _ctx(b5, lines=[("ema20@15m", 1795139100000, 69000.0)])
+    ok_a, _ = P.guard_preconditions(None, bar, only15.book, direction=P.UP,
+                                    kind=kind, close_ms=ts + M5)
+    assert ok_a, "价格在 ema20@15m 下方，下跌背景做多 → 应放行"
+
+    # 额外塞一条 @30m（如果判据是「有 @30m 就用 @30m」，这里会变成拒绝）
+    both = _ctx(b5, lines=[("ema20@15m", 1795139100000, 69000.0),
+                           ("ema20@30m", 1795139100000, 61000.0)])   # 价格在该线上方
+    ok_b, why_b = P.guard_preconditions(None, bar, both.book, direction=P.UP,
+                                        kind=kind, close_ms=ts + M5)
+    assert ok_b is ok_a, (
+        "多了一条 ema20@30m 就换了判据（%r → %r）—— 判据又跟着数据漂了。"
+        "守卫线是常量 P.GUARD_LINE_KEY=%s，不该因为数据里有别的线而改变。"
+        % (ok_a, why_b, P.GUARD_LINE_KEY))
+
+
+def test_guard_line_missing_explicit_key_must_reject_not_fall_back():
+    """★★ 显式指定的线取不到 → **必须拒**，绝不许静默退回默认线。
+
+    这是本判据 2026-11-20 修掉的缺陷：EMA 拒绝族要判的是「被拒绝的那条线」，
+    那条线缺失时若悄悄换成 ema20，判的就是**另一条线**，而且不报错 ——
+    拒绝得越是理直气壮，越没人怀疑。
+
+    变异门禁专门有一条打在这里（`守卫线_取不到静默退回默认线`）：
+    把 `return None, None` 改成「退回 GUARD_LINE_KEY」时，本测试必须变红。
+    """
+    b5 = _golden_5m()
+    ts = 1795140300000
+    bar = next(b for b in b5 if int(b.ts) == ts)
+    # ★ `_ctx` 的 TREND_LINES 自带 ema20@15m / ema50@15m，所以这里必须挑一条
+    #   **真不存在**的线（ema144@15m），否则测的就不是「缺失」而是「存在」。
+    ctx = _ctx(b5, lines=[("ema20@15m", 1795139100000, 69000.0)])
+    ok, why = P.guard_preconditions(None, bar, ctx.book, direction=P.DOWN,
+                                    kind=P.KIND_EMA_REJECT,
+                                    close_ms=ts + M5,
+                                    line_key="ema144@15m")
+    assert ok is False, (
+        "ema144@15m 压根不在 book 里，却被判成通过 —— 说明它静默退回了 "
+        "ema20@15m，判的是另一条线")
+    assert why == "no_guard_line:ema144@15m", (
+        "理由必须点名是哪条线缺失，实际 %r" % (why,))
+
+
+def test_guard_line_returns_none_when_nothing_is_ready():
+    """默认线也没就绪 → `no_fast_line`（与「显式线缺失」明确区分）。"""
+    b5 = _golden_5m()
+    ts = 1795140300000
+    bar = next(b for b in b5 if int(b.ts) == ts)
+    # 空 book：`_ctx` 的 TREND_LINES 会预置 ema20@15m，所以这里直接给空表。
+    ok, why = P.guard_preconditions(None, bar, T.LineBook(), direction=P.DOWN,
+                                    kind=P.KIND_EMA_REJECT, close_ms=ts + M5)
+    assert ok is False and why == "no_fast_line", why
+
+
+    """`GUARD_LINE_KEY` 必须是生产真的有的那条线（ema20@15m）。"""
+    assert P.GUARD_LINE_KEY == T.SLOW_LINE_KEY == "ema20@15m"
+    assert P.GUARD_LINE_KEY != T.FAST_LINE_KEY, (
+        "守卫线不许是 ema20@30m —— 生产 kbar_line 里从来没有这条线，"
+        "选它等于让判据依赖一份生产不存在的数据")
+
+
+def test_guard_line_explicit_key_still_wins_for_the_reject_family():
+    """EMA 拒绝族必须用「被拒绝的那条线」，显式 key 优先于默认常量。"""
+    b5 = _golden_5m()
+    ts = 1795140300000
+    bar = next(b for b in b5 if int(b.ts) == ts)
+    ctx = _ctx(b5, lines=[("ema20@15m", 1795139100000, 69000.0),   # 会放行
+                          ("ema50@15m", 1795139100000, 61000.0)])  # 价格在其上方 → 应拒
+    # 基准版（下跌背景）→ 要求 close **低于** 那条线。
+    ok, why = P.guard_preconditions(None, bar, ctx.book, direction=P.DOWN,
+                                    kind=P.KIND_EMA_REJECT,
+                                    close_ms=ts + M5,
+                                    line_key="ema50@15m")
+    assert not ok and "not_below" in why and "@ema50@15m" in why, why
 
 
 # ---------------------------------------------------------------- 观察线拒绝

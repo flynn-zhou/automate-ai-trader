@@ -103,7 +103,12 @@ def map_to_bars(tags: Sequence[Tuple[int, str, str]],
     ts_list = [int(b.ts) for b in bars]
     out = []
     for ts, tag, d in tags:
-        i = bisect.bisect_left(ts_list, int(ts) + int(known_lag_ms))
+        eff = int(ts) + int(known_lag_ms)
+        # ★ 窗口起点之前的 tag 必须丢弃：bisect 会返回 0，把它挤到第 0 根，
+        #   等于「在窗口开头同时发生一堆推」，凭空造出推序列（截窗分析必踩）。
+        if eff < ts_list[0]:
+            continue
+        i = bisect.bisect_left(ts_list, eff)
         if i >= len(bars):
             continue
         out.append((i, int(ts), tag, d))
@@ -148,13 +153,17 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
         vol_win: int = 0,
         fee_bps: float = 4.0,
         slip_bps: float = 1.0,
-        symbol: str = "") -> int:
+        symbol: str = "",
+        last_days: float = 0.0) -> int:
     # ★ 跨品种：`bt_zero_decomp` 的取数 SQL 用模块常量 `SYMBOL` 过滤。
     #   这里**在取数之前**改它，而不是另写一份 SQL —— 取数逻辑只许有一处。
     if symbol:
         import bt_zero_decomp as _ZD
         _ZD.SYMBOL = symbol
     bars = BT.load_bars(db, interval_ms)
+    if last_days > 0 and bars:
+        cut = int(bars[-1].ts) - int(last_days * 86_400_000)
+        bars = [b for b in bars if int(b.ts) >= cut]
     if len(bars) < 200:
         print("样本太少（%d 根），无法评价。" % len(bars))
         return 1
@@ -454,9 +463,12 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
         print("推论 2（高潮）：三格中有 n<3 的 → **无法判定**")
 
     # ---- 三推 vs 基线 ----
+    #   ★ 这里要用 `base_all`（双向混合的**列表**）。`base` 早先改成了
+    #     `{"up": [], "down": []}` 的分方向字典，拿它当列表传给 diff_ci
+    #     会崩 —— 而且 `if base:` 对非空 dict 恒为真，连短路都挡不住。
     all3 = bucket(3) + bucket(4) + bucket(5)
-    if len(all3) >= 3 and base:
-        diff, dlo, dhi = diff_ci(all3, base)
+    if len(all3) >= 3 and base_all:
+        diff, dlo, dhi = diff_ci(all3, base_all)
         print()
         print("三推（3/4/5 推合并 n=%d）− 无条件基线 = %+.3fR [%+.3f, %+.3f] → %s"
               % (len(all3), diff, dlo, dhi,
@@ -615,6 +627,8 @@ def _var(xs, m):
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="带量三推（区间突破口径）")
+    ap.add_argument("--last-days", type=float, default=0.0,
+                    help="只分析最近 N 天（0 = 全样本）；用于重叠窗口核对")
     ap.add_argument("--symbol", default="",
                     help="品种（留空 = 用 bt_zero_decomp 默认值）")
     ap.add_argument("--db", default="data/kbar.db")
@@ -642,7 +656,7 @@ def main(argv=None):
     tags = tuple(x.strip() for x in a.push_tags.split(",") if x.strip())
     return run(a.db, a.range_db, iv, a.horizon_min, a.risk_frac, a.rr, tags,
                a.follow, a.vol_mult, a.vol_win, a.fee_bps, a.slip_bps,
-               a.symbol)
+               a.symbol, a.last_days)
 
 
 if __name__ == "__main__":

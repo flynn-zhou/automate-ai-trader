@@ -76,6 +76,7 @@ SCOPE = [
     "bt_zero_context.py",      # 背景闸 A/B（复用 decomp 的结算与统计，不自带一套）
     "bt_gline_ab.py",          # 守卫线口径 A/B（同数据只换常量，必须转调生产函数）
     "bt_three_push.py",        # 带量三推（先到先算的屏障结算，禁单边最大值）
+    "bt_push_reversal.py",     # 区间突破口径三推（必须转调取数与结算）
     "mut_engulf.py",
 ]
 

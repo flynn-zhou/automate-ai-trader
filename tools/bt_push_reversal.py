@@ -154,7 +154,10 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
         fee_bps: float = 4.0,
         slip_bps: float = 1.0,
         symbol: str = "",
-        last_days: float = 0.0) -> int:
+        last_days: float = 0.0,
+        risk_mode: str = "pct",
+        atr_mult: float = 1.0,
+        atr_win: int = 14) -> int:
     # ★ 跨品种：`bt_zero_decomp` 的取数 SQL 用模块常量 `SYMBOL` 过滤。
     #   这里**在取数之前**改它，而不是另写一份 SQL —— 取数逻辑只许有一处。
     if symbol:
@@ -191,8 +194,22 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
     print("样本 %.1f 天 / %d 根 %s ｜ 存活 %.0f 分钟 = %d 根 ｜ 风险 %.2f%% ｜ "
           "止盈 %.1fR" % (span_days, len(bars), iv_name, horizon_min,
                           hz_bars, risk_frac * 100, rr))
-    print("成本：往返 %.1f bp 手续费 + %.1f bp 滑点 = **%.3fR**/笔"
-          % (1.0 * (2 * fee_bps), 1.0 * (2 * slip_bps), cost_r))
+    if risk_mode == "atr":
+        # ★ 这一行是「跨品种可比」的关键：固定 0.5% 等于多少个 ATR。
+        #   ATR% 越小 → 0.5% 相当于越宽的止损 → 同样的行情在 R 上被压得越小。
+        pcts = [atr_pct(bars, i, atr_win)
+                for i in range(atr_win, len(bars), max(1, len(bars) // 400))]
+        pcts = [x for x in pcts if x > 0]
+        ap = (sorted(pcts)[len(pcts) // 2]) if pcts else 0.0
+        print("风险口径：**ATR 归一** 1R = %.2f × ATR(%d)｜ATR 中位数 %.3f%% "
+              "｜固定 0.5%% 相当于 %.2f 个 ATR"
+              % (atr_mult, atr_win, ap * 100.0,
+                 (risk_frac / ap) if ap > 0 else float("nan")))
+        print("成本：往返 %.1fbp + %.1fbp 滑点，按每笔各自的 1R 折算（不再是常数）"
+              % (2 * fee_bps, 2 * slip_bps))
+    else:
+        print("成本：往返 %.1f bp 手续费 + %.1f bp 滑点 = **%.3fR**/笔"
+              % (1.0 * (2 * fee_bps), 1.0 * (2 * slip_bps), cost_r))
     print("一推 = tag ∈ %r ｜ direction = 市场实际走向 ｜ 交易 = %s"
           % (tuple(push_tags),
              "**顺着推**（突破延续）" if follow else "fade（力竭反转）"))
@@ -240,10 +257,24 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
         if follow:
             d = "up" if d == "down" else "down"
         p["trade_dir"] = d
-        g = BT.settle_r(bars, p["idx"], d, hz_bars,
-                        num_risk(bars, p["idx"], risk_frac), rr=rr)
+        # ★ 风险口径二选一：固定百分比 / ATR 倍数（波动率归一）。
+        #   ATR 模式下场笔成本不再是常数 —— 1R 的点数变了，同样的费率
+        #   折算成 R 就变了。这就是跨品种「毛 R」差异的来源，必须一起算。
+        entry = float(getattr(bars[p["idx"]], "c", 0.0) or 0.0)
+        if risk_mode == "atr":
+            rk = num_risk_atr(bars, p["idx"], atr_mult, atr_win)
+            if rk is None:
+                p["r_gross"] = p["r"] = None
+                p["cost_r"] = None
+                continue
+        else:
+            rk = num_risk(bars, p["idx"], risk_frac)
+        cr = (2.0 * (float(fee_bps) + float(slip_bps)) / 10000.0
+              * entry / rk) if rk > 0 else 0.0
+        p["cost_r"] = cr
+        g = BT.settle_r(bars, p["idx"], d, hz_bars, rk, rr=rr)
         p["r_gross"] = g
-        p["r"] = None if g is None else (g - cost_r)
+        p["r"] = None if g is None else (g - cr)
 
     def bucket(no):
         return [p["r"] for p in pushes if p["push_no"] == no
@@ -278,12 +309,23 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
     for no in (1, 2, 3, 4):
         groups.append(("第%d推" % no, lambda p, _n=no: p["push_no"] == _n))
     groups.append(("3推及以上", lambda p: p["push_no"] >= 3))
+    #   ★ ATR 模式下「每边可承受滑点」不能用单一 risk_frac 换算，
+    #     改用平均 1R/价格 的比例（等价于平均 risk_frac）。
+    avg_frac = risk_frac
+    if risk_mode == "atr":
+        fr = []
+        for p in pushes:
+            e = float(getattr(bars[p["idx"]], "c", 0.0) or 0.0)
+            a = atr_at(bars, p["idx"], atr_win)
+            if e > 0 and a > 0:
+                fr.append(atr_mult * a / e)
+        avg_frac = (sum(fr) / len(fr)) if fr else risk_frac
     for label, sel in groups:
         sub = [p for p in pushes if sel(p)]
         g = gross_mean(sub)
         if g != g:
             continue
-        bep = bep_slip_bps(g, risk_frac, fee_bps)
+        bep = bep_slip_bps(g, avg_frac, fee_bps)
         if bep != bep:
             read = "毛期望≤0，谈不了滑点"
         elif bep < 1.0:
@@ -317,7 +359,7 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
                                    lambda p, _n=no: p["push_no"] == _n)
         if nk <= 0 or lo != lo:
             continue
-        sig_slip = slip_bps + lo * risk_frac * 10000.0 / 2.0
+        sig_slip = slip_bps + lo * avg_frac * 10000.0 / 2.0
         note = ("仍在 %.1fbp 以内 → 站得住" % sig_slip) if sig_slip >= slip_bps \
             else "**已跨 0，靠滑点解释不掉**"
         print("%-16s %6d %10.3f %14.3f  %s"
@@ -326,7 +368,7 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
               % ("", "", "", "", sig_slip))
     nk, m, lo, hi = cluster_ci(pushes, cluster_gap, lambda p: p["push_no"] >= 3)
     if nk > 0 and lo == lo:
-        sig_slip = slip_bps + lo * risk_frac * 10000.0 / 2.0
+        sig_slip = slip_bps + lo * avg_frac * 10000.0 / 2.0
         print("%-16s %6d %10.3f %14.3f  → 显著性最多容忍 **%.1fbp/边**"
               % ("3推及以上", nk, m, lo, sig_slip))
 
@@ -424,6 +466,36 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
             print("%-24s %6d %6d %10.3f  [%+.3f, %+.3f]  %s"
                   % (label, nk, cnt, m, lo, hi,
                      cluster_verdict(nk, lo, hi)))
+
+    # ---- 因果准入检验（防「品种门槛」事后拟合）----
+    #   ★ 如果你打算写「毛 R 达到某个门槛才做这个品种」，那个门槛几乎一定
+    #     是在全样本上回头挑的。正确做法：**只用前半段**（因果可得）算毛 R，
+    #     跟**成本 0.200R**（测量值，不是拟合值）比，决定做不做；
+    #     再用**后半段**的净 R 检验这个决定对不对。
+    ok = [p for p in pushes if p["r"] is not None]
+    if len(ok) >= 40:
+        tmin = min(int(p["ts"]) for p in ok)
+        tmax = max(int(p["ts"]) for p in ok)
+        mid = (tmin + tmax) // 2
+        a1 = [p for p in ok if int(p["ts"]) <= mid]
+        a2 = [p for p in ok if int(p["ts"]) > mid]
+        g1 = gross_mean(a1)
+        c1 = (sum(p["cost_r"] for p in a1) / len(a1)) if a1 else 0.0
+        n2 = [p["r"] for p in a2]
+        print()
+        print("-" * 88)
+        print("因果准入检验（前半段定决策 → 后半段验收）")
+        print("-" * 88)
+        print("前半段：n=%d  毛 R = %+.3f ｜ 成本 = %.3fR  →  %s"
+              % (len(a1), g1, c1,
+                 "✅ 准入（毛 R 高于成本）" if g1 > c1 else
+                 "❌ 不准入（毛 R 不高于成本）"))
+        if n2:
+            m2, lo2, hi2 = mean_ci(n2)
+            print("后半段（样本外）：n=%d  净 R = %+.3f  [%+.3f, %+.3f]  →  %s"
+                  % (len(n2), m2, lo2, hi2, BT._verdict(lo2, hi2)))
+        print("★ 读法：准入了但后半段跨 0 = 门槛没用；不准入且后半段确实不行")
+        print("   = 门槛有用。**这才叫「用前半段决定、后半段验收」。**")
 
     # ---- 两条推论 ----
     print()
@@ -594,10 +666,52 @@ def bep_slip_bps(gross, risk_frac, fee_bps):
     return v if gross > 0 else float("nan")
 
 
+
+def atr_at(bars, i, n):
+    """入场那根**之前** n 根的平均真实波幅（价格单位）。
+
+    ★ 不含当根：当根的高低价是入场时刻已知的，但用它会把止损距离和
+      「这笔交易本身的结果」耦合起来（结果好 → 波动大 → 止损宽）。
+      用之前 n 根是纯历史信息，没有这个问题。
+    """
+    lo = max(0, int(i) - int(n))
+    if lo >= int(i):
+        return 0.0
+    trs = []
+    for k in range(lo, int(i)):
+        h = float(getattr(bars[k], "h", 0.0) or 0.0)
+        l = float(getattr(bars[k], "l", 0.0) or 0.0)
+        pc = float(getattr(bars[k - 1], "c", bars[k].c) or bars[k].c) if k > 0 \
+            else l
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    return (sum(trs) / len(trs)) if trs else 0.0
+
+
+def atr_pct(bars, i, n):
+    """ATR 占价格的比例 —— 用来判断「固定 0.5% 对不同品种意味着多少 ATR」。"""
+    a = atr_at(bars, i, n)
+    p = float(getattr(bars[i], "c", 0.0) or 0.0)
+    return (a / p) if p > 0 else 0.0
+
+
 def num_risk(bars, i, frac):
     """风险 = 入场价 × frac（1R 的点数）。"""
     entry = float(getattr(bars[i], "c", 0.0) or 0.0)
     return max(1e-9, abs(entry) * float(frac))
+
+
+def num_risk_atr(bars, i, mult, win):
+    """风险 = mult × ATR（波动率归一模式）。ATR 为 0 时返回 None（丢弃该笔）。
+
+    ★ 为什么必须做这一步：跨品种比较时 1R 一直取「固定 0.5%」，但四个品种的
+      15m ATR% 差一倍（0.278% BTC vs 0.505% SOL）—— 同一个 0.5% 对低波动品种
+      是 1.8 个 ATR（宽止损、2R 目标更远），对高波动品种只有 1.0 个 ATR。
+      于是「毛 R」的品种差异会**混进止损距离的差异**，把波动率当成信号强度。
+    """
+    a = atr_at(bars, i, win)
+    if a <= 0:
+        return None
+    return max(1e-9, float(mult) * a)
 
 
 def mean_ci(xs):
@@ -627,6 +741,12 @@ def _var(xs, m):
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="带量三推（区间突破口径）")
+    ap.add_argument("--risk-mode", default="pct", choices=("pct", "atr"),
+                    help="pct = 固定百分比 1R；atr = 波动率归一 1R")
+    ap.add_argument("--atr-mult", type=float, default=1.0,
+                    help="ATR 模式下 1R = N × ATR")
+    ap.add_argument("--atr-win", type=int, default=14,
+                    help="ATR 回看根数（不含入场那根）")
     ap.add_argument("--last-days", type=float, default=0.0,
                     help="只分析最近 N 天（0 = 全样本）；用于重叠窗口核对")
     ap.add_argument("--symbol", default="",
@@ -656,7 +776,8 @@ def main(argv=None):
     tags = tuple(x.strip() for x in a.push_tags.split(",") if x.strip())
     return run(a.db, a.range_db, iv, a.horizon_min, a.risk_frac, a.rr, tags,
                a.follow, a.vol_mult, a.vol_win, a.fee_bps, a.slip_bps,
-               a.symbol, a.last_days)
+               a.symbol, a.last_days, a.risk_mode, a.atr_mult,
+               a.atr_win)
 
 
 if __name__ == "__main__":

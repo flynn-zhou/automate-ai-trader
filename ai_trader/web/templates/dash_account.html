@@ -3,6 +3,7 @@
 
 {% block head %}
 <link rel="stylesheet" href="/static/account.css">
+<link rel="stylesheet" href="/static/account_flow.css">
 {% endblock %}
 
 {% block body %}
@@ -138,6 +139,29 @@
     <div id="acct-side-body"></div>
   </aside>
 
+  {# 层 6 · 决策流三块（2026-12-03 用户要求：信号、决策流、计算过程、结果
+     都在账户流场显示）。数据只来自 /api/trade/decisions，前端不重算任何数字。
+
+     ★ 为什么三块并排而不是叠在 canvas 上：
+       canvas 那层是「账户发生了什么」，这三块是「系统为什么这么做」。
+       两件事混在一层，出问题时眼睛分不清该看哪个。 #}
+  <div id="acct-flow">
+    <section aria-label="策略塔">
+      <div class="fl-title"><span>策略塔</span><span class="fl-sub">8 条通道</span></div>
+      <div id="flow-tower"></div>
+    </section>
+    <section aria-label="信号总线">
+      <div class="fl-title"><span>信号总线</span><span class="fl-sub">最近 24 条</span></div>
+      <div id="flow-bus"></div>
+    </section>
+    <section aria-label="定仓演算">
+      <div class="fl-title">
+        <span>定仓演算</span><span id="flow-stamp" class="fl-sub">--</span>
+      </div>
+      <div id="flow-sizing"></div>
+    </section>
+  </div>
+
   {# 层 5 · 证据带：默认 1 行（最新一条），L 或点击展开到 40% #}
   <section id="acct-drawer" aria-label="证据带">
     <div id="acct-drawer-head">
@@ -156,4 +180,5 @@
   <div id="acct-toast" class="acct-hide"></div>
 </div>
 <script src="/static/account.js"></script>
+<script src="/static/account_flow.js"></script>
 {% endblock %}

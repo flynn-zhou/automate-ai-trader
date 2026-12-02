@@ -1,0 +1,95 @@
+/* 账户流场 · 决策流三块（2026-12-03）
+ * 前置：account.css 里的变量（--acct-dim 等）。这里只加新块的样式，
+ * 不改既有规则 —— 账户流场的 canvas 层与证据带不受影响。
+ */
+
+/* ---------------- 容器 ---------------- */
+#acct-flow {
+  position: relative;
+  margin: 10px 12px 0;
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  font: 12px/1.45 var(--acct-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--acct-dim, #93a7bb);
+}
+#acct-flow .fl-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin: 0 0 6px;
+  font-size: 11px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--acct-dim, #93a7bb);
+  opacity: .85;
+}
+#acct-flow .fl-title .fl-sub { letter-spacing: 0; text-transform: none; opacity: .7; }
+
+/* ---------------- 策略塔 ---------------- */
+#flow-tower { display: flex; flex-direction: column; gap: 3px; }
+.ft-row {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, .02);
+}
+.ft-bar { height: 6px; border-radius: 3px; background: #3f4d5c; }
+.ft-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ft-state { font-size: 11px; opacity: .9; white-space: nowrap; }
+.ft-ts { font-size: 11px; opacity: .55; font-variant-numeric: tabular-nums; }
+
+/* 在管：绿；被拦：橙；空转：灰且整体压暗 —— 空转必须看得见 */
+.ft-live .ft-bar { background: #2fbf71; box-shadow: 0 0 8px rgba(47, 191, 113, .45); }
+.ft-live .ft-state { color: #2fbf71; }
+.ft-blocked .ft-bar { background: #e0913a; box-shadow: 0 0 8px rgba(224, 145, 58, .4); }
+.ft-blocked .ft-state { color: #e0913a; }
+.ft-idle { opacity: .45; }
+.ft-idle .ft-bar { background: #44515f; }
+.ft-idle .ft-state { color: #7d8b9a; }
+.ft-error, .fb-empty, .fs-empty {
+  padding: 8px; border-radius: 6px;
+  background: rgba(255, 255, 255, .03);
+  color: var(--acct-dim, #93a7bb); opacity: .8;
+}
+
+/* ---------------- 信号总线 ---------------- */
+#flow-bus { display: flex; flex-direction: column; gap: 2px; max-height: 236px; overflow-y: auto; }
+.fb-item {
+  display: grid;
+  grid-template-columns: 8px 52px minmax(0, 118px) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.fb-item:hover { background: rgba(255, 255, 255, .045); }
+.fb-dot { width: 6px; height: 6px; border-radius: 50%; background: #44515f; align-self: center; }
+.fb-armed .fb-dot { background: #2fbf71; box-shadow: 0 0 6px rgba(47, 191, 113, .6); }
+.fb-blocked .fb-dot { background: #e0913a; box-shadow: 0 0 6px rgba(224, 145, 58, .55); }
+.fb-t { opacity: .55; font-variant-numeric: tabular-nums; }
+.fb-k { color: #cfdae6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fb-x { opacity: .72; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fb-blocked .fb-x { color: #e8b273; opacity: .95; }
+
+/* ---------------- 定仓演算 ---------------- */
+#flow-sizing { display: flex; flex-direction: column; gap: 6px; max-height: 236px; overflow-y: auto; }
+.fs-card {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .03);
+  border-left: 2px solid #2f6fb0;
+}
+.fs-head { color: #cfdae6; margin-bottom: 3px; }
+.fs-line { font-variant-numeric: tabular-nums; opacity: .92; }
+.fs-line b { color: #eaf2fa; font-weight: 600; }
+.fs-why { margin-top: 3px; font-size: 11px; opacity: .6; }
+
+/* 窄屏：三块竖排 */
+@media (max-width: 980px) {
+  #acct-flow { grid-template-columns: 1fr; }
+  #flow-bus, #flow-sizing { max-height: 180px; }
+}

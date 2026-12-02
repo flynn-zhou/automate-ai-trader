@@ -5858,8 +5858,20 @@ class DecisionEngine:
         #   然后跳过这条预期 —— 静默失效，正是本项目最难查的一类）。
         #   所以一律用 `dataclasses.replace` 造新对象。
         patch = {}
-        if not int(getattr(th, "horizon_bars", 0) or 0) \
+        # ★ HORIZON-1（2026-12-02）：新行写 `horizon_min`（分钟），
+        #   老行只有 `horizon_bars`（根数，两条路径两种时长）。
+        #   这里补 `horizon_min` 的同时把 `horizon_bars` 清成 0 ——
+        #   不清的话老行会**两条闸同时生效**，实际等多久取决于哪条先到，
+        #   而两条差 3 倍（60 vs 180 分钟）。
+        _hz_new = int(getattr(params, "horizon_min", 0) or 0)
+        _hz_old = int(getattr(th, "horizon_min", 0) or 0)
+        if _hz_new > 0 and _hz_old <= 0:
+            patch["horizon_min"] = _hz_new
+            patch["horizon_bars"] = 0
+        elif _hz_old <= 0 \
+                and not int(getattr(th, "horizon_bars", 0) or 0) \
                 and int(getattr(params, "horizon_bars", 0) or 0) > 0:
+            # 极老配置（params 还只有根数口径）：原样补，行为不变。
             patch["horizon_bars"] = int(params.horizon_bars)
         if not float(getattr(th, "surprise_pts", 0.0) or 0.0) \
                 and float(getattr(params, "surprise_pts", 0.0) or 0.0) > 0:

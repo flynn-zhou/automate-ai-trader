@@ -44,6 +44,14 @@ CREATE TABLE IF NOT EXISTS pending_theses (
     stop_price      REAL NOT NULL DEFAULT 0,
     target_price    REAL NOT NULL DEFAULT 0,
     order_type      TEXT NOT NULL DEFAULT 'LIMIT',
+    -- 挂单存活时间闸。★ HORIZON-1（2026-12-02）：`horizon_min`（分钟）是
+    --   现在的口径；`horizon_bars`（根数）只给 2026-12-02 之前的老行退回旧
+    --   语义用。两者**不同时生效**：写了 horizon_min 就把 horizon_bars 清 0。
+    --
+    --   为什么必须换单位：同一个数字在两条路径上是两个时长 ——
+    --   细周期（5m 挂单）12 根 = 60 分钟，粗周期（15m 挂单）12 根
+    --   = 180 分钟，**差 3 倍且不报错**。用户口径是 90 分钟，两条都错。
+    horizon_min     INTEGER NOT NULL DEFAULT 0,
     horizon_bars    INTEGER NOT NULL DEFAULT 0,
     stale_distance  REAL NOT NULL DEFAULT 0,
     surprise_pts    REAL NOT NULL DEFAULT 0,
@@ -222,6 +230,19 @@ class PendingThesisStore:
                 "ALTER TABLE pending_theses"
                 " ADD COLUMN next_bar_ts INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
+        # ★ HORIZON-1（2026-12-02）：挂单存活时间闸改用**分钟**。
+        #   与上面几列同款，SCHEMA 改了但老库不会自动长列。
+        #
+        #   ★ 这里**不回填**：`horizon_bars` 是「根数」，而它在两条路径上
+        #     是两个时长（5m 路径 12 根 = 60 分钟，15m 路径 12 根
+        #     = 180 分钟）—— 光看一个数字推不出「当时挂单用的是哪条时钟」，
+        #     任何反推都是猜。老行保持 `horizon_min=0`，由 `_horizon_expired`
+        #     退回按根数判（行为不变），它们下次重新挂单就写上分钟，自然迁移。
+        if "horizon_min" not in have:
+            self._conn.execute(
+                "ALTER TABLE pending_theses"
+                " ADD COLUMN horizon_min INTEGER NOT NULL DEFAULT 0")
+            self._conn.commit()
         self.backfill_armed_bar_ts()
 
     def backfill_armed_bar_ts(self) -> int:
@@ -286,6 +307,11 @@ class PendingThesisStore:
         sets = ", ".join("%s=excluded.%s" % (f, f) for f in FIELDS)
         extra = ("state", "next_index", "next_bar_ts", "armed_at_bar",
                  "armed_at_sub_ts",
+                 # ★ HORIZON-1（2026-12-02）：挂单存活时间闸改用分钟口径。
+                 #   `horizon_bars` 已经在 `FIELDS` 里（建表顺序），这里不能
+                 #   再写一次 —— 重复列名会让 INSERT 直接报错。它是「根数」
+                 #   旧口径，只给 2026-12-02 之前的老行退回旧语义用。
+                 "horizon_min",
                  "armed_bar_ts", "fill_bar_ts",
                  "armed_ref_close", "ambiguous", "note", "updated_ts")
         cols2 = cols + ", " + ", ".join(extra)
@@ -295,6 +321,7 @@ class PendingThesisStore:
         vals += [row.get("state", "EXPECTED"), int(row.get("next_index", 0)),
                  int(row.get("next_bar_ts") or 0),
                  row.get("armed_at_bar"), row.get("armed_at_sub_ts"),
+                 int(row.get("horizon_min") or 0),
                  row.get("armed_bar_ts"),
                  int(row.get("fill_bar_ts") or 0),
                  row.get("armed_ref_close"),
@@ -457,7 +484,11 @@ def row_of(thesis, *, state: str, next_index: int,
         "family": thesis.family, "order_price": thesis.order_price,
         "stop_price": thesis.stop_price, "target_price": thesis.target_price,
         "order_type": thesis.order_type,
-        "horizon_bars": int(thesis.horizon_bars),
+        # ★ HORIZON-1：两个口径都写。`horizon_min` 是现在的真相，
+        #   `horizon_bars` 是 2026-12-02 之前的老语义（根数），
+        #   新对象上它恒为 0（`to_thesis` 里写明）。
+        "horizon_min": int(getattr(thesis, "horizon_min", 0) or 0),
+        "horizon_bars": int(getattr(thesis, "horizon_bars", 0) or 0),
         "stale_distance": float(thesis.stale_distance),
         "surprise_pts": float(getattr(thesis, "surprise_pts", 0.0) or 0.0),
         "bar_ts": int(bar_ts or 0),
@@ -480,6 +511,9 @@ def thesis_of(row: Dict[str, Any]):
         stop_price=float(row["stop_price"]),
         target_price=float(row["target_price"]),
         order_type=row["order_type"],
+        # ★ HORIZON-1：两个口径都要原样重建 —— 少接一个，老行就会
+        #   从「按根数超期」退化成「永不过期」（静默）。
+        horizon_min=int(row.get("horizon_min") or 0),
         horizon_bars=int(row["horizon_bars"]),
         stale_distance=float(row["stale_distance"]),
         surprise_pts=float(row.get("surprise_pts") or 0.0),

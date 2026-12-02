@@ -277,6 +277,24 @@ class Thesis:
     stop_price: float
     target_price: float
     order_type: str = ORDER_LIMIT
+    #: ★★ HORIZON-1（2026-12-02）：挂单最多等多久，单位**分钟**。
+    #:
+    #:   为什么必须换成分钟：`horizon_bars` 是「根数」，而同一个数字在
+    #:   两条路径上是**两个不同的时长** ——
+    #:
+    #:     · 细周期路径（5m 挂单）：12 根 = 60 分钟
+    #:     · 粗周期路径（15m 挂单）：12 根 = 180 分钟
+    #:
+    #:   差 3 倍，而且**都不报错**。用户 2026-12-02 的口径是
+    #:   「第三根引线可以最多再等 **6 根 15m** 的 K 线走完，还不成交就算了」
+    #:   = **90 分钟**，两条路径一条 60、一条 180，全错。
+    #:
+    #:   现在判超期只比**时长**（毫秒），跟「哪条时钟」彻底解耦。
+    #:   `horizon_bars` 保留给**老行**（2026-12-02 之前落库、没有
+    #:   `horizon_min` 列的行）退回旧语义，新行一律走分钟。
+    horizon_min: int = 0
+    #: 旧口径：挂上之后最多等几根（根数，时钟由挂单周期决定）。
+    #: ★ 只在 `horizon_min == 0`（老行）时才被用到，见 `horizon_min` 的注释。
     horizon_bars: int = 0
     note: str = ""
     #: 策略家族（``reversal`` / ``trend``）—— 决定失效判据的轴。
@@ -410,6 +428,8 @@ class Thesis:
                 raise ValueError(
                     "做多：止盈必须高于挂单价（%.2f vs %.2f）"
                     % (self.target_price, self.order_price))
+        if self.horizon_min < 0:
+            raise ValueError("horizon_min 不能为负（单位：分钟）")
         if self.horizon_bars < 0:
             raise ValueError("horizon_bars 不能为负")
         if self.surprise_pts < 0:
@@ -1345,16 +1365,23 @@ def run(thesis: Thesis,
                 #   「挂单，容忍5/6/7……直到不满足撤单或者成交」）。
                 #   放在成交判定**之后**：同一根既到期又成交，按成交算
                 #   （成交是价格事实，到期只是时间到了）。
+                #
+                # ★★ HORIZON-1（2026-12-02）：阈值改由 `_horizon_expired`
+                #   判 —— 它比的是**时长**，不再是「根数」。同一句
+                #   `horizon_bars=12` 在 5m 路径上是 60 分钟、在 15m 路径上
+                #   是 180 分钟，差 3 倍且不报错（用户口径是 90 分钟）。
                 if (not filled and armed_at_sub_ts is not None
-                        and thesis.horizon_bars
+                        and _horizon_active(thesis)
                         and int(entry_interval_ms) > 0):
-                    _elapsed = (sb_ts - armed_at_sub_ts) // int(entry_interval_ms)
-                    if _elapsed >= int(thesis.horizon_bars):
+                    _expired, _elapsed_ms = _horizon_expired(
+                        thesis, sb_ts - int(armed_at_sub_ts),
+                        int(entry_interval_ms))
+                    if _expired:
                         emit(EXPIRED, PENDING,
-                             "挂单超过 %d 根 5m 仍未成交 → 撤单"
-                             % int(thesis.horizon_bars),
+                             "挂单超过 %s 仍未成交 → 撤单"
+                             % _horizon_desc(thesis, _elapsed_ms),
                              {"armed_sub_ts": armed_at_sub_ts, "now_sub_ts": sb_ts,
-                              "elapsed_bars": int(_elapsed),
+                              "elapsed_ms": int(_elapsed_ms),
                               "cancel_reason": "thesis_expired"},
                              sb_ts,
                              Action(kind="cancel", thesis_id=thesis.thesis_id,
@@ -1580,6 +1607,62 @@ def _close_on_invalidation(thesis: Thesis, bar: Any, ev: Dict[str, Any],
     return True
 
 
+#: 一分钟的毫秒数。超期阈值统一用分钟表达（`Thesis.horizon_min`）。
+_MINUTE_MS = 60_000
+
+
+def _horizon_active(thesis: Thesis) -> bool:
+    """这笔 thesis 到底有没有「挂单存活时间闸」。
+
+    ★ 两条来源必须都看：新行用 `horizon_min`，2026-12-02 之前落库的老行
+      只有 `horizon_bars`。只看其中一个，老行就会**永不过期**（而那是静默的）。
+    """
+    return (int(getattr(thesis, "horizon_min", 0) or 0) > 0
+            or int(getattr(thesis, "horizon_bars", 0) or 0) > 0)
+
+
+def _horizon_expired(thesis: Thesis, elapsed_ms: int, bar_ms: int):
+    """挂单超期了吗？返回 ``(是否超期, 实际经过了多久毫秒)``。
+
+    ★★ HORIZON-1（2026-12-02）：**比时长，不比根数。**
+
+      原来两条路径各自拿「根数」跟同一个 `horizon_bars` 比：
+
+        · 细周期（5m 挂单）：`(sb_ts - armed_at_sub_ts) // 300_000 >= 12` → 60 分钟
+        · 粗周期（15m 挂单）：`(ts - armed_bar_ts) // 900_000 >= 12`      → 180 分钟
+
+      同一个字段、同一个数字，**差 3 倍**，而且两条都不报错 —— 典型的
+      「同一字段两个语义」。用户口径是「最多再等 6 根 15m」= **90 分钟**，
+      两条路径一条 60、一条 180，**全错**。
+
+      现在 `horizon_min > 0` 的（新行）只比毫秒，跟哪条时钟无关；
+      `horizon_min == 0` 的（老行）退回根数，保持历史行为不变 ——
+      老行第一次重新挂单就会写上 `horizon_min`，自然迁移。
+    """
+    # ★ 负时长（时钟回拨 / 乱序）夹到 0。
+    #   这是**防御性**的：`hz_min > 0` 时负数不可能 ≥ 阈值、`nb > 0` 时
+    #   负数整除也不可能是正数，所以**布尔判据用不到它**（变异门禁里
+    #   没有对应的锚点 —— 那行改掉不影响任何行为）。留着的理由只有一个：
+    #   `_horizon_desc` 不该打出「-5 分钟」这种话。
+    ms = max(0, int(elapsed_ms or 0))
+    hz_min = int(getattr(thesis, "horizon_min", 0) or 0)
+    if hz_min > 0:
+        return ms >= hz_min * _MINUTE_MS, ms
+    nb = int(getattr(thesis, "horizon_bars", 0) or 0)
+    if nb <= 0 or int(bar_ms or 0) <= 0:
+        return False, ms
+    return (ms // int(bar_ms)) >= nb, ms
+
+
+def _horizon_desc(thesis: Thesis, elapsed_ms: int) -> str:
+    """人话描述（进 `Transition.reason`，归因靠它）。"""
+    hz_min = int(getattr(thesis, "horizon_min", 0) or 0)
+    if hz_min > 0:
+        return "%d 分钟（阈值 %d 分钟）" % (int(elapsed_ms) // _MINUTE_MS, hz_min)
+    return "%d 根（阈值 %d 根，旧口径）" % (
+        int(elapsed_ms) // 900_000, int(getattr(thesis, "horizon_bars", 0) or 0))
+
+
 def step(thesis: Thesis,
          bars: Sequence[Any],
          book: LineBook,
@@ -1693,24 +1776,30 @@ def _armed_coarse_checks(thesis: Thesis, verdict: str, ev: Dict[str, Any],
                         reason="thesis_stale",
                         state_after=CANCELLED))
             return
-    if thesis.horizon_bars and armed_at_bar is not None:
+    if _horizon_active(thesis) and armed_at_bar is not None:
         # ★★ FREEZE-1：超期计数也改用**时间戳**。原来用 `i - armed_at_bar`
         #   的下标差，而下标会随 deque 滑动失真：挂单那根从队尾左移，
         #   存着的 armed_at_bar 却不变，差值恒为 0 → 超期永不触发。
         #   时间戳版本对「缓冲滑没滑过」完全不敏感。
+        #
+        # ★★ HORIZON-1（2026-12-02）：两条路径（细 5m / 粗 15m）现在走
+        #   **同一个** `_horizon_expired`，比的是时长。原来这里写死
+        #   `900_000` 拿根数比，跟细周期路径的 `entry_interval_ms` 差 3 倍。
         _bar_ts = int(ts or 0)
-        _elapsed_coarse = None
+        _elapsed_ms = None
         if armed_bar_ts is not None and _bar_ts > 0:
-            _elapsed_coarse = (int(ts) - int(armed_bar_ts)) // 900_000
-        if _elapsed_coarse is None:
-            _elapsed_coarse = i - armed_at_bar
-        if _elapsed_coarse >= int(thesis.horizon_bars):
+            _elapsed_ms = _bar_ts - int(armed_bar_ts)
+        if _elapsed_ms is None:
+            # 没有粗周期时间戳（极老数据）→ 退回「按根数」的旧算法。
+            _elapsed_ms = (i - int(armed_at_bar)) * 900_000
+        _expired, _elapsed_ms = _horizon_expired(thesis, _elapsed_ms, 900_000)
+        if _expired:
             emit(EXPIRED, PENDING,
-                 "挂单超过 %d 根仍未成交 → 撤单"
-                 % thesis.horizon_bars,
+                 "挂单超过 %s 仍未成交 → 撤单"
+                 % _horizon_desc(thesis, _elapsed_ms),
                  {"armed_at_bar": armed_at_bar, "now_bar": i,
                   "armed_bar_ts": armed_bar_ts,
-                  "elapsed_bars": int(_elapsed_coarse),
+                  "elapsed_ms": int(_elapsed_ms),
                   "cancel_reason": "thesis_expired"},
                  ts,
                  Action(kind="cancel", thesis_id=thesis.thesis_id,

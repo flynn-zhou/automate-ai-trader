@@ -296,14 +296,24 @@ class PendingParams:
     slippage_ticks: float = 10.0    # = 1.0 点（tick_size 0.1）
 
     # ---- 挂单存活
-    #: 挂上之后最多等几根 **15m**（0 = 不设时间闸，只交给失效判据）。
+    #: 挂上之后最多等**几分钟**（0 = 不设时间闸，只交给失效判据）。
     #:
-    #: ★ 2026-11-17 从 0 改成 12（= 3 小时）。实测挂单到成交的间隔：
-    #:   中位 1 根 / 75% 7 根 / 90% 79 根；而未成交的那些一直挂着 ——
-    #:   最长一条挂到 18 根（4.5 小时）才被撤。那是完全没有信息的仓位
-    #:   占着资金，正是时间闸该清掉的。
-    #: ★ 这是**初值**，和 stop_frac 一样没有回测支撑。
-    horizon_bars: int = 12
+    #: ★★ HORIZON-1（2026-12-02）：从「根数」改成**分钟**。
+    #:
+    #:   原来这里是 `horizon_bars: int = 12`，而「根」在两条路径上是两个
+    #:   不同时长：5m 路径 12 根 = 60 分钟，15m 路径（`thesis.py` 里写死
+    #:   `900_000`）12 根 = 180 分钟。**同一字段差 3 倍，都不报错。**
+    #:
+    #:   用户 2026-12-02 口径：「第三根引线可以最多再等 **6 根 15m** 的
+    #:   K 线走完，还不成交就算了」。6 × 15m = **90 分钟**。
+    #:   90 分钟是**连续口径**（不是卡 15m 收盘边界）—— 到点就撤，
+    #:   不会因为边界对齐而多等最多 15 分钟；而且细周期路径本来就是
+    #:   5m 粒度，改的是数值不是结构。
+    #:
+    #:   历史依据（2026-11-17）：挂单到成交的间隔 中位 1 根 / 75% 7 根 /
+    #:   90% 79 根；最长一条挂到 18 根（4.5 小时）才被撤。90 分钟落在
+    #:   「能等到绝大多数正常成交、又不会长期占着资金」的位置。
+    horizon_min: int = 90
     #: ★ 成交之后最多持几根（0 = 不限）。2026-11-17 新增。
     #:
     #: 以前 `horizon_bars` **只管挂单**，成交之后没有任何时间闸 ——
@@ -2544,7 +2554,10 @@ def to_thesis(plan: Plan, thesis_id: str = "",
                   order_price=plan.order_price, stop_price=plan.stop_price,
                   target_price=plan.target_price,
                   order_type=plan.order_type,
-                  horizon_bars=params.horizon_bars,
+                  # ★ HORIZON-1：新行只写分钟口径；`horizon_bars` 留给
+                  #   2026-12-02 之前落库的老行退回旧语义（见 Thesis 注释）。
+                  horizon_min=int(params.horizon_min),
+                  horizon_bars=0,
                   stale_distance=stale,
                   surprise_pts=params.surprise_pts,
                   family=plan.family,

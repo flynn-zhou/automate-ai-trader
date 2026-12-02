@@ -236,8 +236,12 @@ def test_clean_fill_is_not_flagged_ambiguous():
 # ------------------------------------------------------- 3. 时间闸
 
 def test_default_horizon_is_set():
-    """默认不再是 0（不限制）。"""
-    assert P.PendingParams().horizon_bars == 12
+    """★ HORIZON-1（2026-12-02）：默认改成 **90 分钟**（6 根 15m）。
+
+    原来是 `horizon_bars = 12` —— 而「根」在 5m 路径上是 60 分钟、
+    15m 路径上是 180 分钟，同一字段两种时长。现在只有一个分钟口径。
+    """
+    assert P.PendingParams().horizon_min == 90
 
 
 def test_plan_carries_the_horizon_to_the_thesis():
@@ -246,18 +250,21 @@ def test_plan_carries_the_horizon_to_the_thesis():
                   bar_index=0, bar_ts=T0, order_price=100.0,
                   stop_price=110.0, target_price=90.0)
     th = P.to_thesis(plan)
-    assert th.horizon_bars == 12
+    assert th.horizon_min == 90
+    assert th.horizon_bars == 0, "新行不该再写根数口径（两条闸会同时生效）"
 
 
 def test_armed_order_expires_after_the_horizon():
-    """挂单超过 horizon 根仍未成交 → EXPIRED。
+    """挂单超过 horizon 仍未成交 → EXPIRED。
 
     ★ 这里是**反证**式的：如果不设闸，这条会一直 ARMED 到序列结束。
       实测未成交的一条挂到 18 根（4.5 小时）还挂着 —— 完全没信息的仓位。
+    ★ HORIZON-1：单位是**分钟**（老口径 `horizon_bars` 仍支持，见
+      `test_pending_horizon.py`）。3 根 15m = 45 分钟。
     """
     th = T.Thesis("hz", "测试", T.DOWN, order_price=50.0,
                   stop_price=60.0, target_price=40.0,
-                  order_type=T.ORDER_STOP, horizon_bars=3)
+                  order_type=T.ORDER_STOP, horizon_min=45)
     # 价格一直在 200 附近：永远碰不到 50 的挂单价
     bars = [Bar(T0 + i * M15, 200.0, 205.0, 195.0, 200.0, 1.0)
             for i in range(12)]

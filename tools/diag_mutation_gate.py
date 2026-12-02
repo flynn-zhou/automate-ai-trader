@@ -1375,6 +1375,96 @@ MUTATIONS = [
         "no_fast_line → 生产永远出不了计划",
         "tests/test_wicks_rewrite.py",
     ),
+    # ---------------------------------------------------------------- HORIZON-1
+    (
+        "超期_只按根数不按分钟",
+        "ai_trader/trading/thesis.py",
+        "    hz_min = int(getattr(thesis, \"horizon_min\", 0) or 0)\n"
+        "    if hz_min > 0:\n"
+        "        return ms >= hz_min * _MINUTE_MS, ms\n",
+        "    hz_min = int(getattr(thesis, \"horizon_min\", 0) or 0)\n"
+        "    if False:\n"
+        "        return ms >= hz_min * _MINUTE_MS, ms\n",
+        "★ 忽略分钟口径 = 退回「同一字段两种时长」（5m 路径 60 分钟 / 15m 路径 "
+        "180 分钟），用户口径是 90 分钟，两条全错",
+        "tests/test_pending_horizon.py",
+    ),
+    (
+        "超期_分钟换算成秒",
+        "ai_trader/trading/thesis.py",
+        "        return ms >= hz_min * _MINUTE_MS, ms\n",
+        "        return ms >= hz_min * 1000, ms\n",
+        "★ 90 分钟当 90 秒 = 90 秒就撤单，所有挂单都活不到成交",
+        "tests/test_pending_horizon.py",
+    ),
+    (
+        "超期_老行永不超期",
+        "ai_trader/trading/thesis.py",
+        "    nb = int(getattr(thesis, \"horizon_bars\", 0) or 0)\n",
+        "    nb = 0\n",
+        "★ 老行（horizon_min=0）退回根数这条腿断了 → 2026-12-02 之前落库的"
+        "挂单**永不过期**，而且完全静默",
+        "tests/test_pending_horizon.py",
+    ),
+    (
+        "超期_挂单参数退回根数口径",
+        "ai_trader/trading/pending_plan.py",
+        "    horizon_min: int = 90\n",
+        "    horizon_min: int = 0\n",
+        "★ 0 = 不设闸；生产参数退回 0 等于挂单永不过期（静默失效）",
+        "tests/test_pending_horizon.py",
+    ),
+    (
+        "超期_落库两个口径同时写",
+        "ai_trader/trading/pending_plan.py",
+        "                  horizon_min=int(params.horizon_min),\n"
+        "                  horizon_bars=0,\n",
+        "                  horizon_min=int(params.horizon_min),\n"
+        "                  horizon_bars=12,\n",
+        "★ 两条闸同时生效 → 实际等多久取决于哪条先到，而它们差 3 倍",
+        "tests/test_pending_horizon.py",
+    ),
+    # ---------------------------------------------------------------- THREEPUSH-1
+    (
+        "三推_均量含当根",
+        "ai_trader/trading/three_push.py",
+        "    prior = [float(getattr(b, \"v\", 0.0) or 0.0) for b in bars[lo:i]]\n",
+        "    prior = [float(getattr(b, \"v\", 0.0) or 0.0) for b in bars[lo:i + 1]]\n",
+        "★ 均量含当根 = 天量把自己稀释掉（分子分母同时变大），"
+        "「放量」永远判不出来",
+        "tests/test_three_push.py",
+    ),
+    (
+        "三推_没有回撤也算新推",
+        "ai_trader/trading/three_push.py",
+        "                elif retrace >= float(pullback_frac) * prev_span:\n",
+        "                elif True:\n",
+        "★ 回撤条件去掉 = 单边趋势里每根新高都算一推（实测第 4 推 229 个），"
+        "「三推」这个词彻底失去意义",
+        "tests/test_three_push.py",
+    ),
+    (
+        "三推_力竭后不重置序列",
+        "ai_trader/trading/three_push.py",
+        "            if push_no >= int(max_pushes):\n"
+        "                # ★ 结构**完成**（三推到位 = 力竭）。之后同向的新极值\n"
+        "                #   属于**下一段**结构，从第 1 推重新数。\n"
+        "                state.pop(direction, None)\n",
+        "            if False:\n"
+        "                state.pop(direction, None)\n",
+        "★ 序列永不结束 → push_no 一路数到 75（实测），"
+        "「第几推」不再有任何含义",
+        "tests/test_three_push.py",
+    ),
+    (
+        "三推_回撤门槛用累计幅度",
+        "ai_trader/trading/three_push.py",
+        "                elif retrace >= float(pullback_frac) * prev_span:\n",
+        "                elif retrace >= float(pullback_frac) * struct_span:\n",
+        "★ 累计幅度越推越大 → 门槛一路抬高到永远够不着，"
+        "123.9 天只剩 3 个事件（实测）",
+        "tests/test_three_push.py",
+    ),
 ]
 
 

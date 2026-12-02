@@ -116,11 +116,18 @@ class _Store(object):
 
 
 def test_to_thesis_carries_all_three_params():
-    """`to_thesis` 必须把三个参数原样带下去（它是唯一转换入口）。"""
-    params = P.PendingParams(horizon_bars=12, stale_stop_mult=1.0,
+    """`to_thesis` 必须把三个参数原样带下去（它是唯一转换入口）。
+
+    ★ HORIZON-1（2026-12-02）：时间闸改用**分钟**口径 `horizon_min`，
+      `horizon_bars`（根数）恒为 0 —— 两个口径同时生效会让「等多久」
+      取决于哪条先到，而它们差 3 倍。
+    """
+    params = P.PendingParams(horizon_min=90, stale_stop_mult=1.0,
                              surprise_pts=500.0)
     th = P.to_thesis(_plan(), thesis_id="x", params=params)
-    assert th.horizon_bars == 12, "horizon_bars 没带下去 → 挂单永不过期"
+    assert th.horizon_min == 90, "horizon_min 没带下去 → 挂单永不过期"
+    assert th.horizon_bars == 0, (
+        "新行又写了根数口径 → 两条闸同时生效（差 3 倍）")
     assert th.surprise_pts == 500.0, "surprise_pts 没带下去 → 惊喜欢出场关闭"
     assert th.stale_distance == pytest.approx(1000.0), (
         "反转族的 stale_distance 应为 stop_distance × stale_stop_mult，"
@@ -139,7 +146,7 @@ def test_harvest_writes_thesis_with_real_params():
     st.pending_source = lambda params: (
         [_plan(bar_ts=_cur15, claim_ts=_cur15)], {})
     st._pending_params = lambda: P.PendingParams(
-        horizon_bars=12, stale_stop_mult=1.0, surprise_pts=500.0)
+        horizon_min=90, stale_stop_mult=1.0, surprise_pts=500.0)
     st._pending_harvest_ts = 0
     st._pending_source_warned = False
     st._pending_plan_key = E.DecisionEngine._pending_plan_key
@@ -151,8 +158,11 @@ def test_harvest_writes_thesis_with_real_params():
     assert len(st.pending.new_rows) == 1, (
         "计划没被采集落库：%r" % (st.pending.new_rows,))
     row = st.pending.new_rows[0]
-    assert int(row["horizon_bars"]) == 12, (
-        "落库的 horizon_bars=%r（应为 12）→ 挂单超时永远不触发"
+    assert int(row["horizon_min"]) == 90, (
+        "落库的 horizon_min=%r（应为 90 分钟）→ 挂单超时永远不触发"
+        % (row["horizon_min"],))
+    assert int(row["horizon_bars"]) == 0, (
+        "落库又写了根数口径 %r → 两条闸同时生效（5m 60 分钟 / 15m 180 分钟）"
         % (row["horizon_bars"],))
     assert float(row["surprise_pts"]) == 500.0, (
         "落库的 surprise_pts=%r（应为 500）→ `_surprise_hit` 遇 pts<=0 "
@@ -273,8 +283,9 @@ def test_step_pending_repairs_legacy_zero_params():
     th = P.to_thesis(_plan(bar_ts=_plan_ts, order_price=60000.0,
                            stop_price=59000.0),
                      thesis_id="旧行|up|%d|60000.0" % _plan_ts)
-    th = dataclasses.replace(th, horizon_bars=0, stale_distance=0.0,
-                             surprise_pts=0.0)
+    # ★ HORIZON-1：老行是「只有根数、没有分钟」的形态（2026-12-02 之前落库）。
+    th = dataclasses.replace(th, horizon_min=0, horizon_bars=12,
+                             stale_distance=0.0, surprise_pts=0.0)
     row = PTS.row_of(th, state=T.EXPECTED, next_index=0, bar_ts=_plan_ts)
 
     st = _step_env([row])
@@ -283,9 +294,11 @@ def test_step_pending_repairs_legacy_zero_params():
 
     assert st.pending.written, "这一轮没有写回，无法验证修复"
     w = st.pending.written[-1]
-    assert int(w["horizon_bars"]) == 12 and float(w["surprise_pts"]) == 500.0, (
-        "旧行的 0 参数没被修复就写回了：hz=%r surp=%r —— 三条规则对这条"
-        "预期依旧处于关闭状态" % (w["horizon_bars"], w["surprise_pts"]))
+    assert int(w["horizon_min"]) == 90 and float(w["surprise_pts"]) == 500.0, (
+        "旧行的 0 参数没被修复就写回了：hz_min=%r surp=%r —— 三条规则对这条"
+        "预期依旧处于关闭状态" % (w["horizon_min"], w["surprise_pts"]))
+    assert int(w["horizon_bars"]) == 0, (
+        "补了分钟口径却没清根数口径 → 两条闸同时生效（差 3 倍）")
 
 
 def test_terminal_state_without_position_is_rejected():
@@ -426,16 +439,19 @@ def test_repair_params_fills_zeros_from_current_params():
     """旧行三个参数为 0 时必须按当前口径补上（否则规则依旧关闭）。"""
     st = SimpleNamespace()
     st._pending_params = lambda: P.PendingParams(
-        horizon_bars=12, stale_stop_mult=1.0, surprise_pts=500.0)
+        horizon_min=90, stale_stop_mult=1.0, surprise_pts=500.0)
     _bind(st, "_pending_repair_params")
 
     th = P.to_thesis(_plan(order_price=60000.0, stop_price=59000.0),
                      thesis_id="旧|up|1|60000.0")
-    th = dataclasses.replace(th, horizon_bars=0, stale_distance=0.0,
-                             surprise_pts=0.0)
+    # ★ HORIZON-1：老行 = 只有根数、没有分钟。
+    th = dataclasses.replace(th, horizon_min=0, horizon_bars=12,
+                             stale_distance=0.0, surprise_pts=0.0)
     got = E.DecisionEngine._pending_repair_params(st, {}, th)
 
-    assert got.horizon_bars == 12, "旧行 horizon_bars 没补"
+    assert got.horizon_min == 90, "旧行 horizon_min 没补"
+    assert got.horizon_bars == 0, (
+        "补了分钟口径却没清根数口径 → 两条闸同时生效（差 3 倍）")
     assert got.surprise_pts == 500.0, "旧行 surprise_pts 没补"
     assert got.stale_distance == pytest.approx(1000.0), (
         "旧行 stale_distance 没按 |挂单价−止损价| 补上")
@@ -445,12 +461,12 @@ def test_repair_params_never_overwrites_existing_values():
     """只补 0，不覆盖非 0（将来改口径不许把历史行改掉）。"""
     st = SimpleNamespace()
     st._pending_params = lambda: P.PendingParams(
-        horizon_bars=99, stale_stop_mult=1.0, surprise_pts=999.0)
+        horizon_min=99, stale_stop_mult=1.0, surprise_pts=999.0)
     _bind(st, "_pending_repair_params")
 
     th = P.to_thesis(_plan(), thesis_id="新|up|1|60000.0")
     got = E.DecisionEngine._pending_repair_params(st, {}, th)
-    assert got.horizon_bars == th.horizon_bars, "覆盖了已有的 horizon_bars"
+    assert got.horizon_min == th.horizon_min, "覆盖了已有的 horizon_min"
     assert got.surprise_pts == th.surprise_pts, "覆盖了已有的 surprise_pts"
 
 

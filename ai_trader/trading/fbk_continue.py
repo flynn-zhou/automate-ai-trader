@@ -1,0 +1,254 @@
+# -*- coding: utf-8 -*-
+"""区间「突破失败·反包」延续 —— 独立于 15m反包K（`engulf.py`）的另一条策略。
+
+## 先说清楚：这不是 `engulf.py` 那个「反包」
+
+本仓库有两个都叫「反包」、但**语义完全不同**的东西，混了就是灾难：
+
+| | `engulf.py`（15m反包K，已在生产） | 本模块（区间突破失败·反包延续） |
+|---|---|---|
+| 信号 | **实体反包**：前一根阴、当根阳、实体包住前一根实体 | `range_evolution.tag == '反包'`：价格反向破掉区间 P0 开盘价 → `engine.restore()` 回退上一区间 |
+| 时钟 | 15m K 线形态 | **1h 区间演化**（每小时收盘后才定稿） |
+| 进场 | 单档限价（实体 90% 位置） | **市价**（1h 收盘那一刻） |
+| 1R | **振幅**（最高−最低） | **止损距离**（入场价 0.5%） |
+| 止损 | 反包K 最低点 − 1 tick | 入场 − 0.5% |
+| 止盈 | 入场 + 0.6 × 振幅 | 入场 + 2R（= 1.0%） |
+
+★ 所以本模块的 R 和 `engulf.py` 的 R **不是同一个单位**，两边的期望值
+  不可比、不可合并统计、不可互相调参。
+
+## 研究来源与实测（`docs/REPORT-三推-区间突破口径.md`）
+
+760 天 BTC 15m，tag=='反包' 共 278 次，顺着 `direction` 做：
+
+| 存活上限 | 净 R | 95%CI | 判定 |
+|---|---|---|---|
+| 90 分钟 | +0.245 | [+0.126, +0.363] | 可确认正 |
+| 360 分钟 | +0.352 | [+0.193, +0.511] | 可确认正 |
+| 1440 分钟 | +0.322 | [+0.146, +0.498] | 可确认正 |
+
+关键否定结果：
+
+1. **跨品种 3 过 1 不过**：BTC/ETH/SOL 可确认正，BNB 毛 R 0.218 ≈ 成本 0.200
+   → 所以本模块**只允许白名单品种**，且品种准入要用**因果滚动毛 R**判，
+   不许写死「毛 R ≥ 0.35」这种事后拟合出来的常数。
+2. **不依赖时间闸**：360/1440 分钟比 90 分钟更好 —— 所以本模块**不引入**
+   `max_hold_bars`（用户已裁决撤掉持仓时间闸，见 `pending_plan.to_thesis`）。
+   出场只靠止损单 / 止盈单。这一条是硬约束：本策略在有/无时间闸下都成立，
+   所以**没有理由**去动那条已被裁决的规则。
+3. **参数不是挑的**：5 存活 × 3 止盈 = 15 格，BTC 15/15 正、SOL 14/15 正。
+
+## 为什么走「计划源」而不是自己下单
+
+自己拼市价单 + 保护单，等于把下单、保护、风控、归因全部复制一份 ——
+本项目栽得最多的一类 bug 就是「同一事实两个来源」。走 `Plan` + `to_thesis()`
+则复用现成的：止损单由 `position_guard` 挂、风险由 `PendingParams` 定、
+停顿由 `thesis` 状态机管、订单备注/归因自动带上 kind。
+"""
+from __future__ import annotations
+
+import logging
+import sqlite3
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from . import pending_plan as P
+from . import thesis as T
+
+logger = logging.getLogger(__name__)
+
+#: 形态名。★ 前缀「区间」是刻意的：它和 `engulf.py` 的「15m反包K」在
+#: 统计、日志、订单备注里必须一眼能分开（两者的 R 单位不同）。
+KIND_FBK = "区间突破失败·反包延续"
+
+#: ★ 总开关。**默认 False**，和 `pending_plan.ALLOW_PENDING` 一样：
+#: 打开它才会真的往这条链路里产计划。生产上由 `settings` / 环境变量打开，
+#: 不在代码里写死 True —— 这条策略还没有任何实盘样本。
+ENABLED: bool = False
+
+#: 允许的品种。★ 白名单而不是黑名单：研究里只有这三个品种通过四条腿检验
+#: （BTC 760d / ETH 200d / SOL 760d）。BNB 毛 R ≈ 成本，明确排除。
+#: 加品种前必须先在 `bt_push_reversal` 上跑出可确认正，否则就是拿钱做实验。
+ALLOWED_SYMBOLS: Tuple[str, ...] = ("BTCUSDT",)
+
+#: 1R = 入场价 × 该比例。研究里用的就是 0.5%（BTC 上等于 1.80 × ATR，
+#: ATR 归一后结果几乎不变：+0.245 → +0.242，所以固定百分比够了）。
+RISK_FRAC: float = 0.005
+
+#: 止盈 = 入场 ± RR × 1R。研究里 90 分钟口径用 2R。
+RR: float = 2.0
+
+H1_MS = 3_600_000
+M15_MS = 900_000
+TAG = "反包"
+
+
+def _ro(path: str) -> sqlite3.Connection:
+    """只读连接。★ 计划源绝不能写区间库：`live.py` 正在往里推进，
+    两边同时写会把「每小时一行」变成竞争条件。"""
+    con = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5.0)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _num(v: Any, d: float = 0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return d
+
+
+class FbkSource:
+    """从 `range_evolution` 读「突破失败·反包」，产出市价进场的计划。"""
+
+    def __init__(self, kbar_db: str, range_db: str, symbol: str):
+        self.kbar_db = kbar_db
+        self.range_db = range_db
+        self.symbol = symbol
+        #: 上一根已处理过的 15m ts —— 防同一根重复产计划（真实去重靠
+        #: `plan_key` 的稳定 id，这里只是省一次查询）。
+        self._last_ts = 0
+
+    # ---------------------------------------------------------------- 取数
+
+    def _bar15_close(self, ts: int) -> float:
+        """取指定 15m K 线的收盘价（= 该 bar 结束时的现价）。"""
+        con = _ro(self.kbar_db)
+        try:
+            row = con.execute(
+                "SELECT c FROM kbar_evolution WHERE symbol=? AND interval_ms=?"
+                " AND ts=?", (self.symbol, M15_MS, int(ts))).fetchone()
+            return _num(row["c"]) if row else 0.0
+        finally:
+            con.close()
+
+    def _tag_at(self, ts: int) -> Tuple[str, str]:
+        con = _ro(self.range_db)
+        try:
+            row = con.execute(
+                "SELECT tag, direction FROM range_evolution WHERE symbol=?"
+                " AND ts=?", (self.symbol, int(ts))).fetchone()
+            if not row:
+                return "", ""
+            return str(row["tag"] or ""), str(row["direction"] or "")
+        finally:
+            con.close()
+
+    # ---------------------------------------------------------------- 产出
+
+    def plans(self, params: Optional[P.PendingParams] = None,
+              cur15: int = 0) -> Tuple[List[P.Plan], Dict[str, int]]:
+        """产出计划。
+
+        `cur15` = 最近一根**已收盘** 15m 的 ts（引擎传下来）。
+
+        ★★ 时钟口径（和回测逐位一致，这是最容易搞错的地方）：
+           区间演化那一行 ts = T 是 1h 的**开盘**时刻，状态在 T+1h 收盘才定稿。
+           所以「反包已知」的那一刻 = T+1h 这根 15m 收盘。
+           本函数被调用时 `cur15` 正是这根 15m 的 ts，于是要查的区间行是
+           `cur15 − 1h`。回测里 `map_to_bars(known_lag_ms=3_600_000)`
+           选的就是「ts ≥ tag_ts + 1h 的第一根」，同一件事。
+        """
+        stats: Dict[str, int] = {}
+        if not ENABLED:
+            return [], stats
+        if not cur15:
+            return [], stats
+        cur15 = int(cur15)
+        if cur15 <= self._last_ts:
+            return [], stats
+        self._last_ts = cur15
+        if self.symbol not in ALLOWED_SYMBOLS:
+            stats["反包tag:品种不在白名单"] = 1
+            return [], stats
+
+        tag, direction = self._tag_at(cur15 - H1_MS)
+        if tag != TAG:
+            stats["反包tag:no_tag"] = 1
+            return [], stats
+        # ★ 大小写必须归一：`range_evolution.direction` 存的是 "UP"/"DOWN"
+        #   大写，而 `thesis.UP/DOWN` 是小写 "up"/"down"。不归一会走进
+        #   「方向不明」分支 —— 只是永远不出计划，不报错。
+        d = direction.strip().lower()
+        if d not in (T.UP, T.DOWN):
+            stats["反包tag:方向不明"] = 1
+            return [], stats
+
+        close = self._bar15_close(cur15)
+        if close <= 0:
+            # ★ 没有这根 15m 的收盘价 = 不知道该在什么价位进场。
+            #   宁可不出计划，也不拿别的价格顶数（本项目的老毛病）。
+            stats["反包tag:no_bar"] = 1
+            return [], stats
+
+        params = params or P.PendingParams()
+        # 市价进场的实现方式：把 STOP 单挂在现价**外一个 tick** 上 ——
+        # 触发即成交，等价于 taker 市价，而且复用的是 STOP 那条已验证的路径
+        # （`one_tick_beyond` 的方向由 (方向, 类型) 共同决定，见其注释）。
+        order_price = params.one_tick_beyond(close, d, T.ORDER_STOP)
+        risk = abs(order_price) * RISK_FRAC
+        if risk <= 0:
+            stats["反包tag:risk_zero"] = 1
+            return [], stats
+        if d == T.UP:
+            stop_price = order_price - risk
+            target_price = order_price + RR * risk
+        else:
+            stop_price = order_price + risk
+            target_price = order_price - RR * risk
+
+        plan = P.Plan(
+            kind=KIND_FBK,
+            direction=d,
+            order_type=T.ORDER_STOP,
+            bar_index=0,
+            bar_ts=cur15,
+            order_price=order_price,
+            stop_price=stop_price,
+            target_price=target_price,
+            bar_space="15m",
+            evidence={
+                "tag": TAG,
+                "range_ts": cur15 - H1_MS,
+                "tag_direction": direction,
+                "entry_close": close,
+                "risk_frac": RISK_FRAC,
+                "rr": RR,
+                "src": "range_evolution.tag",
+            },
+            # ★ claim_ts 必须是**当前这根** 15m，否则引擎第一关就把它丢了
+            #   （`_claim_ts != cur15` → continue，而且不报错）。
+            claim_ts=cur15,
+            claim_on_entry=False,
+            # 延续型：失效判据走 trend 轴（ema 打脸）。挂单窗口只有一根，
+            # 实际上由 STOP 触发/未触发决定，家族主要影响挂单期的撤销语义。
+            family=T.FAMILY_TREND,
+        )
+        try:
+            plan.validate()
+        except Exception as e:  # noqa: BLE001
+            # 价位放反了不会自己报错，只会静默变成另一种单 —— 必须挡住。
+            stats["反包tag:validate_fail"] = 1
+            logger.warning("[反包tag] 计划自洽性不过：%s", e)
+            return [], stats
+        stats["反包tag:ok"] = 1
+        return [plan], stats
+
+
+def enabled_from(env: Dict[str, str]) -> bool:
+    """从环境变量读开关：`AI_FBK_CONTINUE=1|true|on`。
+
+    ★ 为什么用环境变量而不是配置文件：开关必须能在不改代码、不改仓库的
+      情况下关掉。实盘事故时「改配置 + 重启」和「改代码 + 重新部署」
+      是几分钟和十几分钟的差别。
+    """
+    v = str((env or {}).get("AI_FBK_CONTINUE") or "").strip().lower()
+    return v in ("1", "true", "on", "yes")
+
+
+def allowed_from(env: Dict[str, str]) -> Tuple[str, ...]:
+    """品种白名单：`AI_FBK_SYMBOLS=BTCUSDT,ETHUSDT`（缺省只用 BTCUSDT）。"""
+    raw = str((env or {}).get("AI_FBK_SYMBOLS") or "").strip()
+    if not raw:
+        return ALLOWED_SYMBOLS
+    return tuple(s.strip().upper() for s in raw.split(",") if s.strip())

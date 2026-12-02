@@ -31,6 +31,18 @@ from .risk import RiskState, build_plan, check_risk_state, roll_day
 
 logger = logging.getLogger(__name__)
 
+
+def _accepts_cur15(fn) -> bool:
+    """计划源是否接受 `cur15` 关键字。只看签名，不靠 try/except TypeError
+    —— 后者会把计划源内部的真实 TypeError 也一起吞掉，变成静默降级。"""
+    if fn is None:
+        return False
+    try:
+        import inspect
+        return "cur15" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
 # ADOPT_REASON 的【定义】在 trade_db.py —— 它同时被 stats() 用来把这类仓
 # 排除出策略战绩，两个消费方必须共用同一个字面量。
 #
@@ -943,6 +955,11 @@ class DecisionEngine:
         #: 它会完美地管理一个空集合 —— 日志正常、看板正常、
         #: 永远不下单，而“没信号”和“没源头”在事后一样。
         self.pending_source = pending_source
+        # ★ 计划源可选地接收 `cur15`（最近一根已收盘 15m 的 ts）。
+        #   有的形态（区间突破失败·反包）必须按 15m 时钟对齐，
+        #   而它只能由这里算出来 —— 但它内部也要能拿到，否则就得
+        #   自己猜墙钟，猜错一格就静默不产计划。
+        self._pending_source_cur15 = _accepts_cur15(pending_source)
         self._pending_source_warned = False
         #: 上次采集是哪一根 15m（避免每根 5m 都扫一遍全库）。
         self._pending_harvest_ts = 0
@@ -4646,7 +4663,15 @@ class DecisionEngine:
         #   预期按 B 组参数落库，止损/超时/衰减会各说各话。
         params = self._pending_params()
         try:
-            plans, stats = self.pending_source(params)
+            # ★ 用 getattr 兜底：这个属性只有 `__init__` 才写，而它只决定
+            #   「要不要多传一个 cur15」。任何伪造引擎状态（测试、离线回放、
+            #   局部构造）都不该因为缺这个属性把整条采集链路打断 —— 上一版
+            #   就是直接访问，结果一个既有测试从「计划被采集」变成「计划源
+            #   出错」，而错误被 except 吞成一行日志。
+            if getattr(self, "_pending_source_cur15", False):
+                plans, stats = self.pending_source(params, cur15=cur15)
+            else:
+                plans, stats = self.pending_source(params)
         except Exception as e:
             logger.error("[挂单] 计划源出错，本根不采集：%s", e, exc_info=True)
             try:

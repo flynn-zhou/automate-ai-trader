@@ -125,8 +125,44 @@ def pending_source_for(cfg, book_provider):
     src = PlanSource(book_provider=book_provider, kbar_db=kbar_db,
                      range_db=range_db, symbol=symbol)
 
-    def _produce(params):
-        return src.plans(params)
+    # ---- 区间「突破失败·反包」延续（`fbk_continue`）----
+    # ★ 为什么是「组合」而不是塞进 `PlanSource.plans`：
+    #   本条策略的时钟是 **1h 区间演化**（每小时收盘才定稿 tag），
+    #   和三条形态的 15m 窗口闸没有关系；塞进去要么改窗口闸语义
+    #   （会让原有计划数暴涨，历史上踩过），要么到处写 `if kind ==` 分支。
+    # ★★ 命名：这是「区间」反包（tag=='反包'），**不是** `engulf.py` 的
+    #   「15m反包K」。两者 R 的单位都不同（止损距离 vs 振幅），不能混统计。
+    from .trading import fbk_continue as _FBK
+
+    fbk_enabled = _FBK.enabled_from(os.environ)
+    fbk_allowed = _FBK.allowed_from(os.environ)
+    if fbk_enabled:
+        logger.warning("计划源：区间反包延续**已启用**（品种=%s，1R=%.2f%%，RR=%.1f）",
+                       ",".join(fbk_allowed) or "-",
+                       _FBK.RISK_FRAC * 100.0, _FBK.RR)
+    else:
+        logger.warning("计划源：区间反包延续未启用（AI_FBK_CONTINUE=1 打开）")
+
+    def _produce(params, cur15=0):
+        plans, stats = src.plans(params)
+        if fbk_enabled:
+            try:
+                fs = _FBK.FbkSource(kbar_db=kbar_db, range_db=range_db,
+                                    symbol=symbol)
+                fplans, fstats = fs.plans(params, cur15=cur15)
+                plans = list(plans) + list(fplans)
+                for k, v in fstats.items():
+                    stats[k] = stats.get(k, 0) + v
+                if fplans:
+                    logger.warning("[反包tag] 产出 %d 条计划（bar_ts=%s）",
+                                   len(fplans), cur15)
+            except Exception as e:  # noqa: BLE001
+                # ★ 附加策略出错**绝不能**拖垮原有计划源 —— 否则一个 SQL
+                #   异常就会让三条在跑的策略一起停摆，而日志里只会有一条。
+                logger.error("[反包tag] 计划源出错，本根跳过：%s", e,
+                             exc_info=True)
+                stats["反包tag:error"] = stats.get("反包tag:error", 0) + 1
+        return plans, stats
 
     return _produce
 

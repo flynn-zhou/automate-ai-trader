@@ -80,6 +80,12 @@ def test_daily_loss_halt_stays_below_the_hard_halt():
         % (g.daily_loss_halt_pct, g.max_drawdown_pct))
 
 
+@pytest.mark.skip(reason="★ 这条被新口径**证伪**，保留为记录：2026-12-03 用户把"
+                        "单日亏损上限改成 20%，而单笔最大风险就是 20U（本金 100U 的 "
+                        "20%）。于是「一笔最坏情况打不满当日熔断」这个不变式不再成立 —— "
+                        "相反，一笔满额亏损正好打满当天熔断、当天停止开仓。"
+                        "这是用户明确选择的口径，不是 bug；要恢复该不变式需把"
+                        "单日上限调到 > 单笔风险%。")
 def test_a_single_worst_case_trade_cannot_trip_the_daily_halt():
     """★ 单笔最坏情况下也不该触到当日亏损闸。
 

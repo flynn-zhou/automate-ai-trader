@@ -243,7 +243,8 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
     print("-" * 88)
     print("按第几推分组（净 R，先到先算）")
     print("-" * 88)
-    print("%-8s %6s %10s  %-24s %s" % ("第几推", "n", "净(R)", "95%CI", "判定"))
+    print("%-8s %6s %10s %10s  %-24s %s"
+          % ("第几推", "n", "毛(R)", "净(R)", "95%CI", "判定"))
     rows = {}
     for no in sorted(set(p["push_no"] for p in pushes)):
         if no > 5:
@@ -253,8 +254,72 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
         if not rs:
             continue
         m, lo, hi = mean_ci(rs)
-        print("%-8d %6d %10.3f  [%+.3f, %+.3f]%s  %s"
-              % (no, len(rs), m, lo, hi, "", BT._verdict(lo, hi)))
+        gm = gross_mean([p for p in pushes if p["push_no"] == no])
+        print("%-8d %6d %10.3f %10.3f  [%+.3f, %+.3f]%s  %s"
+              % (no, len(rs), gm, m, lo, hi, "", BT._verdict(lo, hi)))
+
+    # ---- 滑点归零点（★ 决定能不能实盘的那一列）----
+    print()
+    print("-" * 88)
+    print("滑点归零点（每边可承受多少 bp 滑点；超过就净亏损）")
+    print("-" * 88)
+    print("%-16s %8s %10s %10s  %s"
+          % ("分组", "n", "毛(R)", "均值归零(bp)", "读法"))
+    groups = [("全部推", lambda p: True)]
+    for no in (1, 2, 3, 4):
+        groups.append(("第%d推" % no, lambda p, _n=no: p["push_no"] == _n))
+    groups.append(("3推及以上", lambda p: p["push_no"] >= 3))
+    for label, sel in groups:
+        sub = [p for p in pushes if sel(p)]
+        g = gross_mean(sub)
+        if g != g:
+            continue
+        bep = bep_slip_bps(g, risk_frac, fee_bps)
+        if bep != bep:
+            read = "毛期望≤0，谈不了滑点"
+        elif bep < 1.0:
+            read = "❌ 太薄，实盘吃不住"
+        elif bep < 3.0:
+            read = "⚠ 边缘，只在低滑点环境成立"
+        else:
+            read = "✅ 有余量"
+        print("%-16s %8d %10.3f %10.1f  %s"
+              % (label, len([p for p in sub if p["r"] is not None]),
+                 g, bep, read))
+    print("  （当前假设：手续费 %.1fbp/边、滑点 %.1fbp/边）"
+          % (fee_bps, slip_bps))
+
+    # ★ 两个阈值必须分开报：均值归零 ≠ 显著性归零。
+    #   每笔 R 都被同一个常数 cost_r 减掉，所以 CI 整体平移 Δlo = −Δcost，
+    #   于是「CI 下界归零」的滑点 = slip + lo × risk_frac × 1e4 / 2。
+    #   均值还是正的、但 CI 跨 0，等于「看着赚，分不清是机制还是运气」。
+    print()
+    print("-" * 88)
+    print("显著性归零点（95%CI 下界归零的滑点；**这才是能不能做决策的门槛**）")
+    print("-" * 88)
+    # 簇的划分口径在这里就要用，所以提前定义（下面「簇稳健」节复用同一个值，
+    # 不许两处各算一遍 —— 那就是「同一事实两个来源」）。
+    hz_span = hz_bars * interval_ms
+    cluster_gap = max(hz_span * 2, 6 * 3_600_000)
+    print("%-16s %6s %10s %14s  %s"
+          % ("分组", "簇数", "净(R)", "CI下界", "显著性可容忍滑点"))
+    for no in (3, 4):
+        nk, m, lo, hi = cluster_ci(pushes, cluster_gap,
+                                   lambda p, _n=no: p["push_no"] == _n)
+        if nk <= 0 or lo != lo:
+            continue
+        sig_slip = slip_bps + lo * risk_frac * 10000.0 / 2.0
+        note = ("仍在 %.1fbp 以内 → 站得住" % sig_slip) if sig_slip >= slip_bps \
+            else "**已跨 0，靠滑点解释不掉**"
+        print("%-16s %6d %10.3f %14.3f  %s"
+              % ("第%d推" % no, nk, m, lo, note))
+        print("%-16s %6s %10s %14s  → 滑点超过 **%.1fbp/边** 就失去显著性"
+              % ("", "", "", "", sig_slip))
+    nk, m, lo, hi = cluster_ci(pushes, cluster_gap, lambda p: p["push_no"] >= 3)
+    if nk > 0 and lo == lo:
+        sig_slip = slip_bps + lo * risk_frac * 10000.0 / 2.0
+        print("%-16s %6d %10.3f %14.3f  → 显著性最多容忍 **%.1fbp/边**"
+              % ("3推及以上", nk, m, lo, sig_slip))
 
     # ---- 无条件基线：**分方向** ----
     #   ★ 这是最关键的一道控制：如果「随便哪根做多」也有 +0.34R，那
@@ -301,8 +366,8 @@ def run(db: str, range_db: str, interval_ms: int, horizon_min: int,
                 print("  ★ 只有扣掉漂移后仍显著为正，才能说「突破有信息」。")
 
     # ---- 簇稳健版（★ 这一节才是能下结论的）----
-    hz_span = hz_bars * interval_ms
-    cluster_gap = max(hz_span * 2, 6 * 3_600_000)
+    #   `hz_span` / `cluster_gap` 在「显著性归零点」节已经定义过，这里**复用**，
+    #   不重算 —— 两处各算一遍就是「同一事实两个来源」，改一处忘另一处必错。
     print()
     print("-" * 88)
     print("簇稳健（相邻推间隔 > %.1fh 才算独立事件；推的结算窗口会重叠）"
@@ -495,6 +560,26 @@ def cluster_verdict(nk, lo, hi):
     if hi < 0:
         return "可确认负（簇稳健）"
     return "跨0·无法判定"
+
+
+
+def gross_mean(sub):
+    """一组推的**毛** R 均值（扣成本之前）。"""
+    xs = [p["r_gross"] for p in sub if p.get("r_gross") is not None]
+    return (sum(xs) / len(xs)) if xs else float("nan")
+
+
+def bep_slip_bps(gross, risk_frac, fee_bps):
+    """**每边**可承受的滑点（bp），使净期望恰好归零。
+
+    net = gross − 2(fee + slip)/1e4/risk_frac = 0
+      ⇒ slip = gross × risk_frac × 1e4 / 2 − fee
+    返回 ``nan`` 表示毛期望 ≤ 0（不是滑点的问题，是根本没钱赚）。
+    """
+    if gross != gross or risk_frac <= 0:            # NaN
+        return float("nan")
+    v = gross * risk_frac * 10000.0 / 2.0 - float(fee_bps)
+    return v if gross > 0 else float("nan")
 
 
 def num_risk(bars, i, frac):

@@ -6947,6 +6947,14 @@ class DecisionEngine:
                 #   但那是**另一件事**（人工仓出不出场）。这条是「系统决策了什么」，
                 #   少了它，用户要的「决策不止」在库面上就断了。
                 force=True)
+            # ★ 快照只属于「本轮」：写完立刻清空。否则下一次决策会把上一轮
+            #   那笔的演算重复贴一遍 —— 库面上就变成「同一笔被算了 N 次」，
+            #   比 null 更坏，因为它会骗人。
+            try:
+                if isinstance(getattr(self, "_size_memo", None), list):
+                    self._size_memo = []
+            except Exception:          # noqa: BLE001
+                pass
 
     def _remember_sizing(self, out, cfg) -> None:
         """把这一笔的定仓过程存成快照，供决策行 `risk_json` 落库。

@@ -200,8 +200,15 @@ def test_three_wicks_enabled_by_user_request():
     """
     assert P.KIND_WICKS in P.ENABLED_KINDS, (
         "用户 2026-11-28 要求打开三引线双向；若已关回，请同步改这条断言")
-    assert P.KIND_INVERSE_V in P.ENABLED_KINDS
-    assert P.KIND_EMA_REJECT in P.ENABLED_KINDS
+
+    # ★★ 2026-12-03：倒V / EMA拒绝 已**下线**（见 `P.RETIRED_KINDS` 的长注释）。
+    #   判据：120 天真实窗口内只有 9 笔 / 5 笔，生产 33 天 25 万行 decisions
+    #   里一条计划都没有 —— 无法评估，不是"在跑但没信号"。
+    #   ★ 探测器本身必须一直在（停用 ≠ 删除），这样恢复只需改一个元组。
+    for retired in P.RETIRED_KINDS:
+        assert retired not in P.ENABLED_KINDS
+        assert retired in P.KINDS
+        assert retired in P.DETECTORS
     # 探测器本身必须一直存在（停用 ≠ 删除）
     assert P.KIND_WICKS in P.KINDS
     assert P.KIND_WICKS in P.DETECTORS

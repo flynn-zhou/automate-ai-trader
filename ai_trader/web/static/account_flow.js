@@ -36,16 +36,72 @@
    *   匹配串注意：「区间突破失败·反包延续」含「反包延续」，
    *   「15m反包K」含「反包K」，两者互不含对方的串，不会串味。
    */
+  /* ★ `match` 用于分组决策流（`signal`/`reason` 里含这个串）；
+   *   `scan`  用于分组**扫描统计**（`/api/trade/scan_stats` 的键前缀）。
+   *
+   *   两者**故意分开**：区间反包延续的统计键是 `反包tag:*`
+   *   （`FbkSource.plans()` 打的前缀），而它的决策流形态名是
+   *   「区间突破失败·反包延续」。用同一个串会两边都匹配不上 ——
+   *   这正是这一轮要修的东西。
+   */
   var CHANNELS = [
-    { key: "tri_dn", name: "下跌三引线", match: "下跌三引线" },
-    { key: "tri_up", name: "上涨三引线", match: "上涨三引线" },
-    { key: "v_dn", name: "下跌逆向倒V", match: "下跌逆向倒V" },
-    { key: "v_up", name: "上涨逆向倒V", match: "上涨逆向倒V" },
-    { key: "ema_dn", name: "下跌中继EMA", match: "下跌中继EMA" },
-    { key: "ema_up", name: "上涨中继EMA", match: "上涨中继EMA" },
-    { key: "engulf", name: "15m反包K", match: "反包K" },
-    { key: "fbk", name: "区间反包延续", match: "反包延续" }
+    { key: "tri_dn", name: "下跌三引线", match: "下跌三引线", scan: "下跌三引线" },
+    { key: "tri_up", name: "上涨三引线", match: "上涨三引线", scan: "上涨三引线" },
+    /* ★ 2026-12-03 下线（见 `pending_plan.RETIRED_KINDS`）：
+     *   倒V / EMA拒绝 两条形态（各含镜像，共 4 格）。
+     *   理由：120 天真实窗口内只有 9 笔 / 5 笔，生产 33 天 25 万行
+     *   `decisions` 里一条都没有 —— **无法被评估**，不是"在跑但没信号"。
+     *   留着 4 格「空转」会让人以为系统坏了。 */
+    { key: "v_dn", name: "下跌逆向倒V", match: "下跌逆向倒V", scan: "下跌逆向倒V", retired: true },
+    { key: "v_up", name: "上涨逆向倒V", match: "上涨逆向倒V", scan: "上涨逆向倒V", retired: true },
+    { key: "ema_dn", name: "下跌中继EMA", match: "下跌中继EMA", scan: "下跌中继EMA", retired: true },
+    { key: "ema_up", name: "上涨中继EMA", match: "上涨中继EMA", scan: "上涨中继EMA", retired: true },
+    { key: "engulf", name: "15m反包K", match: "反包K", scan: "15m反包K" },
+    { key: "fbk", name: "区间反包延续", match: "反包延续", scan: "反包tag" }
   ];
+
+  /* 拒绝原因 → 人话。处置完全不同，所以必须分开显示：
+   *   窗口外 → 等（闸按设计在工作）
+   *   无形态 → 等（市场没形态）
+   *   未启用 → 改配置（真 bug，这一轮就是它）
+   */
+  var REASON_CN = {
+    outside_window: "窗口外",
+    no_engulf: "无吞没形态",
+    not_inside_bar: "非内包",
+    no_tag: "无区间标签",
+    "未启用": "未启用",
+    ok: "命中",
+    空: "空",
+    no_bar: "无收盘价",
+    no_trend_line: "无趋势线",
+    risk_zero: "风险为 0",
+    validate_fail: "自洽不过",
+    no_cur15: "无时钟",
+    "品种不在白名单": "品种不在白名单",
+    "方向不明": "方向不明"
+  };
+
+  function fmtK(n) {
+    n = num(n);
+    if (n >= 1000000) return (n / 1000000).toFixed(1) + "m";
+    if (n >= 1000) return (n / 1000).toFixed(1) + "k";
+    return String(n);
+  }
+
+  /** 从一轮扫描统计里，挑出这条通道的拒绝原因（取计数最大的那个）。 */
+  function scanReason(round, ch) {
+    if (!round || !round.stats) return null;
+    var best = null, bestN = -1;
+    Object.keys(round.stats).forEach(function (k) {
+      if (String(k).indexOf(ch.scan) < 0) return;
+      var n = num(round.stats[k]);
+      if (n > bestN) { bestN = n; best = k; }
+    });
+    if (best === null) return null;
+    var tail = String(best).split(":").pop();
+    return { code: tail, label: REASON_CN[tail] || tail, n: bestN };
+  }
 
   function $(id) { return document.getElementById(id); }
 
@@ -94,7 +150,7 @@
     return buckets;
   }
 
-  function renderTower(rows) {
+  function renderTower(rows, round) {
     var host = $("flow-tower");
     if (!host) return;
     var now = Date.now();
@@ -118,12 +174,26 @@
       var idle = !last || (now - num(last.ts)) > 6 * 3600 * 1000;
       var state = idle ? "idle" : (armed ? "live" : (blocked ? "blocked" : "live"));
 
+      /* ★ 2026-12-03：空转必须说清楚**卡在哪一道闸**。
+       *
+       *   以前只显示「空转」两个字 —— 而「没形态」「被窗口闸拦」
+       *   「开关没打开」三件事的处置完全不同（等 / 拆闸 / 改配置）。
+       *   实测就是因为这个笼统标签，漏掉了「区间反包延续」两天的真 bug：
+       *   日志每轮都写「已启用」，代码里那个开关却是 False。
+       */
+      var why = idle ? scanReason(round, c) : null;
+      // 已下线的形态：状态是「已下线」，不是「空转」——两者处置不同。
+      var retired = !!c.retired;
+
       var row = document.createElement("div");
-      row.className = "ft-row ft-" + state;
-      row.title = last
-        ? (c.name + "｜最近 " + fmtTs(last.ts) + "｜今日 " + today + " 条｜"
-           + String(last.reason || "").slice(0, 140))
-        : (c.name + "｜6 小时内无决策 → 空转（系统在跑，这条没出信号）");
+      row.className = "ft-row ft-" + (retired ? "retired" : state);
+      row.title = (c.name
+        + (retired ? "｜已下线（120 天窗口内样本不足，无法评估）"
+                   : (last ? "｜最近 " + fmtTs(last.ts) + "｜今日 " + today + " 条｜"
+                             + String(last.reason || "").slice(0, 140)
+                           : "｜6 小时内无决策"))
+        + (why ? ("\n本轮扫描：" + why.label + "（" + why.n + " 次）")
+               : "\n本轮扫描：无统计"));
 
       var bar = document.createElement("span");
       bar.className = "ft-bar";
@@ -137,12 +207,23 @@
 
       var st = document.createElement("span");
       st.className = "ft-state";
-      st.textContent = idle ? "空转" : (armed ? "在管 " + armed : "被拦 " + blocked);
+      if (retired) {
+        st.textContent = "已下线";
+      } else if (idle) {
+        // 空转时显示原因；没有统计才退化成「空转」
+        st.textContent = why ? why.label : "空转";
+        if (why) st.classList.add("ft-why");
+      } else {
+        st.textContent = armed ? "在管 " + armed : "被拦 " + blocked;
+      }
       row.appendChild(st);
 
       var cnt = document.createElement("span");
       cnt.className = "ft-cnt";
-      cnt.textContent = today + "";
+      // 空转时这一列显示「被拒次数」——那才是这一轮的真相；
+      // 有信号时显示今日条数；已下线没有意义。
+      cnt.textContent = retired ? "—"
+        : ((idle && why) ? fmtK(why.n) : (today + ""));
       row.appendChild(cnt);
 
       var ts = document.createElement("span");
@@ -154,7 +235,10 @@
     });
 
     var tot = $("flow-today");
-    if (tot) tot.textContent = "今日决策 " + todayTotal + " 条";
+    if (tot) {
+      tot.textContent = "今日决策 " + todayTotal + " 条"
+        + (round && round.bar_ts ? ("｜扫至 " + fmtTs(round.bar_ts)) : "");
+    }
   }
 
   /* ---------------- 信号总线 ---------------- */
@@ -312,13 +396,24 @@
     var headers = {};
     var tk = token();
     if (tk) headers["X-Auth-Token"] = tk;
-    fetch("/api/trade/decisions?limit=200",
-          { headers: headers, credentials: "same-origin" })
-      .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
-      .then(function (d) {
+    var opt = { headers: headers, credentials: "same-origin" };
+
+    /* ★ 两个接口一起取：决策流回答「出了什么信号」，
+     *   扫描统计回答「没出信号是卡在哪一道闸」。少一个就只能显示「空转」。
+     *   扫描统计失败**不许**拖垮整个塔 —— 用 catch 兜成 null。 */
+    Promise.all([
+      fetch("/api/trade/decisions?limit=200", opt)
+        .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); }),
+      fetch("/api/trade/scan_stats?limit=1", opt)
+        .then(function (r) { return r.ok ? r.json() : { rounds: [] }; })
+        .catch(function () { return { rounds: [] }; })
+    ])
+      .then(function (res) {
+        var d = res[0];
         var rows = (d && d.decisions) || [];
+        var round = ((res[1] && res[1].rounds) || [])[0] || null;
         rows.sort(function (a, b) { return num(b.ts) - num(a.ts); });
-        renderTower(rows);
+        renderTower(rows, round);
         renderBus(rows);
         renderSizing(rows);
         var stamp = $("flow-stamp");
@@ -328,7 +423,7 @@
         var stamp = $("flow-stamp");
         if (stamp) stamp.textContent = "取数失败 " + e;
         // 失败也要画塔：8 条通道照常显示，状态是「未知」而不是消失。
-        renderTower([]);
+        renderTower([], null);
         renderBus([]);
       })
       .then(function () { BUSY = false; });

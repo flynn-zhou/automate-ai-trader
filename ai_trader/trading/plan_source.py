@@ -272,6 +272,14 @@ class PlanSource:
         ctx = ctx if ctx is not None else self.context()
         plans, stats = P.detect_all(ctx, params, kinds=P.ENABLED_KINDS,
                                     require_window=True, include_mirror=True)
+        # ★★ 2026-12-03：已下线的形态必须留一条统计。
+        #
+        #   它们被从 `ENABLED_KINDS` 里摘掉了，于是 `detect_all` 根本不会
+        #   提到它们 —— 而「已下线」「坏了」「没信号」在观测面上又是同形的。
+        #   本轮修的就是这类毛病（「区间反包延续」静默了两天）。
+        #   这里补一条，策略塔就能显示「已下线」而不是「空转」。
+        for _k in P.RETIRED_KINDS:
+            stats["%s:已下线" % _k] = 1
         # ---- 15m反包K（单档限价，**不进窗口闸**）----
         #
         # ★ 为什么是「追加」而不是「加进 detect_all」：

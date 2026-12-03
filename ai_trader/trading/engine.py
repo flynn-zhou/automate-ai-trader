@@ -4814,6 +4814,21 @@ class DecisionEngine:
         except Exception as e:
             logger.warning("[挂单] 记录拒绝原因失败：%s", e)
 
+        # ★★ 2026-12-03：拒绝统计**落库**，供策略塔展示。
+        #
+        #   在这之前，`stats` 只活在日志字符串里 —— 而日志只打 TOP 8，
+        #   计数恒为 1 的通道（区间反包延续）永远进不去，
+        #   于是「没形态 / 被窗口拦 / 没启用」在界面上完全同形。
+        #   策略塔只能显示「空转」这一个笼统标签，漏掉了两天的真 bug。
+        #
+        #   ★ 放在 `try` 外面、单独兜住异常：这一条是**观测**，
+        #     绝不允许它影响交易主循环（本项目栽过太多次这种）。
+        try:
+            if stats and cur15:
+                self.db.log_scan_stats(int(cur15), len(added or ()), stats)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[挂单] 写扫描统计失败（不影响交易）：%s", e)
+
     async def _step_selfcheck(self, b15, b5=None) -> None:
         """消费一次链路自检请求（请求文件读走即删，所以只会触发一次）。
 

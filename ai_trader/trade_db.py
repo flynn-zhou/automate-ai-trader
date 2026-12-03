@@ -128,6 +128,24 @@ CREATE TABLE IF NOT EXISTS decisions (
 );
 CREATE INDEX IF NOT EXISTS idx_dec_ts ON decisions(ts);
 
+-- ★★ 2026-12-03：每轮挂单扫描的**拒绝统计**落库。
+--
+--   为什么需要它：策略塔要回答「这条通道为什么空转」，而三种原因
+--   （没形态 / 被窗口闸拦 / 开关没开）在 `decisions` 里长得一模一样 ——
+--   都是「没有行」。实测「区间反包延续」因为开关双判据静默了两天，
+--   全靠人工 grep 才发现。
+--
+--   一行 = 一轮 harvest（5 分钟），`stats_json` 直接存
+--   `plan_source` 返回的 `{拒绝原因: 次数}`。**前端不许重算**，
+--   只做展示 —— 这是本项目「同一事实单一来源」的纪律。
+CREATE TABLE IF NOT EXISTS scan_stats (
+    ts         INTEGER PRIMARY KEY,   -- 写入时刻（ms）
+    bar_ts     INTEGER NOT NULL,      -- 这一轮扫描的 15m bar
+    n_plans    INTEGER NOT NULL DEFAULT 0,
+    stats_json TEXT    NOT NULL,
+    created_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS orders (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     ts             INTEGER NOT NULL,
@@ -1084,6 +1102,53 @@ class TradeDB:
                         "signal": r[5], "action": r[6], "reason": r[7],
                         "gates": _j(r[8]), "risk": _j(r[9]), "equity": r[10]})
         return out
+
+    def log_scan_stats(self, bar_ts: int, n_plans: int,
+                       stats: Optional[dict]) -> None:
+        """把这一轮扫描的拒绝统计落一行。
+
+        ★ 为什么**不走** `_put` 异步队列：那张表一条一轮（5 分钟），
+          量级可以忽略；而走队列要动 `_flush` 的分支，风险远大于收益。
+          同步写失败只记日志，绝不影响交易主循环。
+        """
+        if not stats:
+            return
+        try:
+            ts = int(time.time() * 1000)
+            c = sqlite3.connect(self._path, timeout=5.0)
+            try:
+                c.execute(
+                    "INSERT OR REPLACE INTO scan_stats"
+                    "(ts,bar_ts,n_plans,stats_json,created_at)"
+                    " VALUES(?,?,?,?,datetime('now','localtime'))",
+                    (ts, int(bar_ts or 0), int(n_plans or 0),
+                     json.dumps(dict(stats), ensure_ascii=False)))
+                # 只留最近 2000 轮（≈7 天），表不会无限长
+                c.execute("DELETE FROM scan_stats WHERE ts <= "
+                          "(SELECT ts FROM scan_stats ORDER BY ts DESC "
+                          " LIMIT 1 OFFSET 2000)")
+                c.commit()
+            finally:
+                c.close()
+        except Exception as e:  # noqa: BLE001
+            logger.error("写 scan_stats 失败（不影响交易）：%s", e)
+
+    def recent_scan_stats(self, limit: int = 1) -> List[dict]:
+        """最近几轮的扫描统计，**新的在前**。"""
+        try:
+            c = self._ro()
+        except Exception:  # noqa: BLE001
+            return []
+        try:
+            rows = c.execute(
+                "SELECT ts,bar_ts,n_plans,stats_json,created_at FROM scan_stats"
+                " ORDER BY ts DESC LIMIT ?", (int(limit),)).fetchall()
+        except Exception:  # noqa: BLE001  表还没建（老库）
+            return []
+        finally:
+            c.close()
+        return [{"ts": r[0], "bar_ts": r[1], "n_plans": r[2],
+                 "stats": _j(r[3]) or {}, "created_at": r[4]} for r in rows]
 
     def open_trade(self) -> Optional[dict]:
         c = self._ro()

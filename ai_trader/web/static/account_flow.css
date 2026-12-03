@@ -113,6 +113,31 @@
 .ft-idle .ft-bar::after { animation-duration: 4.4s; opacity: .45; }
 .ft-idle .ft-state, .ft-idle .ft-cnt { color: #7d8b9a; }
 
+/* ★ 2026-12-03：空转的**原因**必须比「空转」两个字更显眼。
+ *
+ *   以前这里只有一句灰色「空转」，于是「没形态 / 被窗口闸拦 / 开关没开」
+ *   看起来一模一样 —— 三种处置完全不同（等 / 拆闸 / 改配置），
+ *   实测因此漏掉「区间反包延续」两天的真 bug（日志写「已启用」，
+ *   代码里开关是 False）。
+ *
+ *   原因用琥珀色描边，和「空转」的灰区分开：灰=没数据，琥珀=有数据、被某道闸挡。 */
+.ft-idle .ft-why {
+  color: #d8a24b;
+  border-bottom: 1px dashed rgba(216, 162, 75, .45);
+}
+.ft-idle .ft-why::before {
+  content: "▸ ";
+  opacity: .7;
+}
+
+/* 已下线（无法评估的形态）：划掉，且**不呼吸** —— 呼吸意味着"活着在等"，
+ * 而已下线是"不再参与"，两者语义相反。 */
+.ft-retired { opacity: .42; }
+.ft-retired .ft-name { text-decoration: line-through; text-decoration-thickness: 1px; }
+.ft-retired .ft-state { color: #8a7f74; letter-spacing: .5px; }
+.ft-retired .ft-bar { background: #3a3f45; }
+.ft-retired .ft-bar::after { display: none; }
+
 @keyframes ft-sweep {
   from { transform: translateX(-100%); }
   to   { transform: translateX(200%); }

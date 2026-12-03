@@ -264,6 +264,20 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
             return jsonify({"error": "no trade db"}), 404
         return jsonify({"decisions": tdb.recent_decisions(int(request.args.get("limit", 60)))})
 
+    @app.get("/api/trade/scan_stats")
+    def trade_scan_stats():
+        """最近几轮挂单扫描的拒绝统计（策略塔用）。
+
+        ★ 2026-12-03：在此之前「为什么空转」只存在于日志字符串里，
+          前端只能显示「空转」一个笼统标签，而「没形态 / 被窗口闸拦 /
+          开关没开」三者的处置完全不同（等 / 拆闸 / 改配置）。
+          实测就是这样漏掉了「区间反包延续」两天的真 bug。
+        """
+        if tdb is None:
+            return jsonify({"error": "no trade db"}), 404
+        return jsonify({"rounds": tdb.recent_scan_stats(
+            int(request.args.get("limit", 1)))})
+
     @app.get("/api/trade/trades")
     def trade_trades():
         if tdb is None:

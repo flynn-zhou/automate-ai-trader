@@ -125,6 +125,7 @@ PROTECTED = [
     ("get", "/api/intervals", None),
     ("get", "/api/trade/state", None),
     ("get", "/api/trade/decisions", None),
+    ("get", "/api/trade/scan_stats", None),
     ("get", "/api/trade/trades", None),
     ("get", "/api/trade/equity", None),
     ("get", "/api/guard", None),

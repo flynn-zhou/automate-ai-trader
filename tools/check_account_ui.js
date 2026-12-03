@@ -37,7 +37,9 @@ const css = fs.readFileSync(CSS, "utf8");
 const html = fs.readFileSync(HTML, "utf8");
 
 let bad = 0;
+let checks = 0;
 function ok(cond, msg, detail) {
+  checks++;
   if (cond) {
     console.log("  ✅ " + msg);
   } else {
@@ -354,10 +356,65 @@ console.log("\n【组 12】口径：本轮 vs 全历史不许互相冒充");
   ok(/不是本轮/.test(flow), "tooltip 明确写「ok 是全历史、不是本轮」");
 })();
 
+console.log("\n【组 13】权益轨迹：24h 档必须有历史回填（CAL-2）");
+(function () {
+  /* 用户原话：「权益轨迹怎么没有曲线出来，手工都亏了好几笔了！」
+   *
+   * 面板上摆着 60s / 5m / 1h / 24h 四档，而 `EQ` 只在**页面存活期间**
+   * 增长 —— 页面开 10 分钟，1h 和 24h 两档就永远补不出数据。
+   * 他手工亏的那几笔（105.42 → 94.89）发生在几小时前，正好落在这个
+   * 「结构上看不到」的区间里。
+   *
+   * 库里的 `equity` 表一直有采样（6 秒一个点，24h 约 1.4 万点），
+   * 同一个 poller、同一个价源，所以回填不是插值也不是外推。
+   */
+  ok(/function\s+seedEquity\s*\(/.test(js), "存在 seedEquity（历史采样回填）");
+  ok(/\/api\/trade\/equity\?limit=/.test(js),
+     "回填真的去读 /api/trade/equity（不是自己造点）");
+
+  const seed = body("seedEquity");
+  ok(seed.length > 0, "能定位 seedEquity 函数体");
+  ok(/X-Auth-Token/.test(seed), "回填带鉴权头（不带会 401，静默无数据）");
+  ok(/t\s*<\s*cut/.test(seed), "回填只收本档窗口内的点（越界会把坐标拉坏）");
+  ok(/\.sort\(/.test(seed), "合并后按 ts 排序（eqSamples 依赖升序）");
+  ok(/_eqSeedBusy/.test(seed) && /_eqSeedFor/.test(seed),
+     "有「已补过/正在补」标记（否则每帧都发请求）");
+  ok(/console\.error/.test(seed), "回填失败必须留痕，不许静默");
+
+  const tg = body("toggleEq");
+  ok(/seedEquity\(S\.eqRange\)/.test(tg),
+     "打开面板就回填当前档（这是用户点开的那一下）");
+  /* ★ 必须数**调用点数**：只搜全文件的话，`toggleEq` 里那一次会把
+   *   换档按钮那次顶住 —— 删掉后者测试照样绿（第一次就是这么放过去的）。 */
+  const seedCalls = (js.match(/seedEquity\(S\.eqRange\)/g) || []).length;
+  ok(seedCalls >= 2, "换档按钮也回填（两处调用：打开 + 切档）",
+     "实测只有 " + seedCalls + " 处调用");
+
+  /* 平线必须说人话：一条居中直线和「没数据」在视觉上完全同形 */
+  ok(/一笔没变|无变化/.test(js), "窗口内权益无变化时有显式文案");
+  ok(/flat\s*=\s*\(mx\s*-\s*mn\)\s*<\s*1e-9/.test(js),
+     "用 flat 标记区分「平的」与「没数据」");
+})();
+
 console.log("\n" + "-".repeat(78));
+/* ★★ 2026-12-04：组 13 第一次写进来时，结尾写成 `});` 而不是 `})();`
+ *   —— 函数定义了但**从来没被调用**，于是它一项都没跑，而脚本照样打印
+ *   「✅ 全部成立（13 组）」。
+ *
+ *   空跑的门禁比没有门禁更危险：它给出的是「已经验过了」的错觉。
+ *   这里加一条总断言数地板值 —— 任何一组被写成空跑、或者被整块删掉，
+ *   总数掉下来就立刻变红。
+ */
+const MIN_CHECKS = 105;
+if (checks < MIN_CHECKS) {
+  bad++;
+  console.log("❌ 断言总数 " + checks + " < 地板值 " + MIN_CHECKS +
+              " —— 有组没跑（写成 `});` 而不是 `})();`？）");
+}
+console.log("共 " + checks + " 项断言");
 if (bad) {
   console.log("❌ " + bad + " 项不成立");
   process.exit(1);
 }
-console.log("✅ 全部成立（" + 12 + " 组）");
+console.log("✅ 全部成立（" + 13 + " 组）");
 

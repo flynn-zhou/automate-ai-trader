@@ -438,6 +438,60 @@
     return out;
   }
 
+  /* ★★ 2026-12-04：24h 视图**不可能**由「页面打开至今」的环形缓冲拼出来。
+   *
+   *   面板上摆着 60s / 5m / 1h / 24h 四个刻度，而 `EQ` 只在页面存活期间增长：
+   *   页面开 10 分钟，1h 和 24h 两档就永远是空的、或者一条直线。
+   *   用户原话「权益轨迹怎么没有曲线出来，手工都亏了好几笔了」——
+   *   原因就是这个：他手工亏的那几笔（105.42 → 94.89）发生在几小时前，
+   *   正好落在面板**结构上看不到**的那段时间里。
+   *
+   *   历史采样一直在库里（`equity` 表，6 秒一个点，24 小时约 1.4 万点），
+   *   由同一个 poller 写、同一个价源。所以回填**不是插值也不是外推**，
+   *   就是把同一份真实采样读回来 —— 与页面上那句「不插值、不外推」并不冲突。
+   *
+   *   `_eqSeedFor` 记住哪一档已经补过，避免每帧都发请求。
+   */
+  var _eqSeedFor = 0, _eqSeedBusy = 0;
+
+  function seedEquity(spanMs) {
+    if (!spanMs) return;
+    if (_eqSeedFor === spanMs || _eqSeedBusy === spanMs) return;
+    _eqSeedBusy = spanMs;
+    /* 6 秒一个点 → 一个窗口约 span/6000 点，再加一点余量 */
+    var want = Math.max(20, Math.min(20000, Math.round(spanMs / 6000) + 60));
+    fetch("/api/trade/equity?limit=" + want, { headers: { "X-Auth-Token": TOKEN } })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var curve = (j && j.curve) || [];
+        var cut = Date.now() - spanMs, seed = [];
+        curve.forEach(function (p) {
+          var t = num(p.ts, 0), e = num(p.equity, 0);
+          if (!t || !(e > 0)) return;
+          if (t < cut) return;              /* 只要这一档窗口内的 */
+          seed.push({ t: t, eq: e });
+        });
+        _eqSeedBusy = 0;
+        if (!seed.length) { _eqSeedFor = spanMs; return; }
+        /* 与实时采样合并：按 t 升序，同一毫秒只留一个（实测有重复 ts） */
+        var seen = {}, out = [];
+        seed.concat(EQ).forEach(function (p) {
+          var k = String(p.t);
+          if (seen[k]) return;
+          seen[k] = 1;
+          out.push(p);
+        });
+        out.sort(function (a, b) { return a.t - b.t; });
+        if (out.length > 20000) out = out.slice(out.length - 20000);
+        EQ = out;
+        _eqSeedFor = spanMs;
+      })
+      .catch(function (e) {
+        _eqSeedBusy = 0;
+        console.error("[account] 权益历史回填失败（只影响这几档视图）", e);
+      });
+  }
+
   function applyBeat(msg) {
     S.beat = { ts: num(msg.ts, Date.now()), stats: (msg.stats && typeof msg.stats === "object") ? msg.stats : {} };
     /* 矛盾计数以服务端为准（含页面打开之前发生过的）。
@@ -1697,7 +1751,7 @@
     if (pts.length < 2) {
       g.fillStyle = "rgba(140,170,195,.6)";
       g.font = "11px " + monoFont();
-      g.fillText("采样点不足 2 个（权益只在 account_snapshot 里出现，等下一次快照推送）", 36, h / 2);
+      g.fillText("采样点不足 2 个 · 等下一次快照推送，或换 24h（历史采样会补进来）", 36, h / 2);
       if (eqNote) eqNote.textContent = "采样 " + pts.length + " 点 · 来源：account_snapshot.equity";
       return;
     }
@@ -1707,8 +1761,12 @@
       if (pts[i].eq < mn) mn = pts[i].eq;
       if (pts[i].eq > mx) mx = pts[i].eq;
     }
-    if (mx - mn < 1e-9) { mx = mn + 0.5; mn = mn - 0.5; }
-    var pad = (mx - mn) * 0.12;
+    /* ★ 窗口内权益一点没变时，画出来的是一条居中直线 —— 和「没数据」在
+     *   视觉上完全一样。不做标记的话，用户会以为面板坏了（实测就是
+     *   「权益轨迹怎么没有曲线出来」）。这里把「平的」说出来。 */
+    var flat = (mx - mn) < 1e-9;
+    var flatEq = mn;
+    if (flat) { mx = mn + 0.5; mn = mn - 0.5; }    var pad = (mx - mn) * 0.12;
     mn -= pad; mx += pad;
     var x0 = 34, x1 = w - 8, y0 = 8, y1 = h - 18;
 
@@ -1733,9 +1791,13 @@
 
     if (eqLast) eqLast.textContent = fx(pts[pts.length - 1].eq);
     if (eqNote) {
-      eqNote.textContent = "采样 " + pts.length + " 点 · 区间 " +
-        (S.eqRange >= 3600000 ? (S.eqRange / 3600000) + " 小时" : (S.eqRange / 1000) + " 秒") +
-        " · 来源：account_snapshot.equity（不插值、不外推）";
+      var win = (S.eqRange >= 3600000
+                 ? (S.eqRange / 3600000) + " 小时" : (S.eqRange / 1000) + " 秒");
+      eqNote.textContent = flat
+        ? ("窗口内权益无变化（" + pts.length + " 点全为 " + fx(flatEq)
+           + "）· 换 24h 看历史 · 不插值、不外推")
+        : ("采样 " + pts.length + " 点 · 区间 " + win
+           + " · 来源：equity 采样（不插值、不外推）");
     }
   }
 
@@ -2299,6 +2361,8 @@
     S.eqOpen = (force === undefined) ? !S.eqOpen : !!force;
     if (!eqPanel) return;
     if (S.eqOpen) eqPanel.classList.remove("acct-hide"); else eqPanel.classList.add("acct-hide");
+    /* 打开就把这一档的历史采样补进来 —— 否则 1h / 24h 两档永远是空的 */
+    if (S.eqOpen) seedEquity(S.eqRange);
   }
 
   /* ============================================================ 10. 交互 */
@@ -2519,6 +2583,8 @@
       Array.prototype.forEach.call(btns, function (b) {
         b.addEventListener("click", function () {
           S.eqRange = num(b.getAttribute("data-range"), 60000);
+          /* 换档就补这一档的历史（60s 已经有实时采样，补一次也无害） */
+          seedEquity(S.eqRange);
           Array.prototype.forEach.call(btns, function (o) { o.className = ""; });
           b.className = "on";
           drawEqPanel(simNow);

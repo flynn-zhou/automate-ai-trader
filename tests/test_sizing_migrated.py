@@ -31,12 +31,12 @@ def test_derive_defaults_match_documented_values():
     assert d.risk_per_trade == 5.0
     assert abs(d.liq_distance_pct - 4.045) < 1e-3
     assert abs(d.max_stop_distance_pct - 1.618) < 1e-3
-    # ★★ 2026-12-03（SIZE-CAP）：40.0 → 100.0。完整推导见
+    # ★★ 2026-12-03（SIZE-CAP）：40.0 → 90.0。完整推导见
     #   `test_sizing_display.py::test_derive_numbers_match_documented_formula`：
     #   40% 上限与「最小手数兜底」在 22x 下数学互斥（兜底手数就要占本金
     #   63.8%，且该比值与本金大小无关），所以这一项的语义是「不额外截断」，
     #   真正管住能不能开的是可用保证金闸。要「别开太大」请动 risk_pct。
-    assert d.margin_cap_amount == 100.0
+    assert d.margin_cap_amount == 90.0
     assert d.lives == 20
 
 
@@ -219,14 +219,22 @@ def test_兜底按本金比例缩放():
     assert min_order_qty(50.0, 3) == pytest.approx(MIN_QTY_PER_100U * 0.5)
 
 
-def test_兜底_三档合计等于单笔():
-    """用户最终口径：分三次 0.03 = 不分三次 0.03。
+def test_兜底_三档合计与单笔是两条独立规则():
+    """单笔兜底 0.020；三档仍是每档 0.010（合计 0.030）—— 有意分叉。
 
-    ★ 这两个数是**两条独立规则**碰到一起的巧合，不是 `3 * 0.01` 推出来的。
-      所以这里断言的是「碰巧相等」这个事实；一旦有人把单笔兜底调成 0.02，
-      这个断言会红，提醒他「用户口径变了，去确认」。
+    ★ 这两个数**不是** `3 * 0.01` 推出来的，本来就是两条独立规则。
+      上一版这里断言的是「碰巧相等」（0.03 == 0.03），并且自己在文档里
+      写明：「一旦有人把单笔兜底调成 0.02，这个断言会红，提醒他用户口径
+      变了，去确认」。—— 现在正是那一刻：用户 2026-12-03 裁决单笔兜底
+      降到 0.020，而三档**有意**没跟着变（`MIN_QTY_PER_100U` 仍是 0.010）。
+
+      所以改成同时钉住两边的值，而不是钉它们相等。
     """
-    assert 3 * min_order_qty(100.0, 3) == pytest.approx(min_order_qty(100.0, 1))
+    assert min_order_qty(100.0, 1) == pytest.approx(0.020)
+    assert min_order_qty(100.0, 3) == pytest.approx(0.010)
+    assert 3 * min_order_qty(100.0, 3) == pytest.approx(0.030)
+    # 单笔兜底必须仍然**大于**每档兜底，否则「一次挂出」就没有意义了
+    assert min_order_qty(100.0, 1) > min_order_qty(100.0, 3)
 
 
 def test_本金非正时兜底为零():
@@ -251,20 +259,26 @@ def test_不给价格时手数为零且行为与改前一致():
 
 
 def test_兜底会把小手数顶上来():
-    """三引线实况：风险定仓给 0.0084，兜底 0.03，但被红线压到 0.021。"""
+    """三引线实况：风险定仓只给 0.0074，兜底顶到 0.020，红线压到 0.018。
+
+    ★ 2026-12-03：单笔兜底 0.030 → 0.020（用户裁决 0.02 BTC）。
+      0.020 手在 60880 价位只亏 18.8U，**咬不到红线 20U**，
+      原来那个「兜底 → 被压小」的对照就失去意义了。价位抬到 70000 后
+      0.020 × 70000 × 1.547% = 21.7U > 20U，红线才真的生效。
+    """
     cfg = SizingConfig(capital=100.0, risk_pct=8.0, leverage=22.0,
                        margin_cap_pct=100.0)
     # 不给红线：兜底原样生效
-    raw = plan_position(cfg, 1.547, price=60880.8, qty_step=0.001,
+    raw = plan_position(cfg, 1.547, price=70000.0, qty_step=0.001,
                         min_qty=min_order_qty(100.0, 1))
-    assert raw.qty == pytest.approx(0.030)
+    assert raw.qty == pytest.approx(0.020)
     assert raw.floor_applied is True
     assert raw.floor_capped is False
     # 给了红线：兜底被压下来，实际风险不超 20U
-    capped = plan_position(cfg, 1.547, price=60880.8, qty_step=0.001,
+    capped = plan_position(cfg, 1.547, price=70000.0, qty_step=0.001,
                            min_qty=min_order_qty(100.0, 1),
                            max_risk=max_risk_usd(100.0))
-    assert capped.qty == pytest.approx(0.021)
+    assert capped.qty == pytest.approx(0.018)
     assert capped.floor_capped is True
     assert capped.risk_at_floor <= max_risk_usd(100.0)
 
@@ -298,13 +312,15 @@ def test_兜底不会把保证金上限顶掉():
       约 82%（`0.0003 x 60000 / 22`），怎么调都顶不穿上限 100%。
       要真正压出冲突，必须让「同样的手数」需要更多保证金 —— 抬高价格。
 
-    构造：本金 50U、价格 100000、止损 1%（风险定仓只给 0.002 手）、
-    兜底 0.015 手 -> 保证金 0.015 x 100000 / 22 = 68.2U > 上限 50U。
+    构造：本金 50U、价格 120000、止损 1%（风险定仓只给 0.002 手）、
+    兜底 0.010 手 -> 保证金 0.010 x 120000 / 22 = 54.5U > 上限 50U。
+    ★ 2026-12-03：兜底 0.015 → 0.010 后，原价位 100000 只到 45.5U，
+      已经顶不破 50U 上限了；抬到 120000 才复现这条测试的本意。
     预期：拒单并写明「保证金」，而不是让兜底把上限顶掉。
     """
     cfg = SizingConfig(capital=50.0, risk_pct=5.0, leverage=22.0,
                        margin_cap_pct=100.0)
-    pp = plan_position(cfg, 1.0, price=100000.0, qty_step=0.001,
+    pp = plan_position(cfg, 1.0, price=120000.0, qty_step=0.001,
                        min_qty=min_order_qty(50.0, 1))
     assert pp.floor_applied is True
     assert pp.margin > derive(cfg).margin_cap_amount

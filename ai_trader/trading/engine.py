@@ -428,6 +428,22 @@ def _system_stop_cid(entry_ts) -> str:
     return "%s%d" % (SYSTEM_STOP_CID_PREFIX, ts)
 
 
+#: 同一条计划最多尝试挂单几次，超过就判定为僵尸、不再重试。
+#:
+#: ★★ 2026-12-03（ZOMBIE）：生产实测一条计划的重试记录 ——
+#:   `下跌三引线假突破限价单|up|1796293500000|53478.1000` 的
+#:   `pending_thesis_actions` 里连着 5 条 `place_order`（每 15 分钟一条），
+#:   全部失败，而 `horizon_bars = 0`、`horizon_min = 0` 意味着**永不过期**。
+#:
+#:   危害不是"日志难看"：只要用户手工单占着保证金，它每一轮都会
+#:   **先撤用户的单腾保证金、再撞墙**（20:00:20 与 20:15:05 两次）。
+#:
+#:   12 次 ≈ 3 小时（15m 节奏）。正常计划第一次就挂上了；
+#:   会被重挂的是「撤旧单按新价重挂」那种，次数很少。
+#:   所以这个上限只可能咬到真僵尸，不会误伤正常计划。
+MAX_PLACE_ATTEMPTS = 12
+
+
 def pending_client_id(thesis_id) -> str:
     """挂单/撤单**共用**的 clientOrderId。两处必须调同一个函数。
 
@@ -8442,6 +8458,69 @@ class DecisionEngine:
         return GateResult(gate=GATE_SIZING, ok=True,
                           detail="%.6f 张" % qty)
 
+    async def _stale_entry_reason(self, tid: str, intent) -> str:
+        """入场价是否已经被现价跨过（计划失效）？返回原因，空串 = 没失效。
+
+        ★★ 2026-12-03（ZOMBIE）：这是「用户手工单被无缘无故撤掉」的根因之一。
+
+        `LIMIT 买` / `STOP 卖` 是「价格往下走到挂单价才成交」；反过来
+        `LIMIT 卖` / `STOP 买` 是「往上走到才成交」。一旦现价已经跑到
+        挂单价的另一边，这张单的语义就变了：
+
+          · LIMIT 买单挂在市价**上方** → 提交即按市价成交，等于市价单
+            （生产实测交易所直接 -4016 拒掉：价格超带）
+          · LIMIT 卖单挂在市价**下方** → 同上，反方向
+
+        两种都不是这张计划当初设计的那笔交易（它的止损/止盈都是按
+        挂单价推出来的），所以判失效、直接不挂。
+
+        ★ 判据必须走 `thesis.triggers_when_price_falls()` 这**唯一一份**
+          实现：方向/类型判反是这一层最经典的 bug，自己再写一遍
+          `if LIMIT and side == BUY` 就是给自己埋同一个坑。
+
+        ★ 查不到标记价**返回空串**（不判死）。理由：网络抖动、
+          交易所限频都会让 `mark_price()` 抛异常，那时杀掉一条
+          本来能成交的好计划，代价比多试一轮大得多。
+        """
+        from . import thesis as _T
+        try:
+            ref = float(await self.ex.mark_price())
+        except Exception:                      # noqa: BLE001
+            logger.warning("[挂单] %s 取标记价失败 → 不判价位失效", tid)
+            return ""
+        if not (ref > 0):
+            return ""
+        entry = float(getattr(intent, "entry", 0.0) or 0.0)
+        if not (entry > 0):
+            return ""
+        direction = _T.UP if str(getattr(intent, "side", "")).upper() == "LONG" \
+            else _T.DOWN
+        otype = str(getattr(intent, "order_type", "") or "LIMIT").upper()
+        falls = _T.triggers_when_price_falls(direction, otype)
+        if falls and entry > ref:
+            return ("入场 %.2f 高于现价 %.2f，而 %s %s 是「往下成交」→ "
+                    "提交会立即按市价成交（超价格带会被 -4016 拒），"
+                    "计划已失效" % (entry, ref, direction, otype))
+        if (not falls) and entry < ref:
+            return ("入场 %.2f 低于现价 %.2f，而 %s %s 是「往上成交」→ "
+                    "提交会立即按市价成交（超价格带会被 -4016 拒），"
+                    "计划已失效" % (entry, ref, direction, otype))
+        return ""
+
+    def _place_attempts(self, tid: str) -> int:
+        """这条计划已经尝试挂单多少次（含失败的）。读不到就返回 0。
+
+        ★ 返回 0 而不是大数：读不到历史时应当**放行**，
+          不能因为存储抖动把正常计划判成僵尸。
+        """
+        try:
+            rows = self.pending.actions(str(tid)) or []
+            return len([a for a in rows
+                        if str(a.get("kind") or "") == "place_order"])
+        except Exception:                      # noqa: BLE001
+            logger.warning("[挂单] %s 读挂单历史失败 → 不按次数判僵尸", tid)
+            return 0
+
     async def _gate_pending_margin(self, intent, ctx) -> Optional[GateResult]:
         """可用保证金闸：**下单前**确认账户还付得起这张单的保证金。
 
@@ -8534,6 +8613,58 @@ class DecisionEngine:
             # 够就放行，**一张别人的单都不碰**。
             return GateResult(gate=GATE_MARGIN, ok=True,
                               detail="可用 %.2fU ≥ 需要 %.2fU" % (avail, need))
+
+        # ★★ 2026-12-03（ZOMBIE）：**先确认这单按现在的价挂得出去，再去碰任何人的单。**
+        #
+        #   生产事故（用户原话「我的单子无缘无故被撤」）：
+        #     20:00:20 与 20:15:05 各撤掉用户一张人工单腾保证金，
+        #     一秒后下单分别被 -2019 与 -4016 拒掉 —— 用户的单白白没了，
+        #     什么也没换来。
+        #
+        #   根因不是保证金算错，是**顺序错**：撤单排在提交之前，
+        #   而"提交能不能成"要等交易所校验价格带才知道。
+        #
+        #   更根本的是那张计划本身早就失效了：入场价 53478.10 已经比
+        #   市价 51727 高 3.38% —— 一张 BUY **LIMIT** 挂在市价上方会
+        #   **立即以市价成交**，早已不是这张计划设计的那笔交易
+        #   （判据就是 `thesis.triggers_when_price_falls`：成交侧已经
+        #   被现价跨过去了）。交易所的价格带（-4016）恰好替我们挡了一下。
+        #
+        #   所以两道前置判据，都排在撤单之前，且**都不撤任何外来单**：
+        #     ① 价位已失效（成交侧被现价跨过）→ 这单挂出去也是错的交易；
+        #     ② 已经失败太多次（`MAX_PLACE_ATTEMPTS`）→ 僵尸，别再试。
+        #   查不到标记价时**不判死**：接口抖动不能杀掉一条好计划。
+        #
+        #   ★ 两个辅助方法一律用 `getattr` 取：本闸会被**单独**调用
+        #     （`test_pending_margin_gate.py` 用 SimpleNamespace 造假引擎，
+        #      以及未来的其它策略入口）。缺槽位就当"这道判据不适用"，
+        #     绝不能抛 AttributeError —— 抛了就变成"因为门自己崩了所以
+        #     放行/拒单"，是最坏的一种。这条纪律见
+        #     `_gate_pending_single_position` 里同样的注释。
+        _stale_fn = getattr(self, "_stale_entry_reason", None)
+        _stale = await _stale_fn(tid, intent) if _stale_fn else ""
+        if _stale:
+            logger.warning("[挂单] %s 计划已失效，不挂单、也不撤任何人的单：%s",
+                           tid, _stale)
+            self.db.log_risk("pending_stale_entry",
+                             "%s: %s" % (tid, str(_stale)[:220]))
+            self._push("【作废】计划价位已过期",
+                       "%s\n%s" % (tid, str(_stale)[:300]),
+                       key="pending_stale_entry", min_gap_s=3600)
+            return GateResult(gate=GATE_MARGIN, ok=False, detail=str(_stale))
+
+        _tries_fn = getattr(self, "_place_attempts", None)
+        _tries = int(_tries_fn(tid) or 0) if _tries_fn else 0
+        if _tries >= MAX_PLACE_ATTEMPTS:
+            why_z = ("同一条计划已尝试挂单 %d 次仍失败（上限 %d）→ 判定为僵尸计划，"
+                     "不再重试，也不再为它撤任何人的单"
+                     % (_tries, MAX_PLACE_ATTEMPTS))
+            logger.error("[挂单] %s %s", tid, why_z)
+            self.db.log_risk("pending_zombie_plan", "%s: %s" % (tid, why_z))
+            self._push("【作废】僵尸计划停止重试",
+                       "%s\n%s" % (tid, why_z),
+                       key="pending_zombie_plan", min_gap_s=3600)
+            return GateResult(gate=GATE_MARGIN, ok=False, detail=why_z)
 
         # ---- 不够：先拿凭证，再清外来占位单 ----
         #

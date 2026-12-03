@@ -645,16 +645,16 @@ class TestEngineWiring:
         assert "风险系数非法" in why
 
     def test_min_qty_for对反包用单笔兜底(self):
-        """★ 单档后反包与普通形态同口径：100U → 0.03。
+        """★ 单档后反包与普通形态同口径：100U → 0.02（2026-12-03 用户定 0.02）。
 
         这是 `RISK_SCALE = 1.0` 的直接后果 —— 引擎按 `1/risk_scale` 反推
         档数得到 1，于是走 `MIN_QTY_SINGLE_PER_100U`。若 RISK_SCALE 还是
         1/3，档数会算成 3，兜底变成 0.01，手数比设计小 3 倍。
         """
         from ai_trader.trading import engine as ENG
-        assert ENG._min_qty_for(E.KIND_ENGULF, 100.0) == pytest.approx(0.030)
+        assert ENG._min_qty_for(E.KIND_ENGULF, 100.0) == pytest.approx(0.020)
         assert ENG._min_qty_for("上涨三引线假突破限价单", 100.0
-                                ) == pytest.approx(0.030)
+                                ) == pytest.approx(0.020)
 
     def test_风险红线按档摊(self):
         from ai_trader.trading import engine as ENG
@@ -718,7 +718,7 @@ class TestEngineWiring:
             order_price=60500.0, stop_price=60400.0, target_price=60800.0,
             kind=E.KIND_ENGULF)
         self._loop(ENG.DecisionEngine._pending_place(st, act, thesis))
-        assert seen["meta"]["min_qty"] == pytest.approx(0.030)
+        assert seen["meta"]["min_qty"] == pytest.approx(0.020)
         assert seen["meta"]["risk_scale"] == pytest.approx(1.0)
 
     def test_下单时其他形态用单笔兜底(self):
@@ -743,7 +743,7 @@ class TestEngineWiring:
             order_price=60500.0, stop_price=60400.0, target_price=60800.0,
             kind="上涨三引线假突破限价单")
         self._loop(ENG.DecisionEngine._pending_place(st, act, thesis))
-        assert seen["meta"]["min_qty"] == pytest.approx(0.030)
+        assert seen["meta"]["min_qty"] == pytest.approx(0.020)
         assert seen["meta"]["risk_scale"] == pytest.approx(1.0)
 
     def test_下单时把kind写进intent的meta(self):

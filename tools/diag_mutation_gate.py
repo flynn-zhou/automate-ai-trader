@@ -1572,11 +1572,41 @@ MUTATIONS = [
     (
         "保证金上限_单一来源被改回40",
         "ai_trader/trading/sizing.py",
-        "DEFAULT_MARGIN_CAP_PCT = 100.0\n",
+        "DEFAULT_MARGIN_CAP_PCT = 90.0\n",
         "DEFAULT_MARGIN_CAP_PCT = 40.0\n",
-        "把唯一来源改回 40% → 配置页又会显示一个引擎从不执行的数（同一字段两个值，"
-        "12 个用例会因最小手数兜底被锁死）",
+        "把唯一来源改回 40% → 配置页又会显示一个引擎从不执行的数（同一字段两个值），"
+        "且 40% 与 0.020 兜底在低杠杆下互斥",
         "tests/test_sizing_display.py",
+    ),
+    (
+        "单笔兜底_被改回0.030",
+        "ai_trader/trading/sizing.py",
+        "MIN_QTY_SINGLE_PER_100U = 0.020\n",
+        "MIN_QTY_SINGLE_PER_100U = 0.030\n",
+        "单笔兜底改回 0.030 → 用户 2026-12-03 定的 0.02 BTC 失效，"
+        "手数比要求大三成（「开单太大」投诉的原始来源）",
+        "tests/test_sizing_migrated.py",
+    ),
+    # ------------------------------------------------------------------
+    # 2026-12-03：僵尸计划 —— 先判死，绝不先撤用户的手工单
+    # ------------------------------------------------------------------
+    (
+        "僵尸计划_重试上限被改成无穷大",
+        "ai_trader/trading/engine.py",
+        "MAX_PLACE_ATTEMPTS = 12\n",
+        "MAX_PLACE_ATTEMPTS = 10 ** 9\n",
+        "把重试上限改成无穷大 → 僵尸计划又能无限重试，"
+        "每一轮都先撤用户的手工单再撞墙（20:00:20 / 20:15:05 两次）",
+        "tests/test_pending_stale_entry.py",
+    ),
+    (
+        "僵尸计划_成交侧判反",
+        "ai_trader/trading/engine.py",
+        "        if falls and entry > ref:\n",
+        "        if falls and entry < ref:\n",
+        "把「LIMIT 买挂在现价上方」的判据反过来 → 真正失效的计划被放行，"
+        "正常计划反而被判死（-4016 就是这么来的）",
+        "tests/test_pending_stale_entry.py",
     ),
 ]
 

@@ -386,8 +386,8 @@ def test_pending_size_agrees_with_plan_position(tmp_path, stop_pct):
     也能过。所以这里取 10 个止损宽度横跨“应该拒”和“应该开”两侧。
     """
     eng, store = _engine(tmp_path)
-    from ai_trader.trading.sizing import (SizingConfig, plan_position,
-                                          resolve_leverage)
+    from ai_trader.trading.sizing import (DEFAULT_MARGIN_CAP_PCT, SizingConfig,
+                                          plan_position, resolve_leverage)
     sz = store.sizing()
     # ★ 保证金上限必须取**引擎实际用的那份**（`,sizing_params()`，
     #   默认 100%）。不填就会落到 dataclass 默认 40%，
@@ -424,7 +424,8 @@ def test_pending_size_agrees_with_plan_position(tmp_path, stop_pct):
         capital=capital,
         risk_pct=lp.risk_usd / capital * 100.0,
         leverage=lp.leverage,
-        margin_cap_pct=float(p0.get("sizing.margin_cap_pct", 100.0)))
+        margin_cap_pct=float(p0.get("sizing.margin_cap_pct",
+                                   DEFAULT_MARGIN_CAP_PCT)))
     # ★★ 必须传 price / qty_step / max_risk，做**完整等价**的调用。
     #    只传止损距离时 `plan_position` 根本不算手数（`qty=0`），于是它对
     #    「取整后为 0」「低于最小名义」这两种拒绝一无所知，而引擎会拒 ——

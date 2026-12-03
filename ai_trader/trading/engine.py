@@ -7892,7 +7892,27 @@ class DecisionEngine:
             _remember = getattr(self, "_remember_sizing", None)
             if callable(_remember):
                 _remember(out, cfg)
-            out["risk_cap"] = float(_risk_cfg)
+            # ★★ 2026-12-03（用户裁决 B）：撤人工单的红线改用**硬上限**，
+            #    不再是软预算。
+            #
+            #    用户原话（选项 B）：「放宽撤人工单红线，允许 8U~20U 之间
+            #    也撤单放行」。
+            #
+            #    原来这里传的是 `capital × risk_pct`（三引线 8U），于是：
+            #      · 窄止损（1.079%）下按 8U 只能算 0.0125 手，
+            #      · 低于最小兜底 0.03 手 → 取兜底 → 实际风险 19.19U，
+            #      · 红线「本笔风险 > 设定 8U」必然拒绝，
+            #      · → 挂单未成功 → 退回 EXPECTED → 5 分钟后再来一遍。
+            #    实测 12-02 23:00~23:55 每轮重试、一次都没挂出去。
+            #    而用户授权的原话是「差钱就撤」—— 这条授权被自己废掉了。
+            #
+            #    现在红线 = `sizing.max_risk_usd()`（100U 本金 → 20U），
+            #    即用户定的「最多亏损 20U」那条**真**红线；8U 软预算保留在
+            #    `risk_budget` 里，只用于留痕（超了照旧告警），不再有否决权。
+            #
+            #    ★ 这不是放弃风控：20U 之上的仍然拒绝。20U 是上限，不是目标。
+            out["risk_cap"] = float(_max_risk_share(float(cfg.capital), _scale))
+            out["risk_budget"] = float(_risk_cfg)
             out["risk_floor_applied"] = bool(pp.floor_applied)
         if pp.floor_applied and pp.risk_at_floor > _risk_cfg + 1e-9:
             logger.warning(

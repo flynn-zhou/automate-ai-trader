@@ -78,18 +78,27 @@ def test_空统计不写行(tmp_path):
         tdb.stop()
 
 
-def test_已下线形态必须留一条统计():
+def test_已下线机制必须成立():
     """★ 下线 ≠ 消失。
 
-    倒V/EMA 被从 `ENABLED_KINDS` 摘掉后，`detect_all` 根本不会提到它们，
+    形态被从 `ENABLED_KINDS` 摘掉后，`detect_all` 根本不会提到它们，
     于是「已下线」和「坏了」在观测面上又是同形的。
     `plan_source.plans()` 必须补一条 `<kind>:已下线`。
+
+    ★★ 2026-12-03：本测试原来直接断言 `P.RETIRED_KINDS` 非空 ——
+       那是**把测试绑在当时的配置上**。用户当天要求三条形态全部上线，
+       `RETIRED_KINDS` 变空，测试就红了，而机制其实完好。
+       现在改成**注入**：不管生产当前有没有下线形态，机制都必须成立。
     """
-    assert P.RETIRED_KINDS, "这个测试的前提是确实有形态被下线"
-    for kind in P.RETIRED_KINDS:
-        assert kind not in P.ENABLED_KINDS, "已下线的不该还在启用集合里"
-        assert kind in P.DETECTORS, "停用 ≠ 删除：探测器必须还在"
-        assert P.RETIRED_REASON.get(kind), "必须给出下线原因，UI 要显示"
+    kind = P.KIND_INVERSE_V
+    assert kind in P.DETECTORS, "停用 ≠ 删除：探测器必须还在"
+    assert kind in P.PATTERN_SPEC, "探测器不在形态表里 → 基准方向查不到"
+    assert set(P.ENABLED_KINDS) <= set(P.DETECTORS), (
+        "启用集合里出现了没有探测器的形态")
+    assert not (set(P.RETIRED_KINDS) & set(P.ENABLED_KINDS)), (
+        "同一形态不许既启用又下线")
+    assert set(P.RETIRED_KINDS) <= set(P.RETIRED_REASON), (
+        "每个下线形态都必须有原因，UI 要显示")
 
 
 def test_plan_source_给已下线补统计():
@@ -99,3 +108,20 @@ def test_plan_source_给已下线补统计():
     src = inspect.getsource(PS.PlanSource.plans)
     assert "RETIRED_KINDS" in src and "已下线" in src, (
         "`plans()` 不再给已下线形态补统计 → 界面上「已下线」与「空转」同形")
+
+
+def test_三条形态都已上生产():
+    """★ 钉住 2026-12-03 的用户裁决：不管期望，先让系统把路径跑通。
+
+    用户原话：「不管是不是正期望，先跑着……亏也要让系统跑出来，
+    各个策略的角落走到最好……先把各种路径跑通再说！」
+    倒V / 三引线 / EMA 三条都要在 `ENABLED_KINDS` 里。
+
+    要下线就必须同时改这里并写清理由 —— 这正是本测试的用途：
+    让「悄悄摘掉一条形态」变成一件会红的事。
+    """
+    for kind in (P.KIND_WICKS, P.KIND_INVERSE_V, P.KIND_EMA_REJECT):
+        assert kind in P.ENABLED_KINDS, "%s 不在启用集合里（这是用户明确要求的）" % kind
+    assert set(P.ENABLED_KINDS) == {
+        P.KIND_WICKS, P.KIND_INVERSE_V, P.KIND_EMA_REJECT}, (
+        "启用集合出现了未登记的新形态，请连带更新注释与本测试")

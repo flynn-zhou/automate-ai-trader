@@ -47,15 +47,19 @@
   var CHANNELS = [
     { key: "tri_dn", name: "下跌三引线", match: "下跌三引线", scan: "下跌三引线" },
     { key: "tri_up", name: "上涨三引线", match: "上涨三引线", scan: "上涨三引线" },
-    /* ★ 2026-12-03 下线（见 `pending_plan.RETIRED_KINDS`）：
-     *   倒V / EMA拒绝 两条形态（各含镜像，共 4 格）。
-     *   理由：120 天真实窗口内只有 9 笔 / 5 笔，生产 33 天 25 万行
-     *   `decisions` 里一条都没有 —— **无法被评估**，不是"在跑但没信号"。
-     *   留着 4 格「空转」会让人以为系统坏了。 */
-    { key: "v_dn", name: "下跌逆向倒V", match: "下跌逆向倒V", scan: "下跌逆向倒V", retired: true },
-    { key: "v_up", name: "上涨逆向倒V", match: "上涨逆向倒V", scan: "上涨逆向倒V", retired: true },
-    { key: "ema_dn", name: "下跌中继EMA", match: "下跌中继EMA", scan: "下跌中继EMA", retired: true },
-    { key: "ema_up", name: "上涨中继EMA", match: "上涨中继EMA", scan: "上涨中继EMA", retired: true },
+    /* ★★ 2026-12-03（第二次裁决）：倒V / EMA拒绝 **重新上线**。
+     *   用户原话：「不管是不是正期望，先跑着……亏也要让系统跑出来，
+     *   各个策略的角落走到最好，亏损也会考验系统止损是不是对的……
+     *   先把各种路径跑通再说！」
+     *
+     *   所以这 4 格不再是 `retired`，恢复成正常通道。
+     *   统计结论没变（n=9/5，CI 跨 0，只能写「无法判定」）——
+     *   变的是目标：现在要验证的是**执行侧能不能正确走完各条路径**，
+     *   而不是期望值。`retired` 机制保留，下次要下线照原样填 true 即可。 */
+    { key: "v_dn", name: "下跌逆向倒V", match: "下跌逆向倒V", scan: "下跌逆向倒V" },
+    { key: "v_up", name: "上涨逆向倒V", match: "上涨逆向倒V", scan: "上涨逆向倒V" },
+    { key: "ema_dn", name: "下跌中继EMA", match: "下跌中继EMA", scan: "下跌中继EMA" },
+    { key: "ema_up", name: "上涨中继EMA", match: "上涨中继EMA", scan: "上涨中继EMA" },
     { key: "engulf", name: "15m反包K", match: "反包K", scan: "15m反包K" },
     { key: "fbk", name: "区间反包延续", match: "反包延续", scan: "反包tag" }
   ];

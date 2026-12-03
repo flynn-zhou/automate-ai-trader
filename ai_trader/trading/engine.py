@@ -1744,15 +1744,17 @@ class DecisionEngine:
             row = self.pending.get(tid)
             if not row:
                 return
+            # ★ PRICED-1：`priced` 的判定只有一个来源（见该函数注释）。
+            from .pending_thesis_store import is_priced_row as _is_priced
             _entry = float(pos.get("entry") or 0.0)
             _stop = float(pos.get("stop") or 0.0)
             _risk = abs(_entry - _stop)
             _d = -1.0 if norm_side(pos.get("side")) == "short" else 1.0
-            # 平仓价未知（对账发现交易所已无仓、又查不到成交价）时按
-            # `_settle_close` 自己的口径用入场价占位，净 R 记 0，
-            # **绝不编一个价出来**。
+            # 平仓价未知（对账发现交易所已无仓、又查不到成交价）时：
+            # 净 R 记 0，并且 **exit_price 也写 0**（不再用入场价占位，
+            # 见下面 PRICED-1 那段）。**绝不编一个价出来**。
             _known = bool(exit_price)
-            _px = float(exit_price or 0.0) or _entry
+            _px = float(exit_price or 0.0)
             _net_r = round(((_px - _entry) * _d) / _risk, 4) \
                 if (_risk > 0 and _known) else 0.0
             _ets = int(exit_ts or time.time() * 1000)
@@ -1763,8 +1765,25 @@ class DecisionEngine:
                                       _entry)
             # ② 终态：已经写过就不覆盖（`_pending_close` 可能先写过，
             #    它的口径更细，不该被这里盖掉）。
+            #
+            #    ★★ PRICED-1（2026-12-03）：原来这里只判 `exit_ts > 0`，
+            #    于是**一次"未定价"的占位写会永久锁死**：
+            #    第一个人写进 exit_ts（价未知、priced=0），之后交易所的
+            #    成交流水到了、这个函数再被叫进来，第一件事就是 return ——
+            #    真实平仓价永远补不上。
+            #
+            #    这不是假想：B-3 的自愈路径（`_phantom_outcome` 确认成交）
+            #    会先写一个「平仓价未知」的终态，之后即使查到流水也没机会了。
+            #
+            #    所以早退条件改成「**已经定价**才早退」：未定价的行允许被
+            #    更权威的事实覆盖（真价永远比占位权威，方向是单向的）。
             if float(row.get("exit_ts") or 0) > 0:
-                return
+                if _is_priced(row) or not _known:
+                    return
+                logger.warning(
+                    "[挂单] %s 原终态未定价（exit_price=%s），"
+                    "现在拿到真实平仓价 %.2f → 覆盖",
+                    tid, row.get("exit_price"), float(exit_price or 0.0))
             if _known:
                 _row = dict(row)
                 _row["state"] = "CLOSED_TP" if _net_r > 0 else "CLOSED_SL"
@@ -1775,9 +1794,23 @@ class DecisionEngine:
                 self.pending.upsert_thesis(_row)
                 _note = _row["note"]
             else:
-                _note = ("%s（平仓价未知，按入场价占位、净R记0）"
+                # ★★ PRICED-1（2026-12-03）：价未知时**不要**往 exit_price
+                #   里写入场价占位。
+                #
+                #   原来的写法是 `_px = exit_price or _entry`，把入场价
+                #   当平仓价写进同一列 —— 于是 `exit_price` 里混着两种东西：
+                #   真平仓价，和"看起来像平仓价的入场价"。生产实测 12-01
+                #   10:15 那条：exit_price=59640.00 与 order_price 一模一样，
+                #   而 note 写着「平仓价未知」。任何拿 exit_price 去复盘
+                #   「先盈后止损」路径的人，都会读到一条假的价格。
+                #
+                #   现在：价未知就写 **0**，并用 `priced=0` 显式标记。
+                #   「未定价」从此是一个**可查询的状态**，不是一句中文注释。
+                _px = 0.0
+                _note = ("%s（平仓价未知，未定价、净R记0）"
                          % (close_reason or "平仓"))[:300]
-            self.pending.set_exit(tid, _ets, _px, _net_r, note=_note)
+            self.pending.set_exit(tid, _ets, _px, _net_r, note=_note,
+                                  priced=bool(_known))
             logger.warning(
                 "[挂单] %s 平仓回写 thesis：%s @ %.2f，净 %+.4fR%s",
                 tid, "CLOSED_TP" if _net_r > 0 else
@@ -6218,10 +6251,17 @@ class DecisionEngine:
                             self.pending.set_fill(
                                 tid, int(row.get("updated_ts")
                                          or time.time() * 1000), _px)
+                            # ★★ PRICED-1（2026-12-03）：这里只知道**成交价**，
+                            #   不知道**平仓价**。原来把成交价当平仓价写进
+                            #   `exit_price`，等于给一笔已平仓的交易伪造了一个
+                            #   "平在本价"的事实（net_r 记 0 看着像打平）。
+                            #   现在 exit_price 写 0、priced=0，语义清楚：
+                            #   「成交了、也平了，但平在什么价不知道」。
                             self.pending.set_exit(
-                                tid, int(time.time() * 1000), _px, 0.0,
+                                tid, int(time.time() * 1000), 0.0, 0.0,
                                 note="交易所确认已成交，平仓价未知：回填成交、"
-                                     "净R记0（2026-11-29 B-3 自愈）")
+                                     "未定价（净R记0）（2026-11-29 B-3 自愈）",
+                                priced=False)
                         except Exception as e:          # noqa: BLE001
                             logger.warning("[挂单] %s 回填成交失败：%s", tid, e)
                         try:
@@ -8885,9 +8925,11 @@ class DecisionEngine:
                 getattr(thesis_obj, "stop_price", 0.0) or 0.0)
             _risk = abs(entry - _stop) * qty
             if _risk > 0:
+                # ★ PRICED-1：这里是**真价**（来自成交回报的 `fill.price`），
+                #   显式标 priced=True，不靠缺省值推断。
                 self.pending.set_exit(
                     tid, int(time.time() * 1000), exit_price, pnl_net / _risk,
-                    note="R = 净盈亏 ÷ (手数 × 入场到止损的距离)")
+                    note="R = 净盈亏 ÷ (手数 × 入场到止损的距离)", priced=True)
                 logger.info("[挂单] %s 落 R：净 %+.2f / 1R %.4f = %+.3fR",
                             tid, pnl_net, _risk, pnl_net / _risk)
             else:

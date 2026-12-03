@@ -322,9 +322,10 @@ def _fake_pending(written, applied=None, rows=None):
     def _set_fill(tid, ts, px):
         fills.append({"thesis_id": tid, "ts": ts, "price": px})
 
-    def _set_exit(tid, ts, px, net_r, note=""):
+    def _set_exit(tid, ts, px, net_r, note="", priced=None):
+        # ★ PRICED-1（2026-12-03）：产品签名多了 `priced`（exit_price 是否为真价）。
         exits.append({"thesis_id": tid, "ts": ts, "price": px,
-                      "net_r": net_r, "note": note})
+                      "net_r": net_r, "note": note, "priced": priced})
 
     return SimpleNamespace(
         live=lambda limit=200: (rows or []),

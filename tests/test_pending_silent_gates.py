@@ -98,9 +98,11 @@ class _Store(object):
         self.new_rows.append(dict(row))
         return True
 
-    def set_exit(self, thesis_id, ts, price, net_r, note=""):
+    def set_exit(self, thesis_id, ts, price, net_r, note="", priced=None):
+        # ★ PRICED-1（2026-12-03）：产品签名多了 `priced`（exit_price 是否为真价）。
         self.exits.append({"thesis_id": thesis_id, "ts": ts,
-                           "price": price, "net_r": net_r, "note": note})
+                           "price": price, "net_r": net_r, "note": note,
+                           "priced": priced})
 
     def live(self, limit=200):
         return list(self._rows)

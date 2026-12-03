@@ -128,6 +128,21 @@ CREATE TABLE IF NOT EXISTS pending_theses (
     exit_ts         INTEGER NOT NULL DEFAULT 0,
     exit_price      REAL NOT NULL DEFAULT 0,
     net_r           REAL NOT NULL DEFAULT 0,
+    -- ★★ PRICED-1（2026-12-03）：`exit_price` 这一列里到底是不是**真价**。
+    --
+    --   0 = 未定价（交易所查不到成交价，`exit_price` 是**入场价占位**或 0）
+    --   1 = 已定价（`exit_price` 是真实平仓成交价）
+    --
+    --   为什么必须单开一列（这是本项目第十次踩的「同一字段两个语义」）：
+    --   原来「价未知」的处理是把**入场价**写进 `exit_price`、`net_r` 记 0。
+    --   于是同一列里混着两种东西：真平仓价，和"看起来像平仓价的入场价"。
+    --   下游任何读 `exit_price` 的人都没法区分 —— 生产实测
+    --   12-01 10:15 那条：`exit_price=59640.00` 与 `order_price` 一模一样，
+    --   而 note 里写着「平仓价未知」。同一个 0.0 同时是"打平"和"没记"。
+    --
+    --   ★ 选列而不是选"写 0"：写 0 会让历史行和「真的平在 0」混在一起，
+    --     而且改写了既有语义；加一列是纯增量，老行按 note 回填即可。
+    priced          INTEGER NOT NULL DEFAULT 0,
     -- 记账
     ambiguous       INTEGER NOT NULL DEFAULT 0,
     note            TEXT NOT NULL DEFAULT '',
@@ -153,6 +168,51 @@ CREATE INDEX IF NOT EXISTS idx_pta_thesis ON pending_thesis_actions(thesis_id);
 FIELDS = ("kind", "direction", "family", "order_price", "stop_price",
           "target_price", "order_type", "horizon_bars", "stale_distance",
           "surprise_pts", "bar_ts")
+
+
+def is_priced_row(row) -> bool:
+    """这一行 thesis 的 `exit_price` 是不是**真实平仓价**（而不是占位）。
+
+    ★★ 这是 `priced` 语义的**唯一判定处**（PRICED-1，2026-12-03）。
+
+      为什么要抽成函数：这个判断有两个使用者 ——
+        ① `PendingThesisStore._backfill_priced()`（给历史行判）
+        ② `DecisionEngine._book_thesis_exit()`（决定能不能用真价覆盖）
+      两处各写一份就是"同一事实两个来源"，而它们**必须**一致：
+      否则会出现「引擎认为这行未定价该覆盖、回填却认为它已定价」，
+      结果是覆盖写进去又被下次启动改回来，来回翻。
+
+      判据（顺序即优先级）：
+        ① 有 `priced` 列且为 0/1  → 直接采信（新行都有，最权威）
+        ② note 说「未知」/「占位」 → 未定价
+        ③ `exit_price <= 0`        → 未定价
+        ④ `exit_price == 入场价` 且 `net_r == 0` → 未定价（占位特征）
+        ⑤ 其余                      → 已定价
+
+      ★ ④ 为什么要跟 `net_r==0` 联合判：真价恰好回到入场价是**合法**的，
+        只有「价==入场价」且「净R==0」才像占位。判错也只是把真价标成
+        未定价（保守方向），不会把占位当真价。
+    """
+    if not row:
+        return False
+    # ① 有显式列就采信它（`dict.get` 在 SimpleNamespace 转换后的 dict 上也行）
+    try:
+        if "priced" in row:
+            return bool(int(row.get("priced") or 0))
+    except (TypeError, ValueError):
+        pass
+    note = str(row.get("note") or "")
+    xp = float(row.get("exit_price") or 0.0)
+    nr = float(row.get("net_r") or 0.0)
+    entry = float(row.get("filled_price") or 0.0) \
+        or float(row.get("order_price") or 0.0)
+    if ("未知" in note) or ("占位" in note):
+        return False
+    if xp <= 0:
+        return False
+    if entry > 0 and abs(xp - entry) < 1e-9 and abs(nr) < 1e-12:
+        return False
+    return True
 
 
 def action_id(thesis_id: str, bar_ts: int, kind: str) -> str:
@@ -243,7 +303,75 @@ class PendingThesisStore:
                 "ALTER TABLE pending_theses"
                 " ADD COLUMN horizon_min INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
+        # ★★ PRICED-1（2026-12-03）：`exit_price` 是否真价。
+        #
+        #   与上面几列同款：SCHEMA 改了，老库不会自动长列。
+        #
+        #   ★ 这里**要回填**（与 armed_bar_ts 那几列不同）——理由是这条
+        #     信息**没有丢**：占位记账的 note 里明明白白写着「平仓价未知」
+        #     或「按入场价占位」，而真价记账写的是「R = 净盈亏 ÷ …」。
+        #     有据可查就不该留 0（留 0 等于把"未定价"和"没跑过迁移"
+        #     混成一件事，正是这次要消灭的形状）。
+        #
+        #   回填判据（按顺序，第一个命中就定）：
+        #     ① note 含「未知」/「占位」        → priced=0（未定价）
+        #     ② exit_price <= 0                → priced=0（压根没价）
+        #     ③ exit_price == filled_price/order_price 且 net_r==0
+        #                                       → priced=0（占位，见下）
+        #     ④ 其余                            → priced=1（真价）
+        #
+        #   ③ 为什么要跟 net_r==0 联合判：真价恰好等于入场价（价格回到
+        #   原点）是**合法**的，只有「价 == 入场价」且「净R == 0」才像占位。
+        #   即使判错也只是把一个真价标成未定价（保守方向，不会把占位
+        #   当真价）。
+        if "priced" not in have:
+            self._conn.execute(
+                "ALTER TABLE pending_theses"
+                " ADD COLUMN priced INTEGER NOT NULL DEFAULT 0")
+            self._conn.commit()
+            self._backfill_priced()
         self.backfill_armed_bar_ts()
+
+    def _backfill_priced(self) -> int:
+        """★★ PRICED-1：给历史行判定 `priced`（`exit_price` 是真价还是占位）。
+
+        判据见 `_migrate()` 里那段长注释。核心是**有据才判**：
+
+          · note 说「未知」/「占位」 → 未定价
+          · 没有 exit_price            → 未定价
+          · exit_price == 入场价 且 net_r == 0 → 未定价（占位特征）
+          · 其余                        → 真价
+
+        ★ 只处理**已经进终态**的行（`exit_ts > 0`）：没出场的行
+          `exit_price` 本来就是 0，那不是"占位"，是"还没发生"。
+          把两者混成一件事，正是这次要修的毛病。
+
+        Returns: 判定为已定价的行数（幂等：重复跑结果相同）。
+        """
+        try:
+            rows = self._conn.execute(
+                "SELECT thesis_id, note, exit_price, net_r, order_price, "
+                "filled_price, priced FROM pending_theses WHERE exit_ts > 0"
+            ).fetchall()
+            n_priced = 0
+            for r in rows:
+                # ★ 判据只在 `is_priced_row()` 里写一次，这里不许重写一份
+                #   （否则会和引擎的覆盖判据漂移，见该函数的长注释）。
+                d = {"note": r[1], "exit_price": r[2], "net_r": r[3],
+                     "order_price": r[4], "filled_price": r[5]}
+                # 已存在 `priced` 列时它是权威；但本函数正是要在迁移后
+                # 重判一遍，所以先按**不含 priced** 的口径判，
+                # 再决定是否采信旧值 —— 旧值本身就可能是错的（全 0）。
+                priced = is_priced_row(d)
+                n_priced += 1 if priced else 0
+                self._conn.execute(
+                    "UPDATE pending_theses SET priced=? WHERE thesis_id=?",
+                    (1 if priced else 0, r[0]))
+            self._conn.commit()
+            return n_priced
+        except Exception:
+            # 回填失败绝不能挡住启动：保持默认 0（= 未定价，保守方向）。
+            return 0
 
     def backfill_armed_bar_ts(self) -> int:
         """★ FREEZE-1：给「11-26 之前挂单」的行回填粗周期时间戳锚点。
@@ -341,12 +469,34 @@ class PendingThesisStore:
         self._conn.commit()
 
     def set_exit(self, thesis_id: str, ts: int, price: float, net_r: float,
-                 note: str = "") -> None:
+                 note: str = "", priced: Optional[bool] = None) -> None:
+        """写平仓事实。
+
+        ★★ `priced`（PRICED-1，2026-12-03）：`price` 是不是**真实成交价**。
+
+            None（缺省）= 按旧口径推断，只为兼容既有调用方：
+                           `price > 0 且 net_r != 0` 才算真价。
+            True        = 明确是真价。
+            False       = 明确是**占位价**（价未知时按入场价占位）。
+
+        ★ 为什么不能只靠 `price > 0`：
+          价未知时的老做法就是把入场价写进来当占位，所以 `price > 0`
+          在"真价"和"占位价"两种情况下都成立 —— 这正是要修的那个歧义。
+          新增一列把语义显式化，读的人不必再去猜 note 的中文措辞。
+
+        ★ 为什么缺省值是"推断"而不是"True/False"：
+          这个函数有 4 个调用点，改动它们要同时保证不破坏既有行为。
+          推断规则（`价>0 且 净R!=0`）对"真价但恰好打平"会给出 False
+          （保守：把真价当未定价，不会把占位当真价），而显式传参的
+          调用点没有这个歧义。下一轮会把所有调用点改成显式。
+        """
+        if priced is None:
+            priced = bool(float(price) > 0 and abs(float(net_r)) > 1e-12)
         self._conn.execute(
             "UPDATE pending_theses SET exit_ts=?, exit_price=?, net_r=?, "
-            "note=?, updated_ts=? WHERE thesis_id=?",
-            (int(ts), float(price), float(net_r), note,
-             int(time.time() * 1000), thesis_id))
+            "priced=?, note=?, updated_ts=? WHERE thesis_id=?",
+            (int(ts), float(price), float(net_r), 1 if priced else 0,
+             note, int(time.time() * 1000), thesis_id))
         self._conn.commit()
 
     def put_action(self, *, thesis_id: str, kind: str, state_after: str,

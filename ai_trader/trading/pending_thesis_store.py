@@ -573,6 +573,30 @@ class PendingThesisStore:
             "SELECT * FROM pending_theses ORDER BY bar_ts LIMIT ?", (int(limit),))
         return [dict(r) for r in rows]
 
+    def recent(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """**最近还在动**的计划，新的在前。给「执行链路」页用。
+
+        ★★ 2026-12-03（EXEC-FLOW）：为什么不能用 `all(limit)`。
+
+          `all()` 是 `ORDER BY bar_ts LIMIT ?` —— **升序**。
+          也就是说 `all(400)` 返回的是"最老的 400 条"，不是"最新的"。
+          用它来喂一个叫「现在在发生什么」的面板，会稳定地显示
+          几天前那批早已结束的计划，而把正在跑的那条挤在外面。
+          这个错误不会报错、不会变红，只会让人看着一块"很合理"的旧数据。
+
+        ★ 为什么按 `updated_ts` 而不是 `bar_ts` 排：
+          `bar_ts` 是**滚动更新**的（引擎每步进一根就把它写成当前那根，
+          见 `upsert_thesis(..., bar_ts=ts)`），它表示"最后处理到哪根 K"，
+          **不是**计划的出生时间。用它排序会把长命的僵尸计划排到最前，
+          而刚刚生成的计划排在后面。
+          `updated_ts` 每次落库都会刷新，正好是"这条计划最后一次有动静"，
+          也就是这个面板真正要的东西。
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM pending_theses ORDER BY updated_ts DESC, rowid DESC"
+            " LIMIT ?", (int(limit),))
+        return [dict(r) for r in rows]
+
     def actions(self, thesis_id: str = "",
                 applied: Optional[bool] = None, limit: int = 500
                 ) -> List[Dict[str, Any]]:

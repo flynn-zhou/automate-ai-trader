@@ -1088,6 +1088,36 @@ class TradeDB:
     def _ro(self) -> sqlite3.Connection:
         return sqlite3.connect(self._path, check_same_thread=False)
 
+    def recent_risks(self, limit: int = 400, since_ts: int = 0) -> List[dict]:
+        """最近的 risk 事件，**新的在前**。
+
+        ★★ 2026-12-03（EXEC-FLOW）：账户链路页要回答「这条信号为什么没下成单」，
+          而这个答案**只存在于 risk_events**：
+
+            `pending_unaffordable`   仓位不可行（保证金/风险红线）
+            `pending_stale_entry`    入场价已被现价跨过（本次新加）
+            `pending_zombie_plan`    重试超限判僵尸（本次新加）
+            `cancel_warrant_denied`  差钱但不许撤人工单
+            `pending_margin_stale`   账户快照过期
+            …
+
+          在此之前 `risk_events` 只有写、**没有任何读接口**（grep 全仓只有
+          一处 INSERT）。于是「为什么没下单」在服务端是可查的、在页面上
+          却是空白 —— 这正是用户这次投诉的那件事。
+
+        `since_ts` 用来只取最近一段（链路页只看近几小时），
+        不传就是全量最近 `limit` 条。
+        """
+        c = self._ro()
+        try:
+            rows = c.execute(
+                "SELECT ts,kind,detail FROM risk_events WHERE ts>=?"
+                " ORDER BY id DESC LIMIT ?", (int(since_ts or 0), int(limit))
+            ).fetchall()
+        finally:
+            c.close()
+        return [{"ts": r[0], "kind": r[1], "detail": r[2] or ""} for r in rows]
+
     def recent_decisions(self, limit: int = 100) -> List[dict]:
         c = self._ro()
         try:

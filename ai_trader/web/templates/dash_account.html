@@ -4,6 +4,7 @@
 {% block head %}
 <link rel="stylesheet" href="/static/account.css">
 <link rel="stylesheet" href="/static/account_flow.css">
+<link rel="stylesheet" href="/static/account_execflow.css">
 {% endblock %}
 
 {% block body %}
@@ -205,6 +206,29 @@
   {# 策略塔不在这里 —— 它已挪到 `#acct-wrap` 的 DOM 首元素（顶部横条）。
      重复渲染会出现两座塔，所以此处不留副本。 #}
 
+  {# ---- 执行链路：信号成立之后发生了什么（EXEC-FLOW，2026-12-03） ----
+    数据只来自 /api/trade/exec-flow；时间线每一步、判定、剩余时间都在服务端
+    算好（`_exec_flow_one`），前端只画不猜。
+
+    ★ 用户原话：「信号出了，一直被拒绝下单或者说没下单成功，原因是什么？
+      成功了现在是什么状态，什么时间下的单，预计剩余等待时间撤单，
+      这些过程我希望在账户流程表达出来，可以放在动画左边，现在这边是空的」
+
+    为什么放在**动画左边**：这块和右侧「信号总线」是同一件事的两端 ——
+    右侧是"市场说了什么"（输入），左侧是"我们对它做了什么"（输出）。
+    左右并置才读得出因果；两列都对调只会让眼睛横跳。 #}
+  <aside id="acct-flow" aria-label="执行链路">
+    <div id="xf-head">
+      <div class="xf-title">
+        <span id="xf-dot" data-live="0"></span>
+        <span>执行链路</span>
+        <span id="xf-sub" class="xf-sub">--</span>
+      </div>
+      <div id="xf-stats" class="xf-stats"></div>
+    </div>
+    <div id="xf-list"></div>
+  </aside>
+
   {# ---- 信号总线：聊天室流（独立整列，可往上翻历史） ---- #}
   <aside id="acct-chat" aria-label="信号总线">
     <div id="acct-chat-head">
@@ -238,4 +262,5 @@
 </div>
 <script src="/static/account.js"></script>
 <script src="/static/account_flow.js"></script>
+<script src="/static/account_execflow.js"></script>
 {% endblock %}

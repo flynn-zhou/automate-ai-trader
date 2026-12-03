@@ -47,12 +47,36 @@ body:has(#acct-wrap) { overflow: hidden; }
 /* ---------------- 分栏容器：grid 四区 ---------------- */
 #acct-wrap {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 404px;
+  /* ★★ 2026-12-03（EXEC-FLOW）第三次布局改造：加第三列「执行链路」。
+   *
+   *   用户原话：「信号出了，一直被拒绝下单或者说没下单成功，原因是什么？
+   *   成功了现在是什么状态，什么时间下的单，预计剩余等待时间撤单，
+   *   这些过程我希望在账户流程表达出来，**可以放在动画左边，现在这边是空的**」
+   *
+   *    ┌──────────┬──────────────────────────────┬──────────────┐
+   *    │  策略塔（横跨左两列，仍是一条贴顶导轨）              │  信号总线     │
+   *    ├──────────┼──────────────────────────────┼──────────────┤
+   *    │ 执行链路   │   canvas 圆形数据流场（主角）  │ （聊天流）    │
+   *    │ （新增）   ├──────────────────────────────┤              │
+   *    │           │   定仓演算                    │              │
+   *    └──────────┴──────────────────────────────┴──────────────┘
+   *
+   *   ★ 为什么是"加一列"而不是"和信号总线对调"（用户提过这个选项）：
+   *     两者是**同一件事的两端** —— 右侧总线是"市场说了什么"（输入），
+   *     左侧链路是"我们对它做了什么"（输出）。同时可见才读得通因果；
+   *     对调只会把因果顺序翻过来，还得左右横跳。
+   *     如果仍想对调：把下面 `grid-template-areas` 的 `flow` 与 `chat`
+   *     两列互换即可（一行改动，不用碰任何 JS）。
+   *
+   *   ★ 为什么塔横跨前两列：8 格导轨本来就宽，被挤到 372px 会折成两行，
+   *     破坏"贴顶一眼扫完"的初衷。
+   */
+  grid-template-columns: 372px minmax(0, 1fr) 404px;
   grid-template-rows: auto minmax(0, 1fr) auto;
   grid-template-areas:
-    "tower  chat"
-    "field  chat"
-    "sizing chat";
+    "tower tower chat"
+    "flow  field chat"
+    "flow  sizing chat";
   height: 100%;
   min-height: 0;
   min-width: 0;
@@ -582,25 +606,28 @@ body:has(#acct-wrap) { overflow: hidden; }
 @media (max-width: 1500px) {
   /* 塔格变窄时允许换行成 4×2，仍保持"贴顶一眼扫完" */
   #flow-tower { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  #acct-wrap { grid-template-columns: 336px minmax(0, 1fr) 404px; }
 }
 @media (max-width: 1180px) {
-  #acct-wrap { grid-template-columns: minmax(0, 1fr) 340px; }
+  #acct-wrap { grid-template-columns: 320px minmax(0, 1fr) 340px; }
   #flow-tower { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
-/* 窄屏：上下布局（塔 → 流场 → 演算 → 聊天），各自独立区域 */
+/* 窄屏：上下布局（塔 → 链路 → 流场 → 演算 → 聊天），各自独立区域 */
 @media (max-width: 980px) {
   main:has(#acct-wrap) { height: auto; min-height: 0; }
   body:has(#acct-wrap) { overflow: auto; }
   #acct-wrap {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto 56vh auto 42vh;
+    grid-template-rows: auto 52vh 56vh auto 42vh;
     grid-template-areas:
       "tower"
+      "flow"
       "field"
       "sizing"
       "chat";
   }
   #acct-chat { border-left: 0; border-top: 1px solid rgba(120, 160, 200, .15); }
+  #acct-flow { border-right: 0; border-bottom: 1px solid rgba(120, 160, 200, .15); }
   #flow-tower { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) {

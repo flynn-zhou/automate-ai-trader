@@ -50,6 +50,334 @@ def _forming_1h(symbol):
         return None
 
 
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+# ---------------------------------------------------------------------------
+# 「信号出来之后发生了什么」—— 单条计划的时间线推导
+# ---------------------------------------------------------------------------
+#
+# ★★ 2026-12-03（EXEC-FLOW）。全部推导集中在 `_exec_flow_one()` 里，
+#    前端只画不猜。理由：这条链路的每一步都有"看起来对其实错"的版本
+#    （成交侧判反、把 close 当 place、把 applied=0 当成功），
+#    在前端各写一遍就是给自己埋同一批坑。
+
+#: risk 事件的 kind → 人话。**只做映射，不做判断**。
+#: 未收录的 kind 会退回显示 detail 本身（那里通常已经是中文），
+#: 绝不显示 `pending_xxx_yyy` 这种内部代号 —— 用户看不懂，
+#: 而看不懂的原因说明等于没有原因说明。
+_RISK_TEXT = {
+    # ---- 闸门（还没到交易所就被拦）
+    "pending_unaffordable": "仓位算不出来（保证金或风险红线不够）",
+    "pending_stale_entry": "入场价已被现价跨过（计划失效）",
+    "pending_zombie_plan": "重试超限，判定为僵尸计划",
+    "pending_margin_short": "可用保证金不够",
+    "pending_margin_stale": "账户快照过期，不拿旧数据开仓",
+    "pending_margin_unknown": "读不到可用保证金",
+    "pending_margin_reclaimed": "撤了占位单才凑够保证金",
+    "pending_foreign_order_cancelled": "撤掉挂着的单腾保证金",
+    "cancel_warrant_denied": "差保证金，但不许为超标单撤人工单",
+    "pending_blocked_single_position": "已有持仓，单仓门拦下",
+    "pending_blocked_by_guard": "风控闸拦下",
+    "pending_place_conflict": "和已在管的计划冲突",
+    "pending_entry_crossed_voided": "入场价已被跨过，计划作废",
+    "pending_entry_crossed_repriced": "入场价已被跨过，改价后重挂",
+    # ---- 交易所
+    "pending_place_failed": "交易所拒单",
+    "pending_cancel_failed": "撤单失败",
+    "pending_placed": "交易所已接受",
+    # ---- 落库/环境
+    "pending_not_wired": "挂单策略没接线",
+    "pending_store_error": "落库失败",
+    "pending_action_error": "动作执行报错",
+    "pending_step_error": "状态机步进报错",
+    "pending_source_error": "计划源报错",
+    "pending_source_not_wired": "计划源没接线",
+    "pending_no_plan": "这一轮没有任何计划成立",
+    "pending_set_leverage_failed": "设置杠杆失败",
+    "order_failure_backoff": "下单失败后进入退避",
+}
+
+#: 状态 → (判定码, 人话)。判定码给前端决定配色，不靠中文匹配。
+_STATE_VERDICT = {
+    "EXPECTED": ("waiting", "计划已成立，还没挂上"),
+    "ARMED": ("placed", "已挂单，等价格走到"),
+    "FILLED": ("filled", "已成交，持仓中"),
+    "CLOSED_TP": ("done", "已止盈"),
+    "CLOSED_SL": ("done", "已止损"),
+    "CLOSED_THESIS": ("done", "已按计划退出"),
+    "CANCELLED": ("void", "计划已作废"),
+    "CANCELED": ("void", "计划已作废"),
+    "EXPIRED": ("void", "计划已过期"),
+    "REJECTED": ("void", "计划被拒"),
+}
+
+#: 终态：计划已经走完，**不再有"还要等多久"这回事**。
+_TERMINAL_STATES = {"CLOSED_TP", "CLOSED_SL", "CLOSED_THESIS",
+                    "CANCELLED", "CANCELED", "EXPIRED", "REJECTED"}
+
+#: 挂单扫描节奏（15m）。重试兜底截止时间按它算。
+_SCAN_INTERVAL_MS = 15 * 60 * 1000
+
+
+def _plan_created_ts(tid, actions, bar_ts) -> int:
+    """计划**出生时刻**（信号成立那一刻）。
+
+    ★★ 这个函数存在的唯一原因：`pending_theses.bar_ts` **不能**当出生时刻用。
+
+      引擎每步进一根就 `upsert_thesis(..., bar_ts=ts)` 把它改成"当前那根"
+      （engine.py 约 7224 行）。所以它是**滚动值**，表示"最后处理到哪根 K"。
+      拿它当"信号成立时间"，一条挂了 3 小时的计划会显示成"3 小时前才出的信号"，
+      时间线还会出现「挂单失败 → 信号成立」这种倒序 —— 生产上第一次跑就撞到了。
+
+      权威来源是 `thesis_id` 里的那段时间戳：`plan_key()` 拼的是
+      `kind|direction|claim_ts|price`，而 `claim_ts` 就是信号认领时刻，
+      它在这个键里是因为**它是身份的一部分**（同形态同向同价同 K 才算同一条计划），
+      所以它天然不可变。
+
+    ★ 为什么用"找 13 位整数"而不是按分隔符切：
+      `thesis_id` 有**两种拼法** —— 生产的 `plan_key()` 用 `|`，
+      `to_thesis()` 的默认值用 `-`（`direction-kind-bar_ts-price`）。
+      按位置解析会在其中一种上静默错位。而两种拼法里都只有**一个**
+      13 位整数，就是那个时间戳，所以扫 token 对两种都成立。
+      这和本项目那条老教训一致：**不要拿一个只对一种情况成立的判据
+      去套全部情况**。
+    """
+    for tok in str(tid or "").split("|") + str(tid or "").replace("-", " ").split():
+        tok = tok.strip()
+        if len(tok) != 13 or not tok.isdigit():
+            continue
+        v = int(tok)
+        # 合理性窗口：2017-01-01 ~ 2100。挡掉「价格恰好 13 位」这种巧合。
+        if 1_483_228_800_000 <= v <= 4_102_444_800_000:
+            return v
+    # 退路：最早那次动作的登记时刻；再不行只能退回滚动值（并承认它不精确）。
+    acts = [int(a.get("created_ts") or a.get("bar_ts") or 0)
+            for a in (actions or [])]
+    acts = [t for t in acts if t > 0]
+    if acts:
+        return min(acts)
+    return int(bar_ts or 0)
+
+
+def _fmt_ms(ts) -> str:
+    ts = int(ts or 0)
+    if ts <= 0:
+        return "--"
+    return time.strftime("%m-%d %H:%M:%S", time.localtime(ts / 1000.0))
+
+
+def _exec_flow_one(tid, row, acts, risks, now, max_attempts):
+    """把一条计划的「信号 → 闸门 → 下单 → 状态 → 何时被撤」推导成时间线。"""
+    row = row or {}
+    state = str(row.get("state") or "EXPECTED")
+    kind = str(row.get("kind") or "")
+    direction = str(row.get("direction") or "")
+    side_txt = "做多" if direction == "up" else ("做空" if direction == "down" else "?")
+    order_price = float(row.get("order_price") or 0.0)
+    stop_price = float(row.get("stop_price") or 0.0)
+    target_price = float(row.get("target_price") or 0.0)
+    order_type = str(row.get("order_type") or "LIMIT").upper()
+    signal_ts = _plan_created_ts(tid, acts, row.get("bar_ts"))
+    horizon_min = int(row.get("horizon_min") or 0)
+    horizon_bars = int(row.get("horizon_bars") or 0)
+    terminal = state in _TERMINAL_STATES
+
+    # ---- 这条计划自己的 risk 事件（detail 以 thesis_id 开头，见 log_risk 调用点）
+    mine = [e for e in risks if tid and tid in str(e.get("detail") or "")]
+
+    # ---- 动作流水（按时间正序）
+    def _order_key(a):
+        return (int(a.get("created_ts") or 0), int(a.get("bar_ts") or 0))
+
+    acts = sorted([a for a in (acts or []) if isinstance(a, dict)], key=_order_key)
+
+    place_acts = [a for a in acts if str(a.get("kind") or "") == "place_order"]
+    n_attempts = len(place_acts)
+    placed = [a for a in place_acts if int(a.get("applied") or 0) == 1]
+    placed_ts = int(placed[0].get("created_ts") or 0) if placed else 0
+    placed_price = float(placed[0].get("price") or 0.0) if placed else 0.0
+
+    def _nearest_risk(ts):
+        """离这个动作最近的 risk 事件（±120 秒内），用来解释失败原因。"""
+        best, best_d = None, None
+        for e in mine:
+            d = abs(int(e.get("ts") or 0) - int(ts or 0))
+            if d <= 120_000 and (best_d is None or d < best_d):
+                best, best_d = e, d
+        return best
+
+    steps = []
+
+    # ① 信号成立
+    if signal_ts:
+        steps.append({
+            "k": "signal", "ts": signal_ts, "ok": True,
+            "label": "信号成立",
+            "detail": "%s · %s · %s %s" % (kind, side_txt, order_type,
+                                           ("%.2f" % order_price) if order_price else "--"),
+        })
+
+    # ② 每次挂单尝试
+    for i, a in enumerate(place_acts, 1):
+        ts = int(a.get("created_ts") or 0) or int(a.get("bar_ts") or 0)
+        ok = int(a.get("applied") or 0) == 1
+        if ok:
+            px = float(a.get("price") or 0.0)
+            steps.append({
+                "k": "place", "ts": ts, "ok": True,
+                "label": "挂单成功（第 %d 次）" % i,
+                "detail": "%s %s @ %.2f" % (side_txt, order_type, px)
+                          if px > 0 else "交易所已接受",
+            })
+        else:
+            e = _nearest_risk(ts)
+            if e:
+                k = str(e.get("kind"))
+                raw = str(e.get("detail") or "")
+                # 去掉 "thesis_id: " 前缀，只留原因本身。
+                #
+                # ★ 这里**不用** `raw.startswith(tid)` 去判：那既不是我要做的事
+                #   （我只是剥前缀，不判归属），也会被
+                #   `test_account_single_source.test_归属判定只在唯一载体里发生`
+                #   正确地拦下来 —— 那道闸的判据是"非字面量 startswith 一律算
+                #   归属判定"，因为「非我方 → 可丢弃」是这个项目最贵的一类 bug。
+                #   按分隔符切分反而更准：`log_risk` 的 detail 是
+                #   `"%s: %s" % (tid, msg)`，有些调用点还会把 tid 先截断 80 字，
+                #   那种情况下 `tid in raw` 会失配、而切分照样正确。
+                #   tid 里不会出现 ": "（形如 `kind|up|ts|price`），
+                #   消息里即使有冒号也只会在**第一个**之后。
+                _parts = raw.split(": ", 1)
+                raw = _parts[1].strip() if len(_parts) == 2 else raw.strip()
+                head = _RISK_TEXT.get(k, "")
+                if head and raw:
+                    detail = "%s｜%s" % (head, raw[:180])
+                elif head:
+                    detail = head
+                elif raw:
+                    # 未收录的 kind：直接说 detail，**不显示内部代号**
+                    detail = raw[:200]
+                else:
+                    detail = "未挂出（原因未落库）"
+            else:
+                detail = "未挂出（原因未落库）"
+            steps.append({
+                "k": "place", "ts": ts, "ok": False,
+                "label": "挂单失败（第 %d 次）" % i, "detail": detail,
+            })
+
+    # ③ 撤单 / 平仓
+    for a in acts:
+        k = str(a.get("kind") or "")
+        if k not in ("cancel", "close"):
+            continue
+        ts = int(a.get("created_ts") or 0) or int(a.get("bar_ts") or 0)
+        applied = int(a.get("applied") or 0) == 1
+        after = str(a.get("state_after") or "")
+        if k == "cancel":
+            label = "撤单" if applied else "撤单（未执行）"
+            detail = "撤单后状态 → %s" % after if after else ""
+        else:
+            label = "平仓" if applied else "平仓（未执行）"
+            detail = "平仓后状态 → %s" % after if after else ""
+        steps.append({"k": k, "ts": ts, "ok": applied,
+                      "label": label, "detail": detail})
+
+    steps.sort(key=lambda s: int(s.get("ts") or 0))
+    # 同一毫秒内的动作保持"①信号 → ②挂单 → ③撤单/平仓"的语义顺序
+    _prio = {"signal": 0, "place": 1, "cancel": 2, "close": 3}
+    steps.sort(key=lambda s: (int(s.get("ts") or 0), _prio.get(s.get("k"), 9)))
+
+    # ★ 只留最近 14 步，但**开头那条"信号成立"永远保留**。
+    #   纯 `steps[-14:]` 会把信号那一步截掉，剩下满屏"挂单失败（第 N 次）"
+    #   而看不出这到底是什么计划、什么时候开始的 —— 那是这条时间线的头。
+    if len(steps) > 14:
+        head = [s for s in steps if s["k"] == "signal"][:1]
+        tail = [s for s in steps if s not in head][-(14 - len(head)):]
+        steps = head + tail
+
+    # ---- 判定
+    code, verdict = _STATE_VERDICT.get(state, ("waiting", state or "未知"))
+    if code == "waiting" and placed_ts:
+        code, verdict = "placed", "已挂单，等价格走到"
+    if code == "waiting" and n_attempts and not placed_ts:
+        code = "blocked"
+        last_fail = [s for s in steps if s["k"] == "place" and not s["ok"]]
+        verdict = "连续 %d 次没挂出去" % len(last_fail) if last_fail else "还没挂出去"
+
+    # ---- 「预计剩余等待时间 / 何时撤单」
+    #
+    # ★ 终态（已止盈/已止损/已作废/已过期）**没有"还要等多久"这回事**。
+    #   给一条已经结束的计划画倒计时，页面会显示"已到期"+一条空进度条，
+    #   读起来像"这条计划出问题了"，而它其实好好地走完了。
+    #   终态改说"用了多久" —— 那才是回头看时真正想知道的。
+    #
+    # 三个来源，**优先级不能反**：
+    #   ① horizon_min（HORIZON-1 之后的新口径）—— 有就按它算，这是真规则；
+    #   ② 没挂上时用重试兜底：第 1 次尝试 + MAX_PLACE_ATTEMPTS × 15m
+    #      （2026-12-03 新加的僵尸判据，它在 `_gate_pending_margin` 里）；
+    #   ③ 都没有 → 明确写"无上限"，而不是编一个数出来。
+    deadline_ts, deadline_src = 0, "none"
+    finished_ts, duration_s = 0, 0
+    if terminal:
+        ends = [int(a.get("created_ts") or a.get("bar_ts") or 0)
+                for a in acts if str(a.get("kind") or "") in ("cancel", "close")]
+        ends = [t for t in ends if t > 0]
+        finished_ts = max(ends) if ends else 0
+        if finished_ts and signal_ts and finished_ts > signal_ts:
+            duration_s = int((finished_ts - signal_ts) / 1000)
+        deadline_src = "finished"
+    elif horizon_min > 0:
+        base = placed_ts or signal_ts
+        deadline_ts = base + horizon_min * 60_000
+        deadline_src = "horizon"
+    elif horizon_bars > 0:
+        # 老行退回旧语义：细周期 5 分钟/根。
+        base = placed_ts or signal_ts
+        deadline_ts = base + horizon_bars * 5 * 60_000
+        deadline_src = "horizon_legacy"
+    elif n_attempts and not placed_ts:
+        first_ts = int(place_acts[0].get("created_ts") or 0) or signal_ts
+        deadline_ts = first_ts + max_attempts * _SCAN_INTERVAL_MS
+        deadline_src = "retry_cap"
+
+    remain_s = 0
+    if deadline_ts > 0:
+        remain_s = int((deadline_ts - now) / 1000)
+
+    return {
+        "id": tid,
+        "kind": kind,
+        "side": side_txt,
+        "direction": direction,
+        "order_type": order_type,
+        "state": state,
+        "signal_ts": signal_ts,
+        "signal_at": _fmt_ms(signal_ts),
+        "order_price": order_price,
+        "stop_price": stop_price,
+        "target_price": target_price,
+        "attempts": n_attempts,
+        "max_attempts": max_attempts,
+        "placed": bool(placed_ts),
+        "placed_ts": placed_ts,
+        "placed_at": _fmt_ms(placed_ts) if placed_ts else "",
+        "placed_price": placed_price,
+        "verdict_code": code,
+        "verdict": verdict,
+        "deadline_ts": deadline_ts,
+        "deadline_src": deadline_src,
+        "deadline_at": _fmt_ms(deadline_ts) if deadline_ts else "",
+        "remain_s": remain_s,
+        "finished_ts": finished_ts,
+        "finished_at": _fmt_ms(finished_ts) if finished_ts else "",
+        "duration_s": duration_s,
+        "terminal": terminal,
+        "steps": steps[-14:],
+    }
+
+
 def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
                guard=None, range_db=None, settings=None, store=None,
                loop=None, account=None) -> Flask:
@@ -263,6 +591,72 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         if tdb is None:
             return jsonify({"error": "no trade db"}), 404
         return jsonify({"decisions": tdb.recent_decisions(int(request.args.get("limit", 60)))})
+
+    @app.get("/api/trade/exec-flow")
+    def trade_exec_flow():
+        """「信号出来之后发生了什么」—— 每条计划一条时间线。
+
+        ★★ 2026-12-03 用户原话：
+
+            「刚才的问题，在账户流场没有体现出：信号出了，一直被拒绝下单或者说
+              没下单成功，原因是什么？成功了现在是什么状态，什么时间下的单，
+              预计剩余等待时间撤单，这些过程我希望在账户流程表达出来」
+
+        在此之前页面只有两种东西：账户余额/持仓，和「信号总线」那一列事件。
+        中间那一段 —— **信号成立 → 被哪道闸拦下 / 交易所拒单 → 挂上了没有
+        → 现在什么状态 → 还有多久会被撤** —— 完全不可见。
+        于是用户只能看到「单子被撤了」这个结果，看不到原因，
+        而原因一直在 `risk_events` 里躺着（只是没有读接口）。
+
+        ★ 口径纪律：**所有推导都在这里做**，前端只负责画。
+          时间线的每一步、判定文案、剩余时间都出自这一个函数，
+          前端重算就会出现「同一件事两个说法」——那正是本项目最贵的 bug 类型。
+        """
+        if engine is None:
+            return jsonify({"error": "engine disabled"}), 404
+        store = getattr(engine, "pending", None)
+        if store is None:
+            return jsonify({"items": [], "now": _now_ms(),
+                            "note": "挂单策略未接线（pending store 不存在）"})
+
+        try:
+            from ..trading.engine import MAX_PLACE_ATTEMPTS
+        except Exception:                      # noqa: BLE001
+            MAX_PLACE_ATTEMPTS = 12
+
+        limit = max(1, min(int(request.args.get("limit", 8) or 8), 40))
+        now = _now_ms()
+
+        # risk 事件：只取最近 6 小时，够覆盖一条计划的完整寿命。
+        risks = []
+        if tdb is not None:
+            try:
+                risks = tdb.recent_risks(limit=500, since_ts=now - 6 * 3600 * 1000)
+            except Exception:                  # noqa: BLE001
+                risks = []
+
+        try:
+            # ★ 必须用 `recent()`（按 updated_ts 倒序），不能用 `all()` ——
+            #   `all()` 是按 bar_ts **升序**取，`all(400)` 拿到的是最老的 400 条，
+            #   这块面板会稳定显示几天前那批早已结束的计划。
+            rows = store.recent(limit=max(limit * 3, 24)) or []
+        except Exception:                      # noqa: BLE001
+            rows = []
+
+        # 只保留最近的、有过程可看的那几行（`recent()` 已按"最后有动静"排好）
+        rows = rows[:limit]
+
+        items = []
+        for r in rows:
+            tid = str(r.get("thesis_id") or "")
+            try:
+                acts = store.actions(tid) or []
+            except Exception:                  # noqa: BLE001
+                acts = []
+            items.append(_exec_flow_one(tid, r, acts, risks, now,
+                                        MAX_PLACE_ATTEMPTS))
+        return jsonify({"items": items, "now": now,
+                        "max_attempts": MAX_PLACE_ATTEMPTS})
 
     @app.get("/api/trade/scan_stats")
     def trade_scan_stats():

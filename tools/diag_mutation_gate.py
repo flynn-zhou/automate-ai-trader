@@ -1588,6 +1588,36 @@ MUTATIONS = [
         "tests/test_sizing_migrated.py",
     ),
     # ------------------------------------------------------------------
+    # 2026-12-03：执行链路面板 —— 两个「不会报错、只会显示旧数据」的口径坑
+    # ------------------------------------------------------------------
+    (
+        "执行链路_取数改回按bar_ts升序",
+        "ai_trader/trading/pending_thesis_store.py",
+        '            "SELECT * FROM pending_theses ORDER BY updated_ts DESC, rowid DESC"\n',
+        '            "SELECT * FROM pending_theses ORDER BY bar_ts DESC, rowid DESC"\n',
+        "改回按 bar_ts 排序 → 「现在在发生什么」的面板会稳定显示几天前"
+        "那批早已结束的计划（bar_ts 还是每步滚动的值），不报错、不变红",
+        "tests/test_exec_flow.py",
+    ),
+    (
+        "执行链路_信号时间改回用滚动bar_ts",
+        "ai_trader/web/app.py",
+        '    for tok in str(tid or "").split("|") + str(tid or "").replace("-", " ").split():\n',
+        "    for tok in []:\n",
+        "不再从 thesis_id 取 claim 时间 → 退回用滚动 bar_ts，"
+        "时间线会出现「挂单失败 → 信号成立」的倒序（生产第一次跑就撞到）",
+        "tests/test_exec_flow.py",
+    ),
+    (
+        "执行链路_终态也画倒计时",
+        "ai_trader/web/app.py",
+        "    if terminal:\n",
+        "    if False:\n",
+        "让已止盈/已止损的计划也画倒计时 → 页面给它一条空进度条 + 「已到期」，"
+        "读起来像「这条出问题了」，而它其实好好地结束了",
+        "tests/test_exec_flow.py",
+    ),
+    # ------------------------------------------------------------------
     # 2026-12-03：僵尸计划 —— 先判死，绝不先撤用户的手工单
     # ------------------------------------------------------------------
     (

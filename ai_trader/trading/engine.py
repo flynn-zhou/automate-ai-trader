@@ -301,9 +301,17 @@ _FILLED_STATES = ("FILLED", "PARTIALLY_FILLED")
 #: 与 `stats` 里既有的 `未启用` / `空` / `无时钟` 同一种语言。
 #: 对不上的后果是界面显示 `checked`、`clock_mismatch` 这种半截英文，
 #: 而这类键正是「本轮 vs 全历史」唯一的分辨依据，看不懂就等于没分开。
+#:
+#: ★★ `clock_mismatch` 故意叫**「历史计划」而不是「时钟不匹配」**。
+#:   上线第一轮实测 `检视 1457 / 时钟不匹配 1457` —— 读起来像
+#:   「1457 个信号全被时钟扔掉了」，而真相是这 1457 条**本来就是
+#:   全历史扫描出来的老计划**，它们不该在本根落库，这是设计如此。
+#:   把正常现象起成报警的名字，等于把「看不懂的视觉编码」又造一遍。
+#:   真正的本轮候选数在 `cand`（`候选`）。
 _ROUND_CN = {
     "checked": "检视",
-    "clock_mismatch": "时钟不匹配",
+    "clock_mismatch": "历史计划",
+    "cand": "候选",
     "invalid": "自洽不过",
     "dup": "重复",
     "added": "落库",
@@ -4999,8 +5007,8 @@ class DecisionEngine:
         #:   `_round` 的五个键就是「一个计划从产出到落库」的全部出口。
         #:   每个 `continue` 都必须在其中留下计数：静默过滤是这个项目
         #:   最贵的一类 bug（少了一千条没人知道，比报错难查得多）。
-        _round = {"checked": 0, "clock_mismatch": 0, "invalid": 0,
-                  "dup": 0, "added": 0}
+        _round = {"checked": 0, "clock_mismatch": 0, "cand": 0,
+                  "invalid": 0, "dup": 0, "added": 0}
         #: 按**变体名**（区分基准版/镜像版）分组 —— 不能按 `pl.kind` 分：
         #: `kind` 不带方向，上涨/下跌两条通道同名，按它分组会把镜像方向
         #: 整批并进基准方向（ZERO-5 踩过：n=448 只覆盖做多方向）。
@@ -5017,6 +5025,7 @@ class DecisionEngine:
                 _round["clock_mismatch"] += 1
                 continue
             _label = _P.variant_label(pl)
+            _round["cand"] += 1
             _lab = _by_label.setdefault(
                 _label, {"cand": 0, "invalid": 0, "dup": 0, "added": 0})
             _lab["cand"] += 1
@@ -5081,9 +5090,14 @@ class DecisionEngine:
                         stats["本轮:%s:重复" % _lbl] = _c["dup"]
         except Exception as e:  # noqa: BLE001  观测绝不许影响交易
             logger.warning("[挂单] 本轮统计汇总失败（不影响交易）：%s", e)
-        _rtext = ("检视 %d｜时钟不匹配 %d｜自洽不过 %d｜重复 %d｜落库 %d"
+        # ★ 必须写清「检视 N 里有多少是历史计划、多少是本轮候选」。
+        #   只说「1457 条被时钟丢了」会让人以为信号被扔掉，而历史计划
+        #   本来就不该在本根落库 —— 那是全历史扫描的正常产物。
+        _rtext = ("检视 %d（历史计划 %d｜候选 %d）｜"
+                  "自洽不过 %d｜重复 %d｜落库 %d"
                   % (_round["checked"], _round["clock_mismatch"],
-                     _round["invalid"], _round["dup"], _round["added"]))
+                     _round["cand"], _round["invalid"], _round["dup"],
+                     _round["added"]))
         if added:
             logger.warning("[挂单] 采集到 %d 条新计划（bar_ts=%s）。本轮：%s",
                            added, cur15, _rtext)

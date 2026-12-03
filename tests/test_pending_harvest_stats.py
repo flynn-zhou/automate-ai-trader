@@ -147,8 +147,8 @@ def test_clock_mismatch_is_counted_not_silent():
     assert row is not None, "统计行根本没落库（缺陷 3 回归？）"
     stats = row["stats"]
     assert stats.get("本轮:检视") == 1, stats
-    assert stats.get("本轮:时钟不匹配") == 1, (
-        "时钟不匹配没被计数 → 又变成静默过滤：%r" % (stats,))
+    assert stats.get("本轮:历史计划") == 1, (
+        "历史计划没被计数 → 又变成静默过滤：%r" % (stats,))
     assert stats.get("本轮:落库") == 0, stats
     assert row["n_plans"] == 0
 
@@ -160,8 +160,8 @@ def test_clock_mismatch_shows_up_in_log(caplog):
     with caplog.at_level("WARNING"):
         _run_harvest(st)
     text = "\n".join(r.getMessage() for r in caplog.records)
-    assert "时钟不匹配 1" in text, (
-        "日志里看不到本轮时钟不匹配的条数：\n%s" % (text,))
+    assert "历史计划 1" in text, (
+        "日志里看不到「历史计划」的条数：\n%s" % (text,))
     assert "探测器累计 TOP（全历史" in text, (
         "全历史口径没有标注 → 又会被读成「本轮 721 个信号被卡住」：\n%s" % (text,))
 
@@ -259,7 +259,7 @@ def test_detector_stats_are_labelled_as_history(caplog):
     assert "不是本轮" in text, (
         "全历史口径没有标注「不是本轮」→ 会被读成 721 个信号被卡住：\n%s"
         % (text,))
-    assert "本轮：检视 0｜时钟不匹配 0" in text, (
+    assert "本轮：检视 0（历史计划 0｜候选 0）" in text, (
         "本轮口径没被打出来：\n%s" % (text,))
 
 
@@ -270,9 +270,47 @@ def test_round_keys_are_prefixed():
     row = _run_harvest(st)
     round_keys = [k for k in row["stats"] if k.startswith("本轮:")]
     assert round_keys, "统计里没有任何 本轮: 键：%r" % (row["stats"],)
-    for k in ("本轮:检视", "本轮:时钟不匹配", "本轮:自洽不过",
+    for k in ("本轮:检视", "本轮:历史计划", "本轮:候选", "本轮:自洽不过",
               "本轮:重复", "本轮:落库"):
         assert k in row["stats"], "缺 %s：%r" % (k, row["stats"])
+
+
+def test_candidate_count_is_separate_from_history():
+    """本轮候选数与历史计划数必须各有一个计数器。
+
+    ★ 上线第一轮实测 `检视 1457 / 时钟不匹配 1457` —— 读起来像
+      「1457 个信号全被时钟扔掉了」，而真相是这 1457 条本来就是
+      全历史扫描出来的老计划，它们不该在本根落库。把正常现象起成
+      报警的名字，等于把「看不懂的视觉编码」再造一遍。
+    """
+    cur15 = int(_bars15(3, start_ts=1795500000000)[-1].ts)
+    st = _env([
+        _plan(bar_ts=cur15 - 900000, claim_ts=cur15 - 900000),   # 历史
+        _plan(bar_ts=cur15, claim_ts=cur15),                     # 本轮
+    ])
+    row = _run_harvest(st)
+    stats = row["stats"]
+    assert stats.get("本轮:检视") == 2, stats
+    assert stats.get("本轮:历史计划") == 1, stats
+    assert stats.get("本轮:候选") == 1, stats
+    assert stats.get("本轮:落库") == 1, stats
+    # 候选的每个出口都必须被计数（不许再有静默出口）
+    assert (stats["本轮:落库"] + stats["本轮:重复"]
+            + stats["本轮:自洽不过"]) == stats["本轮:候选"]
+
+
+def test_history_is_not_named_like_an_alarm():
+    """`_ROUND_CN` 不许把「历史计划」叫成「时钟不匹配」。
+
+    名字本身是观测面的一部分：`时钟不匹配` 会让读者以为信号被扔了，
+    而这是设计如此。改回去本测试立刻变红。
+    """
+    assert E._ROUND_CN.get("clock_mismatch") == "历史计划", (
+        "「历史计划」又被叫成报警语气：%r" % (E._ROUND_CN,))
+    assert "时钟不匹配" not in E._ROUND_CN.values(), (
+        "统计键里出现了「时钟不匹配」→ 正常现象被写成故障")
+    assert "候选" in E._ROUND_CN.values(), (
+        "缺「候选」计数器 → 无法区分「本轮没有候选」与「历史计划很多」")
 
 
 def test_round_keys_never_win_the_reason_ranking():

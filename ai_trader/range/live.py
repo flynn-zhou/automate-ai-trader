@@ -321,7 +321,11 @@ def advance(range_db, market_store, symbol: str) -> int:
     #   这一轮 states 仍是按本地聚合值算的 —— 蜡烛对了、四线错，更难查。
     closed = reconcile_official(range_db, symbol, closed)
 
-    events, states = build(closed)
+    # ★ 必须和 compute() 同一口径。这里是**真正落库**的那条路径，
+    #   漏了它的话 compute（页面预览）跟随、advance（写库）不跟随，
+    #   用户会看到「页面上的箱子和库里的箱子不一样」——上线第一轮就是这个：
+    #   部署完 0 条「软边界跟随」事件，因为事件是 advance 写进去的。
+    events, states = build(closed, follow=follow_enabled())
     if not states:
         return 0
     # 把已收盘的桶落进区间库：这些桶可能是从实时库合并来的（区间库自己没有），

@@ -106,6 +106,145 @@ from .policy import (  # noqa: E402  （放在常量区，与上面的说明成�
 from . import policy as _POLICY  # noqa: E402
 
 
+#: 重定价允许的最低盈亏比（RR = 止盈距离 ÷ 风险距离）。低于它就不许重定价。
+#:
+#: ★★ 2026-12-03 事故（REPRICE-1）：重定价把「整条价格带」平移 ——
+#:    挂单价挪到现价、止盈跟着平移、**止损不动**（它是结构位）。
+#:    原注释的论证是「止损距离变小 → 名义略增，但单笔风险恒等于配置值」。
+#:
+#:    这句话**只对限价单成立**。限价单是「等价格回踩到入场价」，
+#:    穿过去之后价格离止损更近了 → 风险距离变小 → 安全。
+#:    但反包用的是 **STOP 单**（突破进场）：穿过去意味着价格已经
+#:    走远了，止损还在原地 → 风险距离**变大**。
+#:
+#:    实测那一笔（区间突破失败·反包延续|down|1796273100000|58661.7000）：
+#:        入场 58661.70 → 重定价后 56379.00（跌了 2282.70）
+#:        止损 58955.01 不动
+#:        风险距离 293.31（0.500%）→ 2576.01（4.569%）  ← 8.8 倍
+#:        盈亏比   2.000 → 0.228                        ← 崩到 1/9
+#:    而代码只校验了「止损不能太窄」（`_stop_pct >= _floor`），
+#:    **没有任何「盈亏比不能太差」的判据** —— 两个方向不对称。
+#:
+#: 为什么下限取 1.5 而不是 1.0：本系统观测胜率约 22%，
+#: 盈亏平衡需要的 RR = (1−0.22)/0.22 ≈ 3.5。取 3.5 会把所有重定价
+#: 一律拒掉（限价单那种"风险变小"的合法重定价也会被误杀），
+#: 所以取下限 1.5 —— 它的作用不是"定义一个好交易"，而是
+#: **拦住"明显比原计划差一个量级"的重定价**（0.228 那种）。
+#: 真要做盈亏平衡级的门槛，应该改的是入场质量，不是重定价（见
+#: docs/FINDING-止盈4R是装饰品.md）。
+REPRICE_MIN_RR: float = 1.5
+
+
+def reprice_verdict(entry: float, stop: float, target: float,
+                    new_price: float, *,
+                    floor_pct: float,
+                    max_stop_pct: float = 0.0,
+                    min_rr: float = REPRICE_MIN_RR) -> Dict[str, Any]:
+    """「入场价已被穿过」时，该作废还是该重定价？**纯函数，不碰状态**。
+
+    重定价的口径（与 `_step_pending` 里那段一致）：
+        挂单价 → 现价；止盈按同一偏移平移（保住止盈**距离**）；止损不动。
+
+    返回 ``{"ok": bool, "why": str, "stop_pct": float,
+             "rr_before": float, "rr_after": float,
+             "new_entry": float, "new_target": float}``
+
+    判据（全部是**必须成立**的不变量，任一不成立就作废）：
+
+      ① 风险距离 ≥ `floor_pct` —— 止损太窄，扣掉手续费不剩东西。
+         这条原来就有。
+      ② 风险距离 ≤ `max_stop_pct` —— 止损太宽，爆仓会先于止损触发。
+         ★ 这是原来**缺的那一条**。它和仓位闸用的是同一个上限，
+           所以重定价不会造出一张"过不了自己仓位闸"的单。
+      ③ 重定价后的 RR ≥ `min_rr`。
+         ★ 这条也是原来缺的。
+
+    ★ 为什么用「不变量」而不是「按 order_type 分支」：
+      直觉上可以写「LIMIT 穿过后风险变小所以安全，STOP 不安全所以作废」。
+      但那是**第二份几何推理**，一旦将来加了新的挂单类型就会漏。
+      不变量（风险不能超上限、RR 不能崩）对任何类型都成立，
+      而且与仓位闸、与定价函数用的是同一组数 —— 不会各说各话。
+    """
+    out = {"ok": False, "why": "", "stop_pct": 0.0,
+           "rr_before": 0.0, "rr_after": 0.0,
+           "new_entry": float(new_price), "new_target": float(target)}
+    try:
+        entry = float(entry)
+        stop = float(stop)
+        target = float(target)
+        new_price = float(new_price)
+    except (TypeError, ValueError):
+        out["why"] = "价格非法"
+        return out
+    if entry <= 0 or stop <= 0 or new_price <= 0:
+        out["why"] = "价格缺失（entry=%.2f stop=%.2f new=%.2f）" % (
+            entry, stop, new_price)
+        return out
+    if stop == entry:
+        out["why"] = "入场价等于止损价，风险距离为 0"
+        return out
+
+    _risk_before = abs(entry - stop)
+    _tgt_dist = abs(target - entry) if target > 0 else 0.0
+    out["rr_before"] = (_tgt_dist / _risk_before) if _risk_before > 0 else 0.0
+
+    # 重定价后的几何
+    _risk_after = abs(new_price - stop)
+    out["stop_pct"] = (_risk_after / new_price) if new_price > 0 else 0.0
+    out["rr_after"] = (_tgt_dist / _risk_after) if _risk_after > 0 else 0.0
+    out["new_target"] = target + (new_price - entry) if target > 0 else 0.0
+
+    # ① 止损不能太窄
+    if out["stop_pct"] < float(floor_pct):
+        out["why"] = ("风险距离 %.4f%% < 下限 %.4f%%（止损太窄，"
+                      "扣掉手续费不剩东西）"
+                      % (out["stop_pct"] * 100.0, float(floor_pct) * 100.0))
+        return out
+    # ② 止损不能太宽（爆仓会先于止损）
+    #
+    # ★ 单位陷阱（REPRICE-1 我自己踩到的）：`stop_pct` 是**小数**
+    #   （0.0249 = 2.49%），而 `max_stop_pct` 是**百分数数值**
+    #   （1.6182 表示 1.6182%）。直接比大小等于拿 0.0249 去比 1.6182,
+    #   于是**永远通过**——判据看起来在跑，实际一笔都拦不住。
+    #   这两个数在项目里单位本来就是混的（`PendingParams.max_stop_pct`
+    #   名字叫 pct 却存百分数），所以在这一处显式换算，不指望调用方记住。
+    if float(max_stop_pct) > 0 and \
+            out["stop_pct"] * 100.0 > float(max_stop_pct):
+        out["why"] = ("风险距离 %.4f%% > 上限 %.4f%%（爆仓会先于止损触发；"
+                      "重定价把止损留在了原地而价格已经走远）"
+                      % (out["stop_pct"] * 100.0, float(max_stop_pct)))
+        return out
+    # ③ 盈亏比不能崩
+    #
+    # ★★ 判据是**两个条件同时成立**才拒绝：
+    #      落到绝对下限以下  **且**  比原计划还差
+    #
+    #    为什么不是「只要低于下限就拒」（我第一版就是这么写的，被测试打回）：
+    #    有些计划的 RR **本来**就在下限以下（那是定价函数该管的事）。
+    #    重定价如果把它改好了（哪怕还没到下限），拒掉等于拿别人的病
+    #    来判这条计划的死刑 —— 而且会连带丢掉 2026-12-01 那次
+    #    「5 条计划 4 条被扔掉」本来已经修好的行为。
+    #
+    #    实测反例（tests/test_pending_ownership.py 的夹具）：
+    #      入场 59727.56 / 止损 59508.10 / 止盈 59891.42
+    #      → 原 RR = 0.747（**本来就低于 1.5**）
+    #      → 重定价到 59713.80 后 RR = 0.797（**变好了**）
+    #      这种情况必须放行。
+    #
+    #    而事故那笔：RR 2.0 → 0.228，两个条件都成立 → 拒绝。
+    if out["rr_after"] < float(min_rr) and out["rr_after"] < out["rr_before"]:
+        out["why"] = ("重定价后盈亏比 %.3f（原 %.3f）< 下限 %.2f，且比原计划更差"
+                      "（止盈距离保住了，但风险距离涨到 %.2f 倍，"
+                      "等于用更大的风险博更小的赔率）"
+                      % (out["rr_after"], out["rr_before"], float(min_rr),
+                         (out["rr_before"] / out["rr_after"])
+                         if out["rr_after"] > 0 else 0.0))
+        return out
+    out["ok"] = True
+    return out
+
+
+
 def _sanitize_nonfinite(obj, _depth: int = 0):
     """把 dict/list 里的 `inf` / `-inf` / `NaN` 换成 None（只读，返回新结构）。
 
@@ -6350,6 +6489,35 @@ class DecisionEngine:
                         _stop_dist = abs(price - _stop_px)
                         _stop_pct = (_stop_dist / price) if price > 0 else 0.0
                         _floor = float(POLICY_MIN_STOP_PCT_ENGULF)
+                        # ★★ REPRICE-1（2026-12-03）：判定收进 `reprice_verdict()`
+                        #   这个纯函数，**不再在这里手写几何**。
+                        #
+                        #   原来这里只有一个判据 `_stop_pct >= _floor`
+                        #   （止损不能太窄），缺了另外两个方向：
+                        #     · 止损不能太宽 —— 否则爆仓先于止损触发；
+                        #     · 盈亏比不能崩 —— 实测被弄成 0.228（原 2.0）。
+                        #   为什么会崩：本段注释上面那句「止损距离变小」的
+                        #   论证只对**限价单**成立；反包是 STOP 单，
+                        #   穿过后价格走远、止损原地不动 → 风险距离 8.8 倍。
+                        #   详见 `reprice_verdict()` 的长注释。
+                        # ★ 上限从**同一份参数**取（不是写死 1.6182）：
+                        #   将来杠杆/保证金率变了，这个上限必须自动跟着变。
+                        #   取不到就退回 0 = 不施加该条（保守方向：宁可重定价
+                        #   也不静默作废，作废会丢掉整条计划）。
+                        try:
+                            _max_stop_pct = float(
+                                getattr(self._pending_params(),
+                                        "max_stop_pct", 0.0) or 0.0)
+                        except Exception:
+                            _max_stop_pct = 0.0
+                        _rv = reprice_verdict(
+                            float(getattr(th, "order_price", 0.0) or 0.0),
+                            float(getattr(th, "stop_price", 0.0) or 0.0),
+                            float(getattr(th, "target_price", 0.0) or 0.0),
+                            float(price),
+                            floor_pct=_floor,
+                            max_stop_pct=_max_stop_pct)
+                        _stop_pct = float(_rv["stop_pct"])
                         # ★ 影子记录：无论救回还是作废，都把「本来会怎样」
                         #   写进 risk_events，事后可以逐条复核这个判据到底
                         #   救回了什么货色。用户 2026-12-01：「把影子也接上」。
@@ -6358,18 +6526,19 @@ class DecisionEngine:
                         _shadow = (
                             "入场价 %.2f 已被穿过（现价 %.2f）；"
                             "实际止损距离 %.2f 点 = %.4f%%（下限 %.4f%%）；"
-                            "形态 %s"
+                            "盈亏比 %.3f → %.3f（下限 %.2f）；"
+                            "形态 %s%s"
                             % (where_px, price, _stop_dist, _stop_pct * 100.0,
-                               _floor * 100.0, str(getattr(th, "kind", ""))))
-                        if _stop_pct >= _floor:
+                               _floor * 100.0, float(_rv["rr_before"]),
+                               float(_rv["rr_after"]), REPRICE_MIN_RR,
+                               str(getattr(th, "kind", "")),
+                               ("" if _rv["ok"] else "；作废理由：" + _rv["why"])))
+                        if _rv["ok"]:
                             # ---- 重定价：能救就救 ----
                             import dataclasses as _dc
-                            _delta = price - where_px
-                            _new_target = (float(getattr(th, "target_price", 0.0)
-                                                 or 0.0) + _delta)
                             _old_th = th
                             th = _dc.replace(th, order_price=float(price),
-                                             target_price=_new_target)
+                                             target_price=float(_rv["new_target"]))
                             where_px = float(price)
                             # 起点挪到当下（见 `_force_start` 的注释）：
                             # 不回放计划那根之后的历史，避免用现在的价

@@ -274,7 +274,7 @@ MUTATIONS = [
     (
         "挂单_穿过就作废_退回二值",
         "ai_trader/trading/engine.py",
-        '                        if _stop_pct >= _floor:',
+        '                        if _rv["ok"]:',
         '                        if False:',
         "「入场价已被穿过」退回 2026-11-25 的二值判据 → 止损仍宽的正常单"
         "被一起扔掉，反包K 再次一条都成交不了（实测 4/5 计划被误杀）",
@@ -293,13 +293,34 @@ MUTATIONS = [
     (
         "挂单_重定价不挪止盈",
         "ai_trader/trading/engine.py",
-        '                                             target_price=_new_target)',
+        '                                             target_price=float(_rv["new_target"]))',
         '                                             target_price=float(\n'
         '                                                 getattr(th, "target_price",\n'
         '                                                         0.0) or 0.0))',
         "重定价只改挂单价、止盈留在旧位置 → 止盈距离与策略定义的"
         "「0.6×振幅」脱钩，R 倍数静默漂移",
         "tests/test_pending_ownership.py",
+    ),
+    (
+        # ★ REPRICE-1（2026-12-03）新增：重定价不许让止损宽到爆仓先触发。
+        "挂单_重定价不管止损上限",
+        "ai_trader/trading/engine.py",
+        '    if float(max_stop_pct) > 0 and \\\n'
+        '            out["stop_pct"] * 100.0 > float(max_stop_pct):',
+        '    if False:',
+        "重定价把止损留在原地而价格已经走远 → 风险距离 8.8 倍（实测 "
+        "0.500%→4.569%），21 倍杠杆下爆仓会先于止损触发",
+        "tests/test_reprice_rr_floor.py",
+    ),
+    (
+        # ★ REPRICE-1 新增：重定价不许把盈亏比从 2.0 弄成 0.228。
+        "挂单_重定价不管盈亏比",
+        "ai_trader/trading/engine.py",
+        '    if out["rr_after"] < float(min_rr) and out["rr_after"] < out["rr_before"]:',
+        '    if False:',
+        "止盈距离保住了但风险距离涨了 8.8 倍 → 盈亏比 2.000→0.228，"
+        "等于用更大的风险博更小的赔率，而这笔单仍会被挂出去",
+        "tests/test_reprice_rr_floor.py",
     ),
     (
         "名字_跨作用域借用",

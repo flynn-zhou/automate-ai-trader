@@ -1,5 +1,5 @@
-/* 账户流场 · 决策流三块（2026-12-03）
- *
+/* 账户流场 · 决策流三块（2026-12-03 第二次布局改造）
+
  * 数据来源只有一个：`/api/trade/decisions`。
  *   · signal + reason → 哪条策略产生的这个决策（策略塔的分组键）
  *   · action    → 决策结果（pending / pending_blocked / skip ...）
@@ -9,11 +9,24 @@
  *
  * ★ 四条纪律：
  *   1. 前端**不重算**任何定仓数字。`risk` 里有什么就画什么，没有就写「暂无数据」。
- *   2. **空转必须可见**：8 条通道永远是固定 8 行。没决策时它显示空转 + 呼吸
+ *   2. **空转必须可见**：8 条通道永远是固定 8 格。没决策时它显示空转 + 呼吸
  *      微光——那是「系统在运行但这条策略没出信号」，不是「界面坏了」。
  *   3. 被闸拦下 ≠ 策略失效。两者不同颜色。
  *   4. 令牌键是 `ai_token`（BOOT 值在 `#acct-root[data-token]`），
  *      不是自造的键 —— 写错就是 401，而页面只会静默空着。
+ *
+ * ★★ 2026-12-03 第二次改版（用户：「信号总线可以是聊天室的形式往上翻吗，
+ *    老的记录要往上翻才能看到之类的，策略塔现在是平铺列表，太常规了」）：
+ *
+ *    · 策略塔：平铺 6 列表格 → **横向脉动导轨**（8 格 + 活跃火花线 + 状态球）
+ *    · 信号总线：固定 24 条列表 → **聊天室流**（最新在底部，往上滚看历史）
+ *    · 定仓演算：常驻卡片 → **可折叠横条**（低频数据，默认收一行）
+ *
+ *    聊天流的三条硬要求（都是聊天软件里被验证过的行为）：
+ *      a. 默认贴底（最新可见）；
+ *      b. 用户滚上去看历史时**绝不**把他拽回底部；
+ *      c. 有新消息时用"N 条新消息"药丸提示，点了才回去。
+ *    没有 c 就只能在"永远拽回底部"和"新消息看不见"之间二选一。
  */
 (function () {
   "use strict";
@@ -86,6 +99,12 @@
     "方向不明": "方向不明"
   };
 
+  /* 火花线的分桶：最近 SPARK_H 小时切成 SPARK_N 桶。
+   * 24 桶 ≈ 每桶 15 分钟 —— 与 15m K 线同一粒度，
+   * 看起来"这一格刚刚动过"就是真的刚刚动过。 */
+  var SPARK_N = 24;
+  var SPARK_H = 6;
+
   function fmtK(n) {
     n = num(n);
     if (n >= 1000000) return (n / 1000000).toFixed(1) + "m";
@@ -125,6 +144,20 @@
     return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
   }
 
+  function dayKey(ts) {
+    var d = new Date(Number(ts));
+    return d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate();
+  }
+  function dayLabel(ts) {
+    var d = new Date(Number(ts));
+    var n = new Date();
+    var sameDay = d.getFullYear() === n.getFullYear()
+      && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
+    var p = function (x) { return (x < 10 ? "0" : "") + x; };
+    return (sameDay ? "今天" : (p(d.getMonth() + 1) + "/" + p(d.getDate())))
+      + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+
   function num(v, dft) {
     var n = Number(v);
     return isFinite(n) ? n : (dft === undefined ? 0 : dft);
@@ -137,7 +170,9 @@
       && d.getDate() === n.getDate();
   }
 
-  /* ---------------- 策略塔 ---------------- */
+  /* ==================================================================
+     策略塔 · 横向脉动导轨
+     ================================================================== */
 
   function bucketize(rows) {
     var buckets = {};
@@ -166,6 +201,57 @@
     return best < 0 ? null : best;
   }
 
+  var SVGNS = "http://www.w3.org/2000/svg";
+  function svgEl(tag, attrs) {
+    var e = document.createElementNS(SVGNS, tag);
+    Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); });
+    return e;
+  }
+
+  /**
+   * 活跃火花线：把「这条通道最近什么时候动过」画成 24 根柱。
+   *
+   * ★ 为什么值得画：原来只有一个「最近 07:13」的时间戳和一个今日条数，
+   *   两者都看不出**节奏**——是"刚刚密集动了 5 分钟然后停了"，
+   *   还是"一整晚每半小时动一次"？这两件事的处置完全不同。
+   *   柱状波形是唯一能在 1 格×16px 里表达节奏的形状。
+   */
+  function sparkSvg(list, now) {
+    var span = SPARK_H * 3600 * 1000;
+    var bin = span / SPARK_N;
+    var bins = new Array(SPARK_N);
+    for (var i = 0; i < SPARK_N; i++) bins[i] = 0;
+    list.forEach(function (r) {
+      var age = now - num(r.ts);
+      if (age < 0 || age >= span) return;
+      // 第 0 桶 = 最老，最后一桶 = 现在
+      var idx = SPARK_N - 1 - Math.floor(age / bin);
+      if (idx >= 0 && idx < SPARK_N) bins[idx]++;
+    });
+    var mx = 1;
+    bins.forEach(function (v) { if (v > mx) mx = v; });
+
+    var W = 100, H = 16, bw = W / SPARK_N;
+    var svg = svgEl("svg", {
+      "class": "ft-spark", viewBox: "0 0 " + W + " " + H,
+      preserveAspectRatio: "none", "aria-hidden": "true"
+    });
+    bins.forEach(function (v, k) {
+      if (!v) return;
+      var h = Math.max(1.5, (v / mx) * H);
+      var bar = svgEl("rect", {
+        "class": "sp-bar" + (v === mx && mx > 1 ? " hot" : ""),
+        x: (k * bw + bw * 0.16).toFixed(2),
+        y: (H - h).toFixed(2),
+        width: (bw * 0.68).toFixed(2),
+        height: h.toFixed(2),
+        rx: 0.6
+      });
+      svg.appendChild(bar);
+    });
+    return svg;
+  }
+
   function renderTower(rows, round) {
     var host = $("flow-tower");
     if (!host) return;
@@ -173,34 +259,6 @@
     var buckets = bucketize(rows);
 
     host.innerHTML = "";
-
-    /* ★★ 2026-12-03：先画表头，把两个数**分清楚**。
-     *
-     *   用户问：「ok 计数做一下」。根源是塔上只有一个数字列，而它同时
-     *   承载了两种完全不同的量：
-     *
-     *     探测器 ok（`下跌三引线…:ok=714`）  = 形态成立了几次
-     *     今日决策条数                        = 真的写进 decisions 的条数
-     *
-     *   生产实测同一轮：`ok=714` + `ok=721`，而**产出 0 条计划**
-     *   —— 中间还有去重（`dedupe:merged=161`）、窗口闸、定仓闸。
-     *   把 714 读成「714 单」是必然的误读，而且它会让「系统没单」
-     *   和「系统出了 1400 个信号但全被拦」看起来一模一样。
-     *
-     *   所以：**列名写死**，order 数只取引擎自己给的权威值 `round.n_plans`，
-     *   `ok` 单独一列并标注「形态」。前端不重算、不合并这两个数。
-     */
-    var head = document.createElement("div");
-    head.className = "ft-head";
-    [["", "ft-bar"], ["通道", "ft-name"], ["状态", "ft-state"],
-     ["形态", "ft-ok"], ["今日", "ft-cnt"], ["最近", "ft-ts"]]
-      .forEach(function (col) {
-        var s = document.createElement("span");
-        s.className = col[1];
-        s.textContent = col[0];
-        head.appendChild(s);
-      });
-    host.appendChild(head);
 
     var todayTotal = 0;
 
@@ -231,9 +289,9 @@
       // 已下线的形态：状态是「已下线」，不是「空转」——两者处置不同。
       var retired = !!c.retired;
 
-      var row = document.createElement("div");
-      row.className = "ft-row ft-" + (retired ? "retired" : state);
-      row.title = (c.name
+      var cell = document.createElement("div");
+      cell.className = "ft-cell ft-" + (retired ? "retired" : state);
+      cell.title = (c.name
         + (retired ? "｜已下线（120 天窗口内样本不足，无法评估）"
                    : (last ? "｜最近 " + fmtTs(last.ts) + "｜今日 " + today + " 条｜"
                              + String(last.reason || "").slice(0, 140)
@@ -244,47 +302,51 @@
                : "\n本轮卡在：无统计")
         + "\n★ ok 是「形态成立」，不是下单数 —— 中间还有去重与各道闸。");
 
-      var bar = document.createElement("span");
-      bar.className = "ft-bar";
-      bar.style.width = Math.max(6, Math.min(44, 8 + list.length * 2)) + "px";
-      row.appendChild(bar);
-
+      // ---- 头行：状态球 + 通道名 ----
+      var top = document.createElement("div");
+      top.className = "ft-cell-top";
+      var orb = document.createElement("span");
+      orb.className = "ft-orb";
+      top.appendChild(orb);
       var nm = document.createElement("span");
       nm.className = "ft-name";
       nm.textContent = c.name;
-      row.appendChild(nm);
+      top.appendChild(nm);
+      cell.appendChild(top);
 
-      var st = document.createElement("span");
+      // ---- 火花线 ----
+      if (!retired) cell.appendChild(sparkSvg(list, now));
+
+      // ---- 底行：形态 ok 与 今日决策 必须分居两处，绝不合并 ----
+      var bot = document.createElement("div");
+      bot.className = "ft-cell-bot";
+      var okEl = document.createElement("span");
+      okEl.className = "ft-ok";
+      okEl.textContent = retired ? "—" : (ok === null ? "--" : fmtK(ok));
+      okEl.title = "形态成立次数（探测器 ok），不是下单数";
+      bot.appendChild(okEl);
+      var cnt = document.createElement("span");
+      cnt.className = "ft-cnt" + (today ? "" : " zero");
+      cnt.textContent = retired ? "—" : (today + " 条");
+      cnt.title = "今日真正写进 decisions 的条数";
+      bot.appendChild(cnt);
+      cell.appendChild(bot);
+
+      // ---- 状态行 ----
+      var st = document.createElement("div");
       st.className = "ft-state";
       if (retired) {
         st.textContent = "已下线";
       } else if (idle) {
         // 空转时显示原因；没有统计才退化成「空转」
-        st.textContent = why ? why.label : "空转";
+        st.textContent = why ? ("卡在 " + why.label) : "空转·待机";
         if (why) st.classList.add("ft-why");
       } else {
-        st.textContent = armed ? "在管 " + armed : "被拦 " + blocked;
+        st.textContent = armed ? ("在管 " + armed + " 单") : ("被拦 " + blocked + " 次");
       }
-      row.appendChild(st);
+      cell.appendChild(st);
 
-      // 形态成立次数（ok）—— 与「今日决策」**分列**，绝不合并
-      var okEl = document.createElement("span");
-      okEl.className = "ft-ok";
-      okEl.textContent = retired ? "—" : (ok === null ? "--" : fmtK(ok));
-      row.appendChild(okEl);
-
-      var cnt = document.createElement("span");
-      cnt.className = "ft-cnt";
-      // 今日决策条数：始终是 decisions 里的真实条数（用户要的「当日累计」）
-      cnt.textContent = retired ? "—" : (today + "");
-      row.appendChild(cnt);
-
-      var ts = document.createElement("span");
-      ts.className = "ft-ts";
-      ts.textContent = last ? fmtTs(last.ts) : "--";
-      row.appendChild(ts);
-
-      host.appendChild(row);
+      host.appendChild(cell);
     });
 
     /* 脚注：本轮**真正产出**了几条计划 —— 用引擎写的 `n_plans`（权威），
@@ -305,91 +367,297 @@
     }
   }
 
-  /** 已下线的形态没有 ok 统计（它根本不扫），返回 "—" 用不到数字。 */
+  /* ==================================================================
+     信号总线 · 聊天室流
+     ==================================================================
+     ★ 三个状态必须分开维护，混在一起就会出现"滚上去被拽回来"：
+         CHAT_ROWS  : 已渲染到 DOM 里的行（升序，最后一条最新）
+         CHAT_SEEN  : 已经渲染过的 key（防止 5s 轮询重复追加）
+         CHAT_UNREAD: 用户滚上去期间到达的条数（喂给"新消息"药丸）
+     过滤器变化时三个一起清空重来 —— 半清空会出现重复行。
+  */
 
-  /* ---------------- 信号总线 ---------------- */
+  var CHAT_ROWS = [];
+  var CHAT_SEEN = {};
+  var CHAT_UNREAD = 0;
+  var CHAT_FILTER = "all";
+  var CHAT_LAST_DAY = "";
 
-  var BUS_IDLE = 6;   // 无决策时画几个「空载」光点，表示链路是通的
+  /* DOM 上限。页面开着不动会一直往 DOM 里追加（这正是"往上翻看历史"
+   * 的实现方式），但必须有个上限，否则开一整天会堆到几万节点、
+   * 滚动条卡顿。400 条 ≈ 生产 200 条窗口的 2 倍，够翻很久了。
+   * ★ 只删 DOM 节点、**不删 CHAT_SEEN** —— 删了 SEEN 被淘汰的老行
+   *   会在下一轮轮询里被当成"新消息"再追加一次（重复刷屏）。 */
+  var CHAT_MAX = 400;
+
+  function trimChat() {
+    var host = $("flow-bus");
+    if (!host) return;
+    var msgs = host.querySelectorAll(".chat-msg");
+    if (msgs.length <= CHAT_MAX) return;
+    var drop = msgs.length - CHAT_MAX;
+    for (var i = 0; i < drop; i++) {
+      var n = host.querySelector(".chat-msg");
+      if (!n) break;
+      // 连带删掉它前面那条日期分隔（否则会留下"今天"却没有消息）
+      var prev = n.previousElementSibling;
+      if (prev && prev.classList.contains("chat-day")) prev.remove();
+      n.remove();
+    }
+  }
+
+  function rowKey(r) {
+    return String(r.ts) + "|" + String(r.signal || "") + "|"
+      + String(r.action || "") + "|" + String(r.reason || "").slice(0, 60);
+  }
+
+  function rowClass(r) {
+    var a = String(r.action || "");
+    if (a.indexOf("blocked") >= 0) return "blocked";
+    if (a === "pending" || a === "pending_adopted") return "armed";
+    /* ★ 2026-12-03 实测生产分布：200 条里 watch=116 / pending=63 /
+     *   pending_blocked=19 / guard_compare=2。「观望」占了 58%，
+     *   如果和真决策一样重，聊天流会被冲淡成一片灰。
+     *   所以单独一个 watch 类**画暗**——但**不隐藏**：
+     *   「这条策略这一轮看了但没动手」本身是有信息量的
+     *   （能看出它在盯，不是死了），只是不该和真决策抢注意力。 */
+    if (a === "watch" || a === "guard_compare") return "watch";
+    return "other";
+  }
+
+  function rowKind(r) {
+    var kn = String(r.signal || "");
+    if (!kn || kn.indexOf("pending") === 0) {
+      var mt = String(r.reason || "").match(/^([^|：:]{2,24})/);
+      kn = (mt && mt[1]) || kn || String(r.action || "") || "--";
+    }
+    return kn;
+  }
+
+  /** 从 gates 里抽出**失败**的闸，拼成人话。解析不了就返回空串。 */
+  function gatesText(r) {
+    if (!r.gates) return "";
+    var why = "";
+    try {
+      var gs = typeof r.gates === "string" ? JSON.parse(r.gates) : r.gates;
+      (gs || []).forEach(function (g) {
+        if (g && g.ok === false) {
+          why += "【" + (g.gate || "闸") + "】" + (g.detail || "") + "\n";
+        }
+      });
+    } catch (e) { /* 解析不了就退回 reason，不猜 */ }
+    return why.replace(/\n$/, "");
+  }
+
+  function nearBottom(el) {
+    return (el.scrollHeight - el.scrollTop - el.clientHeight) < 64;
+  }
+
+  function hideJump() {
+    var j = $("chat-jump");
+    if (j) j.classList.add("acct-hide");
+    CHAT_UNREAD = 0;
+  }
+
+  function showJump() {
+    var j = $("chat-jump"), n = $("chat-jump-n");
+    if (!j) return;
+    if (n) n.textContent = String(CHAT_UNREAD);
+    j.classList.remove("acct-hide");
+  }
+
+  function scrollToBottom(force) {
+    var host = $("flow-bus");
+    if (!host) return;
+    if (force || nearBottom(host)) {
+      host.scrollTop = host.scrollHeight;
+      hideJump();
+    }
+  }
+
+  /** 造一条消息 DOM。daySep=true 时先插一条日期分隔。 */
+  function msgEl(r, daySep) {
+    var frag = document.createDocumentFragment();
+    if (daySep) {
+      var d = document.createElement("div");
+      d.className = "chat-day";
+      d.textContent = dayLabel(r.ts);
+      frag.appendChild(d);
+    }
+    var cls = rowClass(r);
+    var item = document.createElement("div");
+    item.className = "chat-msg " + cls;
+
+    var meta = document.createElement("div");
+    meta.className = "chat-meta";
+
+    var t = document.createElement("span");
+    t.className = "chat-ts";
+    t.textContent = fmtTs(r.ts);
+    meta.appendChild(t);
+
+    var k = document.createElement("span");
+    k.className = "chat-kind";
+    k.textContent = rowKind(r);
+    meta.appendChild(k);
+
+    var act = document.createElement("span");
+    act.className = "chat-act";
+    act.textContent = String(r.action || "--").replace(/^pending_?/, "") || "ok";
+    meta.appendChild(act);
+
+    item.appendChild(meta);
+
+    var body = document.createElement("div");
+    body.className = "chat-body";
+    body.textContent = String(r.reason || "").slice(0, 300);
+    item.appendChild(body);
+
+    var gt = gatesText(r);
+    if (gt) {
+      var gg = document.createElement("div");
+      gg.className = "chat-gate";
+      gg.textContent = gt;
+      item.appendChild(gg);
+    }
+
+    frag.appendChild(item);
+    return frag;
+  }
+
+  /** 空载：不是"坏了"，是"系统在跑但没货"。画一条流动的虚线波。 */
+  function renderBusIdle(host) {
+    var note = document.createElement("div");
+    note.className = "chat-idle-note";
+
+    var svg = svgEl("svg", {
+      "class": "chat-idle-wave", viewBox: "0 0 200 26",
+      preserveAspectRatio: "none", "aria-hidden": "true"
+    });
+    svg.appendChild(svgEl("path", {
+      d: "M0 13 Q 12.5 2, 25 13 T 50 13 T 75 13 T 100 13 "
+        + "T 125 13 T 150 13 T 175 13 T 200 13"
+    }));
+    note.appendChild(svg);
+
+    var b = document.createElement("b");
+    b.textContent = "总线空载";
+    note.appendChild(b);
+    note.appendChild(document.createTextNode(
+      "系统在运行，当前没有决策输入\n（不是界面坏了）"));
+    host.appendChild(note);
+  }
 
   function renderBus(rows) {
     var host = $("flow-bus");
     if (!host) return;
-    host.innerHTML = "";
-    var seed = rows.slice(0, 24);
 
-    if (!seed.length) {
-      // ★ 没有决策流 ≠ 界面坏了。画一条**亮着的空载总线**：
-      //   光点持续流动，只是没带货。视觉上区分「系统停了」和「暂时没信号」。
-      for (var i = 0; i < BUS_IDLE; i++) {
-        var ph = document.createElement("div");
-        ph.className = "fb-item fb-idle";
-        ph.style.animationDelay = (i * 0.28) + "s";
-        var dot = document.createElement("span");
-        dot.className = "fb-dot";
-        ph.appendChild(dot);
-        var t = document.createElement("span");
-        t.className = "fb-t"; t.textContent = "--:--:--";
-        ph.appendChild(t);
-        var k = document.createElement("span");
-        k.className = "fb-k"; k.textContent = "空载";
-        ph.appendChild(k);
-        var x = document.createElement("span");
-        x.className = "fb-x"; x.textContent = "系统在运行，当前没有决策输入";
-        ph.appendChild(x);
-        host.appendChild(ph);
+    // 升序：最老在上，最新在下（聊天室方向）
+    var asc = rows.slice().reverse().filter(function (r) {
+      if (CHAT_FILTER === "all") return true;
+      var cls = rowClass(r);
+      if (CHAT_FILTER === "armed") return cls === "armed";
+      if (CHAT_FILTER === "blocked") return cls === "blocked";
+      return true;
+    });
+
+    if (!asc.length) {
+      host.innerHTML = "";
+      // 有数据但**当前筛选下没有**，与"整条总线没数据"是两件事：
+      // 前者要告诉用户"换个筛选看看"，后者要告诉用户"系统在跑但没货"。
+      if (CHAT_ROWS.length) {
+        var none = document.createElement("div");
+        none.className = "chat-idle-note";
+        var nb = document.createElement("b");
+        nb.textContent = "当前筛选下没有记录";
+        none.appendChild(nb);
+        none.appendChild(document.createTextNode(
+          "换成「全部」可看到其余 " + CHAT_ROWS.length + " 条"));
+        host.appendChild(none);
+      } else {
+        renderBusIdle(host);
       }
+      var cnt0 = $("chat-count");
+      if (cnt0) cnt0.textContent = CHAT_ROWS.length + " 条";
       return;
     }
 
-    seed.forEach(function (r, idx) {
-      var a = String(r.action || "");
-      var cls = a.indexOf("blocked") >= 0 ? "blocked"
-        : (a === "pending" ? "armed" : "other");
-      var item = document.createElement("div");
-      item.className = "fb-item fb-" + cls;
-      item.style.animationDelay = (idx * 0.04) + "s";
+    // 追底判断必须在**插入之前**做，否则插入后 scrollHeight 变了会误判
+    var wasBottom = nearBottom(host);
 
-      var dot = document.createElement("span");
-      dot.className = "fb-dot";
-      item.appendChild(dot);
-
-      var t = document.createElement("span");
-      t.className = "fb-t";
-      t.textContent = fmtTs(r.ts);
-      item.appendChild(t);
-
-      var k = document.createElement("span");
-      k.className = "fb-k";
-      var kn = String(r.signal || "");
-      if (!kn || kn.indexOf("pending") === 0) {
-        var mt = String(r.reason || "").match(/^([^|：:]{2,24})/);
-        kn = (mt && mt[1]) || kn || a || "--";
+    var appended = 0;
+    var needDay = !CHAT_LAST_DAY;
+    asc.forEach(function (r) {
+      var key = rowKey(r);
+      if (CHAT_SEEN[key]) return;
+      CHAT_SEEN[key] = 1;
+      // 跨天要插一条分隔线
+      var dk = dayKey(r.ts);
+      var sep = needDay || dk !== CHAT_LAST_DAY;
+      if (sep) {
+        CHAT_LAST_DAY = dk;
+        needDay = false;
       }
-      k.textContent = kn;
-      k.title = String(r.signal || "") + " / " + String(r.reason || "");
-      item.appendChild(k);
-
-      var x = document.createElement("span");
-      x.className = "fb-x";
-      var why = "";
-      if (r.gates) {
-        try {
-          var gs = typeof r.gates === "string" ? JSON.parse(r.gates) : r.gates;
-          (gs || []).forEach(function (g) {
-            if (g && g.ok === false) {
-              why += "【" + (g.gate || "闸") + "】" + (g.detail || "");
-            }
-          });
-        } catch (e) { /* 解析不了就退回 reason */ }
-      }
-      x.textContent = why || String(r.reason || "").slice(0, 160);
-      item.appendChild(x);
-
-      host.appendChild(item);
+      host.appendChild(msgEl(r, sep));
+      CHAT_ROWS.push(r);
+      appended++;
     });
+
+    var cnt = $("chat-count");
+    if (cnt) cnt.textContent = CHAT_ROWS.length + " 条";
+
+    if (appended) {
+      trimChat();
+      if (wasBottom) {
+        scrollToBottom(true);
+      } else {
+        CHAT_UNREAD += appended;
+        showJump();
+      }
+    }
   }
 
-  /* ---------------- 定仓演算 ---------------- */
+  function resetChat() {
+    var host = $("flow-bus");
+    if (host) host.innerHTML = "";
+    CHAT_ROWS = [];
+    CHAT_SEEN = {};
+    CHAT_LAST_DAY = "";
+    hideJump();
+  }
+
+  function bindChat() {
+    var host = $("flow-bus");
+    if (host) {
+      // 用户一滚回底部，药丸立刻消失（不然会出现"明明看到最新了还提示"）
+      host.addEventListener("scroll", function () {
+        if (nearBottom(host)) hideJump();
+      }, { passive: true });
+    }
+    var jump = $("chat-jump");
+    if (jump) {
+      jump.addEventListener("click", function () { scrollToBottom(true); });
+    }
+    var filter = $("chat-filter");
+    if (filter) {
+      filter.addEventListener("click", function (ev) {
+        var btn = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+        if (!btn) return;
+        var f = btn.getAttribute("data-f");
+        if (!f || f === CHAT_FILTER) return;
+        CHAT_FILTER = f;
+        Array.prototype.forEach.call(filter.querySelectorAll("button"), function (b) {
+          b.classList.toggle("on", b === btn);
+        });
+        resetChat();
+        if (LAST_ROWS.length) renderBus(LAST_ROWS);
+      });
+    }
+  }
+
+  /* ==================================================================
+     定仓演算 · 可折叠横条
+     ================================================================== */
 
   function renderSizing(rows) {
     var host = $("flow-sizing");
@@ -413,6 +681,8 @@
       host.innerHTML = '<div class="fs-empty">定仓过程暂无数据：'
         + '`risk` 只在**采集到新计划**时写入。'
         + '最近没有新计划 → 这里就是空的（不是坏了）。</div>';
+      var sz0 = $("flow-stamp");
+      if (sz0) sz0.textContent = "暂无新计划";
       return;
     }
 
@@ -450,11 +720,32 @@
       }
       host.appendChild(card);
     });
+
+    // 折叠状态下也要能看出"有没有新东西"：摘要写在按钮上
+    var stamp = $("flow-stamp");
+    if (stamp) {
+      var it0 = items[0];
+      stamp.textContent = "最新 " + fmtTs(it0._ts) + " · 预算 "
+        + num(it0.risk_budget).toFixed(2) + "U · 止损 "
+        + num(it0.stop_pct).toFixed(3) + "%";
+    }
   }
 
-  /* ---------------- 拉取 ---------------- */
+  function bindSizing() {
+    var sec = $("acct-sizing"), btn = $("sizing-toggle");
+    if (!sec || !btn) return;
+    btn.addEventListener("click", function () {
+      var open = sec.classList.toggle("open");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+  }
+
+  /* ==================================================================
+     拉取
+     ================================================================== */
 
   var BUSY = false;
+  var LAST_ROWS = [];
 
   function refreshFlow() {
     if (BUSY) return;
@@ -479,23 +770,23 @@
         var rows = (d && d.decisions) || [];
         var round = ((res[1] && res[1].rounds) || [])[0] || null;
         rows.sort(function (a, b) { return num(b.ts) - num(a.ts); });
+        LAST_ROWS = rows;
         renderTower(rows, round);
         renderBus(rows);
         renderSizing(rows);
-        var stamp = $("flow-stamp");
-        if (stamp) stamp.textContent = "更新于 " + fmtTs(Date.now());
       })
       .catch(function (e) {
         var stamp = $("flow-stamp");
         if (stamp) stamp.textContent = "取数失败 " + e;
         // 失败也要画塔：8 条通道照常显示，状态是「未知」而不是消失。
         renderTower([], null);
-        renderBus([]);
       })
       .then(function () { BUSY = false; });
   }
 
   function boot() {
+    bindChat();
+    bindSizing();
     refreshFlow();
     setInterval(refreshFlow, REFRESH_MS);
   }

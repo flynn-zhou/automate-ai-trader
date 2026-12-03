@@ -1,239 +1,526 @@
-/* 账户流场 · 决策流三块（2026-12-03）
+/* 账户流场 · 决策流三块（2026-12-03 第二次布局改造）
+
+ * ★★ 布局定稿 v2：**按信息形态分位置，不再三块挤一条竖栏**。
  *
- * ★★ 布局定稿：**左右分栏，互不遮挡**。
+ *    ┌────────────────────────────────────────┬──────────────────┐
+ *    │  策略塔 · 横向脉动导轨（贴顶，8 格）       │  信号总线        │
+ *    ├────────────────────────────────────────┤  （聊天流：      │
+ *    │                                        │   最新在底部，    │
+ *    │        canvas 圆形数据流场（主角不动）    │   往上滚看历史）  │
+ *    ├────────────────────────────────────────┤                  │
+ *    │  定仓演算（可折叠横条，默认收一行）        │                  │
+ *    └────────────────────────────────────────┴──────────────────┘
  *
- *    ┌──────────────────────────────┬──────────────────┐
- *    │  #acct-root（流场动画）        │  #acct-flow      │
- *    │   · canvas 圆形数据流场        │   策略塔  8 通道   │
- *    │   · HUD  EQUITY/AVAIL/…       │   信号总线        │
- *    │   · 现价 / 状态 chips         │   定仓演算        │
- *    │                              │                  │
- *    │   证据带（底部，占满左栏）      │  （可独立滚动）    │
- *    └──────────────────────────────┴──────────────────┘
+ *   为什么这么分（v1 的问题写在这里防复发）：
+ *     · 策略塔是**长期状态**（8 条通道固定，看的是"哪条在动"）
+ *       → 横向贴顶，一眼扫完，不占纵向。
+ *     · 信号总线是**时间流**（一条条事件，越新越相关）
+ *       → 聊天室形状，最新在底部、往上翻历史。这是人读时间流最省力的方向。
+ *     · 定仓演算**只在采集到新计划时才有数据**（低频）
+ *       → 收成一条可展开横条，不常驻占地方。
  *
- *   历史教训（写在这里防复发）：
+ *   ★ v1 的错：三种不同形状的东西（塔=网格、总线=流、演算=卡片）
+ *     塞进同一个 392px 竖栏、共用一个滚动条 —— 那就是"记事本感"的来源。
+ *
+ *   ★ 另一个"记事本感"的来源是页面本身：模板里 `main{max-width:1100px}`
+ *     居中，看板被压成一条窄栏，两边大片空白。下面用 `:has()` 只在
+ *     本页把它放开（不改模板、不影响别的页面）。
+ *
+ *   历史教训（v1 之前的，仍然有效）：
  *     · 第 1 版：三块写成流式元素塞进 `#acct-root` → 和 absolute 的 HUD 重叠。
- *     · 第 2 版：改成 absolute 贴在 HUD 下方 → 文字不重叠了，但**盖住了
- *       中间的圆形流场动画**，而且 canvas 是按 `ROOT.clientWidth` 定尺寸的
- *       （account.js:471），所以「用 CSS 把 canvas 缩窄」根本不生效 ——
- *       必须缩它爹。所以第 3 版才改成**真正的两栏**：让 `#acct-root` 自己变窄。
+ *     · 第 2 版：改成 absolute 贴在 HUD 下方 → 盖住了中间的圆形流场动画，
+ *       而且 canvas 按 `ROOT.clientWidth` 定尺寸（account.js:471），
+ *       所以「用 CSS 把 canvas 缩窄」根本不生效 —— 必须缩它爹。
+ *       → 所以本次仍是**真分栏**，`#acct-root` 自己变窄，canvas 跟着重算。
  */
 
-/* ---------------- 分栏容器 ---------------- */
+/* ---------------- 只在本页放开宽度与高度 ---------------- */
+main:has(#acct-wrap) {
+  max-width: none;
+  padding: 0;
+  height: calc(100vh - 47px);   /* 47px = header 高度 */
+  min-height: 560px;
+  box-sizing: border-box;
+}
+body:has(#acct-wrap) { overflow: hidden; }
+
+/* ---------------- 分栏容器：grid 四区 ---------------- */
 #acct-wrap {
-  display: flex;
-  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 404px;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "tower  chat"
+    "field  chat"
+    "sizing chat";
+  height: 100%;
   min-height: 0;
   min-width: 0;
-  align-items: stretch;
+  gap: 0;
 }
-#acct-wrap > #acct-root {
-  flex: 1 1 auto;
-  min-width: 0;
-}
+#acct-tower-rail { grid-area: tower; }
+#acct-root { grid-area: field; min-width: 0; min-height: 0; }
+#acct-chat { grid-area: chat; }
+#acct-sizing { grid-area: sizing; }
 
-/* ---------------- 右侧决策流栏 ---------------- */
-#acct-flow {
-  flex: 0 0 392px;
-  width: 392px;
+/* ==========================================================================
+   策略塔 · 横向脉动导轨
+   ==========================================================================
+   ★ 8 格固定，永不因为"这条没信号"而消失 —— 消失会让人以为策略不存在。
+     空转 = 暗着呼吸（链路通电但没货），不是"没了"。
+   ★ 两个数字必须**永远分居两处**：
+       .ft-ok  = 探测器 ok（形态成立次数）
+       .ft-cnt = 今日落库决策条数
+     生产实测同一轮 ok=714+721 而产出 0 条计划；合并就会把
+     "系统没单" 和 "出了 1400 个信号全被拦" 显示成同一个样子。
+*/
+#acct-tower-rail {
+  padding: 8px 12px 6px;
+  border-bottom: 1px solid rgba(120, 160, 200, .13);
+  background:
+    radial-gradient(120% 200% at 0% 0%, rgba(60, 120, 190, .13), transparent 58%),
+    linear-gradient(180deg, #070d14 0%, #05090f 100%);
   min-width: 0;
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 10px 12px 14px;
-  overflow-y: auto;
-  background: linear-gradient(180deg, #070c12 0%, #05080d 100%);
-  border-left: 1px solid rgba(120, 160, 200, .14);
-  font: 12px/1.45 var(--acct-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  color: var(--acct-dim, #93a7bb);
-  z-index: 2;
 }
-#acct-flow > section { min-width: 0; }
-#acct-flow .fl-title {
+#acct-tower-rail .fl-title {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   margin: 0 0 6px;
-  font-size: 11px;
-  letter-spacing: .08em;
+  font: 11px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: .1em;
   text-transform: uppercase;
-  color: var(--acct-dim, #93a7bb);
-  opacity: .9;
+  color: #93a7bb;
 }
-#acct-flow .fl-title .fl-sub {
-  letter-spacing: 0; text-transform: none; opacity: .72; font-size: 11px;
-}
-
-/* 策略塔脚注：本轮**真正产出**的计划数（引擎写的 n_plans，权威），
-   并明确「形态成立 ≠ 下单」—— 这行字是防误读的主力。 */
-#acct-flow .fl-note {
-  margin: 6px 0 0;
-  padding: 3px 6px;
-  font-size: 10px;
-  line-height: 1.35;
+#acct-tower-rail .fl-title .fl-sub {
   letter-spacing: 0;
-  color: #7f8f9f;
-  border-left: 2px solid rgba(147, 167, 187, .28);
-  background: rgba(255, 255, 255, .018);
-  border-radius: 0 4px 4px 0;
+  text-transform: none;
+  opacity: .74;
 }
 
-/* ---------------- 策略塔 ---------------- */
-#flow-tower { display: flex; flex-direction: column; gap: 3px; }
-
-/* ★ 2026-12-03：六列 —— 光带 / 通道 / 状态 / 形态(ok) / 今日 / 最近。
-   「形态」和「今日」必须**分列**：前者是探测器成立次数，后者是真的落库条数。
-   混成一列就会把 ok=714 读成 714 单（生产同一轮实际 0 条计划）。 */
-.ft-head, .ft-row {
+/* 8 格横排 */
+#flow-tower {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) 52px 30px 24px 52px;
-  align-items: center;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
   gap: 6px;
+  min-width: 0;
 }
-.ft-head {
-  padding: 0 6px 2px;
-  font-size: 10px;
-  color: #6f7c8a;
-  letter-spacing: .5px;
-  border-bottom: 1px solid rgba(255, 255, 255, .06);
-  margin-bottom: 2px;
-}
-.ft-head .ft-ok, .ft-head .ft-cnt, .ft-head .ft-ts { text-align: right; }
-.ft-row {
-  padding: 3px 6px;
-  border-radius: 5px;
-  background: rgba(255, 255, 255, .022);
-}
-.ft-bar {
-  height: 6px;
-  border-radius: 3px;
-  background: #3f4d5c;
+
+.ft-cell {
   position: relative;
+  min-width: 0;
+  padding: 6px 7px 5px;
+  border-radius: 7px;
+  border: 1px solid rgba(120, 160, 200, .13);
+  background: linear-gradient(180deg, rgba(28, 42, 60, .55), rgba(12, 19, 28, .55));
   overflow: hidden;
+  transition: border-color .3s ease, background .3s ease, transform .3s ease;
+  font: 10px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
-/* 光带走动：表达「这条链路通电了」，与有没有信号无关 */
-.ft-bar::after {
+/* 顶部那道"通电"高光：表达链路是活的，与有没有信号无关 */
+.ft-cell::before {
   content: "";
-  position: absolute; inset: 0;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .55), transparent);
-  transform: translateX(-100%);
-  animation: ft-sweep 2.6s linear infinite;
+  position: absolute;
+  left: 0; right: 0; top: 0;
+  height: 1.5px;
+  background: currentColor;
+  opacity: .18;
 }
-.ft-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ft-state { font-size: 11px; opacity: .92; white-space: nowrap; }
-/* 形态成立次数（探测器 ok）—— 比「今日」淡一档，因为它不是订单 */
-.ft-ok {
-  font-size: 11px; text-align: right; font-variant-numeric: tabular-nums;
-  opacity: .55;
-}
-.ft-cnt {
-  font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; opacity: .78;
-}
-.ft-ts {
-  font-size: 11px; opacity: .5; font-variant-numeric: tabular-nums; text-align: right;
-}
+.ft-cell:hover { transform: translateY(-1px); background: rgba(34, 52, 74, .62); }
 
-/* 在管：绿；被拦：橙；空转：灰但**仍在呼吸**（空转看得见，不冒充在干活） */
-.ft-live .ft-bar { background: #2fbf71; box-shadow: 0 0 8px rgba(47, 191, 113, .45); }
-.ft-live .ft-state { color: #2fbf71; }
-.ft-live .ft-cnt { color: #8fe3b6; }
-.ft-blocked .ft-bar { background: #e0913a; box-shadow: 0 0 8px rgba(224, 145, 58, .4); }
-.ft-blocked .ft-state { color: #e0913a; }
-.ft-blocked .ft-cnt { color: #e8b273; }
-.ft-idle { opacity: .58; animation: ft-breathe 3.6s ease-in-out infinite; }
-.ft-idle .ft-bar { background: #44515f; }
-.ft-idle .ft-bar::after { animation-duration: 4.4s; opacity: .45; }
-.ft-idle .ft-state, .ft-idle .ft-cnt { color: #7d8b9a; }
-
-/* ★ 2026-12-03：空转的**原因**必须比「空转」两个字更显眼。
- *
- *   以前这里只有一句灰色「空转」，于是「没形态 / 被窗口闸拦 / 开关没开」
- *   看起来一模一样 —— 三种处置完全不同（等 / 拆闸 / 改配置），
- *   实测因此漏掉「区间反包延续」两天的真 bug（日志写「已启用」，
- *   代码里开关是 False）。
- *
- *   原因用琥珀色描边，和「空转」的灰区分开：灰=没数据，琥珀=有数据、被某道闸挡。 */
-.ft-idle .ft-why {
-  color: #d8a24b;
-  border-bottom: 1px dashed rgba(216, 162, 75, .45);
+.ft-cell-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
 }
-.ft-idle .ft-why::before {
-  content: "▸ ";
-  opacity: .7;
+/* 状态球：live 亮、blocked 琥珀、idle 暗呼吸 */
+.ft-orb {
+  flex: 0 0 auto;
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: #3f4d5c;
+  box-shadow: 0 0 0 0 transparent;
 }
+.ft-cell.ft-live   { color: #4fd6a8; border-color: rgba(79, 214, 168, .34); }
+.ft-cell.ft-live .ft-orb {
+  background: #4fd6a8;
+  animation: ft-pulse 1.9s ease-out infinite;
+}
+.ft-cell.ft-blocked { color: #e8b44a; border-color: rgba(232, 180, 74, .34); }
+.ft-cell.ft-blocked .ft-orb {
+  background: #e8b44a;
+  animation: ft-pulse-warn 2.4s ease-out infinite;
+}
+.ft-cell.ft-idle    { color: #6c7b8b; }
+.ft-cell.ft-idle .ft-orb { background: #55636f; animation: ft-breathe 3.6s ease-in-out infinite; }
+.ft-cell.ft-retired { color: #55606c; opacity: .5; }
+.ft-cell.ft-retired .ft-orb { background: #3a444e; }
 
-/* 已下线（无法评估的形态）：划掉，且**不呼吸** —— 呼吸意味着"活着在等"，
- * 而已下线是"不再参与"，两者语义相反。 */
-.ft-retired { opacity: .42; }
-.ft-retired .ft-name { text-decoration: line-through; text-decoration-thickness: 1px; }
-.ft-retired .ft-state { color: #8a7f74; letter-spacing: .5px; }
-.ft-retired .ft-bar { background: #3a3f45; }
-.ft-retired .ft-bar::after { display: none; }
-
-@keyframes ft-sweep {
-  from { transform: translateX(-100%); }
-  to   { transform: translateX(200%); }
+@keyframes ft-pulse {
+  0%   { box-shadow: 0 0 0 0 rgba(79, 214, 168, .55); }
+  70%  { box-shadow: 0 0 0 6px rgba(79, 214, 168, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(79, 214, 168, 0); }
+}
+@keyframes ft-pulse-warn {
+  0%   { box-shadow: 0 0 0 0 rgba(232, 180, 74, .5); }
+  70%  { box-shadow: 0 0 0 6px rgba(232, 180, 74, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(232, 180, 74, 0); }
 }
 @keyframes ft-breathe {
-  0%, 100% { opacity: .46; }
-  50%      { opacity: .72; }
+  0%, 100% { opacity: .32; }
+  50%      { opacity: .85; }
 }
 
-/* ---------------- 信号总线 ---------------- */
-#flow-bus {
-  display: flex; flex-direction: column; gap: 2px;
-  max-height: 30vh; overflow-y: auto;
+.ft-name {
+  min-width: 0;
+  color: #c2d0dd;
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  letter-spacing: -.1px;
 }
-.fb-item {
-  display: grid;
-  grid-template-columns: 8px 54px minmax(0, 104px) minmax(0, 1fr);
+.ft-cell.ft-idle .ft-name,
+.ft-cell.ft-retired .ft-name { color: #8b99a7; }
+
+/* 活跃火花线：把"最近什么时候动过"画成柱状波形，比一个数字信息量大 */
+.ft-spark {
+  display: block;
+  width: 100%;
+  height: 16px;
+  margin: 3px 0 2px;
+  overflow: visible;
+}
+.ft-spark .sp-bar { fill: currentColor; opacity: .3; }
+.ft-spark .sp-bar.hot { opacity: .85; }
+.ft-spark .sp-line { fill: none; stroke: currentColor; stroke-width: 1; opacity: .5; }
+.ft-cell.ft-idle .ft-spark .sp-bar { opacity: .12; }
+.ft-cell.ft-retired .ft-spark { display: none; }
+
+.ft-cell-bot {
+  display: flex;
   align-items: baseline;
-  gap: 6px;
-  padding: 2px 4px;
+  justify-content: space-between;
+  gap: 4px;
+  color: #8b99a7;
+}
+.ft-ok  { color: #7f92a4; font-variant-numeric: tabular-nums; }
+.ft-cnt { color: #d8e4ef; font-weight: 700; font-variant-numeric: tabular-nums; }
+.ft-cnt.zero { color: #6a7885; font-weight: 500; }
+.ft-lbl { opacity: .55; font-size: 9px; letter-spacing: .3px; }
+
+/* 状态行：在管/被拦/空转原因 */
+.ft-state {
+  margin-top: 1px;
+  font-size: 9.5px;
+  letter-spacing: .1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: .95;
+}
+.ft-state.ft-why { color: #e8b44a; opacity: .82; }
+
+/* 塔脚注：本轮真正产出的计划数（引擎权威值 n_plans） */
+#flow-note {
+  margin: 6px 0 0;
+  padding: 2px 0 0 7px;
+  font: 9.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #6f7f8e;
+  border-left: 2px solid rgba(147, 167, 187, .26);
+}
+
+/* ==========================================================================
+   信号总线 · 聊天室流
+   ==========================================================================
+   ★ 最新在**底部**，往上滚看历史 —— 人读时间流最省力的方向。
+   ★ 用户滚上去看历史时**不许**把他拽回底部（那是聊天软件最恼人的行为），
+     改用右下角药丸提示"N 条新消息"。
+   ★ 没有决策 ≠ 坏了：空载时画一条亮着的流（系统在跑，只是没货）。
+*/
+#acct-chat {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  border-left: 1px solid rgba(120, 160, 200, .15);
+  background:
+    radial-gradient(90% 60% at 100% 0%, rgba(50, 110, 180, .1), transparent 60%),
+    linear-gradient(180deg, #070c12 0%, #04070b 100%);
+  z-index: 2;
+}
+#acct-chat-head {
+  flex: 0 0 auto;
+  padding: 9px 13px 8px;
+  border-bottom: 1px solid rgba(120, 160, 200, .13);
+  background: linear-gradient(180deg, rgba(14, 24, 36, .92), rgba(7, 12, 18, .92));
+}
+#acct-chat-head .chat-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font: 11px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: #9db0c2;
+}
+.chat-dot-live {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: #4fd6a8;
+  animation: ft-pulse 2s ease-out infinite;
+}
+.chat-count {
+  margin-left: auto;
+  letter-spacing: 0;
+  text-transform: none;
+  color: #6f8092;
+  font-size: 10px;
+}
+/* 过滤器：全部 / 在管 / 被拦 */
+.chat-filter { display: flex; gap: 4px; margin-top: 6px; }
+.chat-filter button {
+  flex: 1 1 0;
+  padding: 3px 0 2px;
+  font: 10px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #78899a;
+  background: rgba(255, 255, 255, .028);
+  border: 1px solid rgba(120, 160, 200, .13);
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all .2s ease;
+}
+.chat-filter button:hover { color: #b9c8d6; background: rgba(255, 255, 255, .06); }
+.chat-filter button.on {
+  color: #0b1218;
+  background: #6ba3f0;
+  border-color: #6ba3f0;
+  font-weight: 700;
+}
+
+/* 滚动区 */
+.chat-stream {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  scroll-behavior: smooth;
+  font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.chat-stream::-webkit-scrollbar { width: 7px; }
+.chat-stream::-webkit-scrollbar-thumb {
+  background: rgba(120, 160, 200, .22);
   border-radius: 4px;
 }
-.fb-item:hover { background: rgba(255, 255, 255, .045); }
-.fb-dot {
-  width: 6px; height: 6px; border-radius: 50%;
-  background: #44515f; align-self: center;
-}
-.fb-armed .fb-dot { background: #2fbf71; box-shadow: 0 0 6px rgba(47, 191, 113, .6); }
-.fb-blocked .fb-dot { background: #e0913a; box-shadow: 0 0 6px rgba(224, 145, 58, .55); }
-/* 空载光点：持续脉冲，代表总线本身是活的 */
-.fb-idle .fb-dot {
-  background: #3a4a5a;
-  animation: fb-pulse 2.2s ease-in-out infinite;
-}
-.fb-idle .fb-k { color: #6f7f8f; }
-.fb-idle .fb-x { opacity: .45; }
-@keyframes fb-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(90, 170, 220, 0); background: #33414f; }
-  50%      { box-shadow: 0 0 7px 2px rgba(90, 170, 220, .38); background: #4c6c86; }
-}
-.fb-t { opacity: .55; font-variant-numeric: tabular-nums; }
-.fb-k { color: #cfdae6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fb-x { opacity: .72; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fb-blocked .fb-x { color: #e8b273; opacity: .95; }
+.chat-stream::-webkit-scrollbar-thumb:hover { background: rgba(120, 160, 200, .4); }
 
-/* ---------------- 定仓演算 ---------------- */
-#flow-sizing { display: flex; flex-direction: column; gap: 6px; }
+/* 日期分隔 */
+.chat-day {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 2px;
+  color: #61717f;
+  font-size: 10px;
+  letter-spacing: .06em;
+}
+.chat-day::before, .chat-day::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(120, 160, 200, .2), transparent);
+}
+
+/* 一条消息 = 气泡 */
+.chat-msg {
+  position: relative;
+  padding: 6px 9px 6px 11px;
+  border-radius: 0 7px 7px 0;
+  border-left: 2.5px solid #46586b;
+  background: linear-gradient(100deg, rgba(30, 44, 60, .5), rgba(16, 24, 34, .5));
+  animation: chat-in .34s cubic-bezier(.2, .9, .3, 1) both;
+}
+@keyframes chat-in {
+  from { opacity: 0; transform: translateY(9px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.chat-msg.armed   { border-left-color: #4fd6a8; }
+.chat-msg.blocked { border-left-color: #e8b44a; }
+.chat-msg.other   { border-left-color: #5b6e82; }
+/* 观望态：生产 200 条里 116 条是 watch。画暗但不隐藏 ——
+   「它在盯但没动手」有信息量，只是不该和真决策抢注意力。 */
+.chat-msg.watch {
+  border-left-color: #39434e;
+  background: linear-gradient(100deg, rgba(22, 32, 44, .34), rgba(12, 18, 26, .34));
+  opacity: .62;
+}
+.chat-msg.watch .chat-body { color: #7d8d9c; }
+.chat-msg.idle    { border-left-color: #3d4a57; opacity: .72; }
+
+.chat-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+}
+.chat-ts { color: #6b7c8c; font-size: 10px; flex: 0 0 auto; }
+.chat-kind {
+  color: #c9d8e6;
+  font-weight: 700;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-act {
+  margin-left: auto;
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  letter-spacing: .04em;
+  background: rgba(255, 255, 255, .07);
+  color: #9fb0c0;
+}
+.chat-msg.armed   .chat-act { background: rgba(79, 214, 168, .16); color: #6fe3b8; }
+.chat-msg.blocked .chat-act { background: rgba(232, 180, 74, .16); color: #f0c56a; }
+
+.chat-body {
+  margin-top: 2px;
+  color: #93a6b7;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+/* 被闸拦下的原因单独起一行、带引号块，扫一眼就知道卡在哪 */
+.chat-gate {
+  margin-top: 3px;
+  padding: 2px 6px;
+  border-left: 2px solid rgba(232, 180, 74, .55);
+  background: rgba(232, 180, 74, .07);
+  border-radius: 0 4px 4px 0;
+  color: #dcb877;
+  font-size: 10.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 空载：一条亮着的流，明确写"系统在运行" */
+.chat-idle-note {
+  margin: auto 0;
+  text-align: center;
+  color: #647585;
+  font-size: 11px;
+  line-height: 1.9;
+}
+.chat-idle-note b { color: #8fa2b3; display: block; }
+.chat-idle-wave {
+  display: block;
+  width: 100%;
+  height: 26px;
+  margin-bottom: 8px;
+  opacity: .5;
+}
+.chat-idle-wave path {
+  fill: none;
+  stroke: #4a6b86;
+  stroke-width: 1.2;
+  stroke-dasharray: 3 4;
+  animation: chat-flow 2.4s linear infinite;
+}
+@keyframes chat-flow { to { stroke-dashoffset: -28; } }
+
+/* "N 条新消息" 药丸 */
+.chat-jump {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  padding: 5px 13px;
+  border: 1px solid rgba(107, 163, 240, .5);
+  border-radius: 999px;
+  background: rgba(24, 44, 70, .95);
+  color: #a9c8f0;
+  font: 10.5px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .5);
+  animation: chat-in .25s ease both;
+  z-index: 3;
+}
+.chat-jump:hover { background: rgba(34, 60, 94, .98); color: #cfe2f8; }
+.chat-jump b { color: #fff; }
+
+/* ==========================================================================
+   定仓演算 · 可折叠横条
+   ========================================================================== */
+#acct-sizing {
+  border-top: 1px solid rgba(120, 160, 200, .13);
+  background: linear-gradient(180deg, #060b11, #04070b);
+  min-width: 0;
+}
+#acct-sizing > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 12px;
+  background: none;
+  border: 0;
+  color: #93a7bb;
+  font: 10.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: .06em;
+  cursor: pointer;
+  text-align: left;
+}
+#acct-sizing > button:hover { color: #c2d3e2; background: rgba(255, 255, 255, .028); }
+.sz-caret { display: inline-block; transition: transform .22s ease; opacity: .7; }
+#acct-sizing.open .sz-caret { transform: rotate(90deg); }
+.sz-label { text-transform: uppercase; }
+.sz-sub { margin-left: auto; letter-spacing: 0; color: #6b7c8c; }
+
+#flow-sizing {
+  display: none;
+  padding: 0 12px 10px;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(255px, 1fr));
+}
+#acct-sizing.open #flow-sizing { display: grid; }
+
 .fs-card {
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(120, 160, 200, .14);
+  background: rgba(255, 255, 255, .024);
+  font: 10.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.fs-head {
+  color: #b9c9d8;
+  font-weight: 700;
+  font-size: 10.5px;
+  margin-bottom: 2px;
+}
+.fs-line { color: #8b9bab; }
+.fs-line b { color: #dfeaf4; font-variant-numeric: tabular-nums; }
+.fs-why {
+  margin-top: 3px;
+  padding-top: 3px;
+  border-top: 1px dashed rgba(120, 160, 200, .16);
+  color: #78899a;
+  font-size: 10px;
+}
+.fs-empty {
+  grid-column: 1 / -1;
   padding: 6px 8px;
   border-radius: 6px;
-  background: rgba(255, 255, 255, .03);
-  border-left: 2px solid #2f6fb0;
-}
-.fs-head { color: #cfdae6; margin-bottom: 3px; }
-.fs-line { font-variant-numeric: tabular-nums; opacity: .92; }
-.fs-line b { color: #eaf2fa; font-weight: 600; }
-.fs-why { margin-top: 3px; font-size: 11px; opacity: .6; }
-
-.ft-error, .fb-empty, .fs-empty {
-  padding: 8px; border-radius: 6px;
-  background: rgba(255, 255, 255, .03);
-  color: var(--acct-dim, #93a7bb); opacity: .8;
+  border-left: 2px solid rgba(147, 167, 187, .26);
+  background: rgba(255, 255, 255, .018);
+  color: #74838f;
+  font: 10.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 /* ---------------- 现价无源态（追加规则，不改 account.css） ---------------- */
@@ -245,21 +532,33 @@
 }
 
 /* ---------------- 响应式 ---------------- */
-@media (max-width: 1180px) {
-  #acct-flow { flex-basis: 340px; width: 340px; }
+@media (max-width: 1500px) {
+  /* 塔格变窄时允许换行成 4×2，仍保持"贴顶一眼扫完" */
+  #flow-tower { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
-/* 窄屏：上下布局（流场在上，三块在下），仍有各自独立区域 */
+@media (max-width: 1180px) {
+  #acct-wrap { grid-template-columns: minmax(0, 1fr) 340px; }
+  #flow-tower { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+/* 窄屏：上下布局（塔 → 流场 → 演算 → 聊天），各自独立区域 */
 @media (max-width: 980px) {
-  #acct-wrap { flex-direction: column; }
-  #acct-flow {
-    flex: 0 0 auto;
-    width: auto;
-    height: 42vh;
-    border-left: 0;
-    border-top: 1px solid rgba(120, 160, 200, .14);
+  main:has(#acct-wrap) { height: auto; min-height: 0; }
+  body:has(#acct-wrap) { overflow: auto; }
+  #acct-wrap {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 56vh auto 42vh;
+    grid-template-areas:
+      "tower"
+      "field"
+      "sizing"
+      "chat";
   }
-  #flow-bus, #flow-sizing { max-height: 20vh; }
+  #acct-chat { border-left: 0; border-top: 1px solid rgba(120, 160, 200, .15); }
+  #flow-tower { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .ft-bar::after, .ft-idle, .fb-idle .fb-dot { animation: none; }
+  .ft-cell.ft-live .ft-orb, .ft-cell.ft-blocked .ft-orb,
+  .ft-cell.ft-idle .ft-orb, .chat-dot-live,
+  .chat-msg, .chat-idle-wave path { animation: none; }
+  .chat-stream { scroll-behavior: auto; }
 }

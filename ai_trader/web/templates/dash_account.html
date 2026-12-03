@@ -14,6 +14,19 @@
    令牌：登录态页面拿得到服务端现值（token 或全局 cfg_token），
    与 board.js 的 ?token= / localStorage 规则叠加使用，后端的鉴权方式不用改。 #}
 <div id="acct-wrap">
+  {# ---- 策略塔：横向脉动导轨（DOM 首元素 = 阅读顺序与视觉顺序一致） ---- #}
+  <section id="acct-tower-rail" aria-label="策略塔">
+    <div class="fl-title">
+      <span>策略塔 · 8 通道</span>
+      <span id="flow-today" class="fl-sub">今日决策 -- 条</span>
+    </div>
+    <div id="flow-tower"></div>
+    {# ★ 2026-12-03：把「形态成立」和「真的下单」分开写。
+        生产实测同一轮 形态成立 ok=714+721，而产出 **0** 条计划
+        （中间还有去重 161 次与窗口/定仓闸）。这行字就是防那个误读。 #}
+    <div id="flow-note" class="fl-note">本轮产出 -- 条计划</div>
+  </section>
+
 <div id="acct-root" data-token="{{ token|default(auth_token|default(cfg_token, true), true)|e }}">
 
   <canvas id="acct-canvas" aria-label="账户数据流场：核心=权益，轨道=挂单，河流=事件"></canvas>
@@ -157,34 +170,71 @@
 
   <div id="acct-toast" class="acct-hide"></div>
 </div>
-  {# 层 6 · 决策流三块（右侧独立分栏，**不覆盖**流场动画）（2026-12-03 用户要求：信号、决策流、计算过程、结果
+  {# 层 6 · 决策流三块（2026-12-03 用户要求：信号、决策流、计算过程、结果
      都在账户流场显示）。数据只来自 /api/trade/decisions，前端不重算任何数字。
 
-     ★ 为什么三块并排而不是叠在 canvas 上：
-       canvas 那层是「账户发生了什么」，这三块是「系统为什么这么做」。
-       两件事混在一层，出问题时眼睛分不清该看哪个。 #}
-  <div id="acct-flow">
-    <section aria-label="策略塔">
-      <div class="fl-title">
-        <span>策略塔</span><span id="flow-today" class="fl-sub">今日决策 -- 条</span>
+     ★★ 2026-12-03 第二次布局改造（用户原话：「信号塔和信号总线、定仓清算
+        不一定要放在一块的，信号总线可以是哪种聊天室的形式往上翻吗……
+        策略塔现在是平铺列表，太常规了，搞炫酷一点！总之整体布局非常不满意，
+        像一个记事本！不美」）。
+
+     所以三块**拆开放到三个不同的位置**，各按自己的信息形态选形状：
+
+        ┌──────────────────────────────────────┬────────────────┐
+        │ 策略塔 · 横向脉动导轨（贴顶，8 格）      │  信号总线        │
+        ├──────────────────────────────────────┤  （聊天流，      │
+        │                                      │   最新在底部，    │
+        │        canvas 圆形数据流场            │   往上滚看历史）  │
+        │        （不动，仍是主角）              │                │
+        ├──────────────────────────────────────┤                │
+        │ 定仓演算（可折叠横条，默认收起一行）    │                │
+        └──────────────────────────────────────┴────────────────┘
+
+     为什么这么分（不是随便挪位置）：
+       · **策略塔是"长期状态"**（8 条通道是固定的，看的是哪条在动）
+         → 横向贴顶，一眼扫完，不占纵向。
+       · **信号总线是"时间流"**（一条条事件，越新越相关）
+         → 聊天室形状：最新在底部、往上翻历史。这是人类读时间流
+           最省力的形状（微信/终端日志都是这个方向）。
+       · **定仓演算只在采集到新计划时才有数据**（低频）
+         → 收成一条可展开的横条，不常驻占地方。
+
+     ★ 之前那版三块叠在右侧同一条 392px 竖栏里，是"三件不同形态的东西
+       塞进同一个容器"，所以看起来像记事本：塔是网格、总线是流、演算是卡片，
+       三种形状挤在一个滚动区里，谁也看不清楚。 #}
+  {# 策略塔不在这里 —— 它已挪到 `#acct-wrap` 的 DOM 首元素（顶部横条）。
+     重复渲染会出现两座塔，所以此处不留副本。 #}
+
+  {# ---- 信号总线：聊天室流（独立整列，可往上翻历史） ---- #}
+  <aside id="acct-chat" aria-label="信号总线">
+    <div id="acct-chat-head">
+      <div class="chat-title">
+        <span class="chat-dot-live" id="chat-live-dot"></span>
+        <span>信号总线</span>
+        <span id="chat-count" class="chat-count">--</span>
       </div>
-      <div id="flow-tower"></div>
-      {# ★ 2026-12-03：把「形态成立」和「真的下单」分开写。
-          生产实测同一轮 形态成立 ok=714+721，而产出 **0** 条计划
-          （中间还有去重 161 次与窗口/定仓闸）。这行字就是防那个误读。 #}
-      <div id="flow-note" class="fl-note">本轮产出 -- 条计划</div>
-    </section>
-    <section aria-label="信号总线">
-      <div class="fl-title"><span>信号总线</span><span class="fl-sub">最近 24 条</span></div>
-      <div id="flow-bus"></div>
-    </section>
-    <section aria-label="定仓演算">
-      <div class="fl-title">
-        <span>定仓演算</span><span id="flow-stamp" class="fl-sub">--</span>
+      <div class="chat-filter" id="chat-filter" role="tablist">
+        <button type="button" data-f="all" class="on">全部</button>
+        <button type="button" data-f="armed">在管</button>
+        <button type="button" data-f="blocked">被拦</button>
       </div>
-      <div id="flow-sizing"></div>
-    </section>
-  </div>
+    </div>
+    <div id="flow-bus" class="chat-stream"></div>
+    {# 用户滚上去看历史时，不强行把他拽回底部；用这个药丸提示有新消息 #}
+    <button type="button" id="chat-jump" class="chat-jump acct-hide">
+      ↓ <b id="chat-jump-n">0</b> 条新消息
+    </button>
+  </aside>
+
+  {# ---- 定仓演算：可折叠横条（低频数据，默认收一行） ---- #}
+  <section id="acct-sizing" aria-label="定仓演算">
+    <button type="button" id="sizing-toggle" aria-expanded="false">
+      <span class="sz-caret">▸</span>
+      <span class="sz-label">定仓演算</span>
+      <span id="flow-stamp" class="sz-sub">--</span>
+    </button>
+    <div id="flow-sizing"></div>
+  </section>
 </div>
 <script src="/static/account.js"></script>
 <script src="/static/account_flow.js"></script>

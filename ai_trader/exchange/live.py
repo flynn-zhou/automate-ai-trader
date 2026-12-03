@@ -1100,6 +1100,28 @@ class LiveExecutor(Executor):
     def _needs_algo(cls, order_type: str) -> bool:
         return (order_type or "").upper() in cls._ALGO_TYPES
 
+    #: **限价**型条件单：除了触发价，交易所还要求给委托价 `price`。
+    #:
+    #: ★★ 2026-12-03 生产事故（FBK-1）：`_place_algo` 只发了 `triggerPrice`，
+    #:    于是 `STOP` 单被交易所一律拒绝：
+    #:        {"code":-1102,"msg":"Mandatory parameter 'price' was not sent, ..."}
+    #:    后果：反包（`fbk_continue`，用 `T.ORDER_STOP`）117 天里 tag 发生
+    #:    51 次、**零成交**。日志只有一行「下单失败：HTTP 400」，
+    #:    看上去像"交易所抽风"，实际是这张单从第一天起就长错了参数。
+    #:
+    #:    为什么 `STOP_MARKET` 不受影响：市价条件单成交价由市场决定，
+    #:    本来就没有"委托价"这个概念。所以这两种必须分开处理，
+    #:    不能给所有条件单都硬塞 `price`（`STOP_MARKET` 会反过来被拒）。
+    #:
+    #:    ★ 只登记**当前真正支持**的类型。`TAKE_PROFIT`（限价止盈）不在
+    #:      `_ALGO_TYPES` 里，项目也没用到它 —— 这里不预先加支持，
+    #:      否则会造出"代码声称支持、实际走不到"的假分支。
+    _ALGO_LIMIT_TYPES = ("STOP",)
+
+    @classmethod
+    def _algo_needs_price(cls, order_type: str) -> bool:
+        return (order_type or "").upper() in cls._ALGO_LIMIT_TYPES
+
     @staticmethod
     def _as_algo_pending(d: dict, fallback_client: str = "") -> PendingOrder:
         """把 Algo Order 的响应/查询结果翻译成 `PendingOrder`。
@@ -1247,7 +1269,7 @@ class LiveExecutor(Executor):
         if self._needs_algo(order_type):
             return await self._place_algo(side, qty, order_type, stop_price,
                                           reduce_only, client_id, working_type,
-                                          spec)
+                                          spec, price=price)
 
         try:
             r = await self._req("POST", "/fapi/v1/order", params)
@@ -1263,8 +1285,18 @@ class LiveExecutor(Executor):
         return o, ""
 
     async def _place_algo(self, side, qty, order_type, stop_price,
-                          reduce_only, client_id, working_type, spec):
-        """条件单走 Algo Order 端点（字段名与旧端点不同，见 `_ALGO_TYPES`）。"""
+                          reduce_only, client_id, working_type, spec,
+                          price=None):
+        """条件单走 Algo Order 端点（字段名与旧端点不同，见 `_ALGO_TYPES`）。
+
+        Args:
+            price: **限价**型条件单（`STOP` / `TAKE_PROFIT`）的委托价。
+                `STOP_MARKET` / `TAKE_PROFIT_MARKET` 不需要，传了也会忽略。
+
+        ★ FBK-1（2026-12-03）：这个参数以前根本不存在 —— `place_order`
+          收下 `price` 后在这里**把它丢了**，于是 `STOP` 单永远缺 `price`，
+          被交易所 -1102 拒。反包 51 次 tag 零成交的全部原因。
+        """
         algo = {"algoType": "CONDITIONAL",
                 "symbol": self.cfg.trading.symbol,
                 "side": side,
@@ -1273,6 +1305,16 @@ class LiveExecutor(Executor):
                 "triggerPrice": "%.*f" % (spec["price_precision"],
                                           self._round_px(float(stop_price), spec)),
                 "workingType": working_type}
+        if self._algo_needs_price(order_type):
+            # ★ 委托价取调用方给的 `price`；没给就退回触发价 ——
+            #   这不是"兜底凑数"，而是本项目既定的口径：
+            #   `engine.py:8684` 明确写着「STOP 单按触价即市价成交的口径，
+            #   price 与 stop_price 取同一个值」。
+            #   宁可退到同值也不许**不发**：不发就是 -1102 拒单。
+            _px = float(price) if price else float(stop_price)
+            algo["price"] = "%.*f" % (spec["price_precision"],
+                                      self._round_px(_px, spec))
+            algo["timeInForce"] = "GTC"
         if reduce_only:
             algo["reduceOnly"] = "true"
         if client_id:

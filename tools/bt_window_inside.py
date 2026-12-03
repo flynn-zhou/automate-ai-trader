@@ -128,18 +128,25 @@ def main():
         ctx = W.make_ctx(seq, bars15=bars15, bars1h=bars1h)
         ctx.windows = list(wins)
         total = []
-        for d, label in ((P.UP, "镜像版"), (P.DOWN, "基准版")):
+        # ★ 2026-12-03：标签改由 `W.sides(kind)` 给（基准方向从 PATTERN_SPEC 取），
+        #   不许再写死 `((P.UP,"镜像版"),(P.DOWN,"基准版"))` —— 倒V/三引线的
+        #   基准方向是 UP，写死会把基准叫成镜像。
+        #   结算改用 `settle_production`（挂单 90 分钟 + 成交后无时间闸）；
+        #   1 小时视野保留并排，因为它与生产口径的差值本身就是信息。
+        for d, label in W.sides(kind):
             bg = P.background_of(kind, d)
-            raw = W.scan(seq, ctx, d, kind=kind)
-            kept = []
-            for r in raw:
-                w = ctx.window_at(int(r["ts"]) + P._space_ms(space))
-                if w is None or (bg is not None and w.direction != bg):
-                    continue
-                kept.append(r)
-            W.summarize("%s/%s" % (kind[:8], label), kept)
-            total += kept
-        W.summarize("%s 合并" % kind[:8], total)
+            for cal, sfn in (("生产", W.settle_production), ("1h", W.settle)):
+                raw = W.scan(seq, ctx, d, kind=kind, settle_fn=sfn)
+                kept = []
+                for r in raw:
+                    w = ctx.window_at(int(r["ts"]) + P._space_ms(space))
+                    if w is None or (bg is not None and w.direction != bg):
+                        continue
+                    kept.append(r)
+                W.summarize("%s/%s/%s" % (kind[:8], label, cal), kept)
+                if cal == "生产":
+                    total += kept
+        W.summarize("%s 生产/合并" % kind[:8], total)
     return 0
 
 

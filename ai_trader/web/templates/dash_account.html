@@ -169,6 +169,10 @@
         <span>策略塔</span><span id="flow-today" class="fl-sub">今日决策 -- 条</span>
       </div>
       <div id="flow-tower"></div>
+      {# ★ 2026-12-03：把「形态成立」和「真的下单」分开写。
+          生产实测同一轮 形态成立 ok=714+721，而产出 **0** 条计划
+          （中间还有去重 161 次与窗口/定仓闸）。这行字就是防那个误读。 #}
+      <div id="flow-note" class="fl-note">本轮产出 -- 条计划</div>
     </section>
     <section aria-label="信号总线">
       <div class="fl-title"><span>信号总线</span><span class="fl-sub">最近 24 条</span></div>

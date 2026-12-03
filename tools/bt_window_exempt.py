@@ -57,12 +57,16 @@ def main():
         space = P.BAR_SPACE.get(kind, "15m")
         seq = bars5 if space == "5m" else bars15
         print("\n=== %s（%s 序列，豁免窗口闸）===" % (kind, space))
+        print("  ★ 标签由 W.sides(kind) 从 PATTERN_SPEC 取基准方向；")
+        print("    结算并排两栏：生产=挂单90分钟+成交后无时间闸，1h=旧口径。")
         tot = []
-        for d, label in ((P.UP, "基准版"), (P.DOWN, "镜像版")):
-            rows = W.scan(seq, ctx, d, kind=kind)
-            W.summarize(label, rows)
-            tot += rows
-        W.summarize("两向合并", tot)
+        for d, label in W.sides(kind):
+            for cal, sfn in (("生产", W.settle_production), ("1h", W.settle)):
+                rows = W.scan(seq, ctx, d, kind=kind, settle_fn=sfn)
+                W.summarize("%s/%s" % (label, cal), rows)
+                if cal == "生产":
+                    tot += rows
+        W.summarize("两向合并/生产", tot)
     return 0
 
 

@@ -66,13 +66,42 @@
   letter-spacing: 0; text-transform: none; opacity: .72; font-size: 11px;
 }
 
+/* 策略塔脚注：本轮**真正产出**的计划数（引擎写的 n_plans，权威），
+   并明确「形态成立 ≠ 下单」—— 这行字是防误读的主力。 */
+#acct-flow .fl-note {
+  margin: 6px 0 0;
+  padding: 3px 6px;
+  font-size: 10px;
+  line-height: 1.35;
+  letter-spacing: 0;
+  color: #7f8f9f;
+  border-left: 2px solid rgba(147, 167, 187, .28);
+  background: rgba(255, 255, 255, .018);
+  border-radius: 0 4px 4px 0;
+}
+
 /* ---------------- 策略塔 ---------------- */
 #flow-tower { display: flex; flex-direction: column; gap: 3px; }
-.ft-row {
+
+/* ★ 2026-12-03：六列 —— 光带 / 通道 / 状态 / 形态(ok) / 今日 / 最近。
+   「形态」和「今日」必须**分列**：前者是探测器成立次数，后者是真的落库条数。
+   混成一列就会把 ok=714 读成 714 单（生产同一轮实际 0 条计划）。 */
+.ft-head, .ft-row {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) 52px 18px 52px;
+  grid-template-columns: 44px minmax(0, 1fr) 52px 30px 24px 52px;
   align-items: center;
   gap: 6px;
+}
+.ft-head {
+  padding: 0 6px 2px;
+  font-size: 10px;
+  color: #6f7c8a;
+  letter-spacing: .5px;
+  border-bottom: 1px solid rgba(255, 255, 255, .06);
+  margin-bottom: 2px;
+}
+.ft-head .ft-ok, .ft-head .ft-cnt, .ft-head .ft-ts { text-align: right; }
+.ft-row {
   padding: 3px 6px;
   border-radius: 5px;
   background: rgba(255, 255, 255, .022);
@@ -94,6 +123,11 @@
 }
 .ft-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ft-state { font-size: 11px; opacity: .92; white-space: nowrap; }
+/* 形态成立次数（探测器 ok）—— 比「今日」淡一档，因为它不是订单 */
+.ft-ok {
+  font-size: 11px; text-align: right; font-variant-numeric: tabular-nums;
+  opacity: .55;
+}
 .ft-cnt {
   font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; opacity: .78;
 }

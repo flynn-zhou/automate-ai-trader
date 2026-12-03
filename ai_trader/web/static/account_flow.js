@@ -150,6 +150,18 @@
     return buckets;
   }
 
+  /** 从一轮扫描统计里取出这条通道的 `ok`（探测器成立）次数。 */
+  function scanOk(round, ch) {
+    if (!round || !round.stats) return null;
+    var best = -1;
+    Object.keys(round.stats).forEach(function (k) {
+      if (String(k).indexOf(ch.scan) < 0) return;
+      if (String(k).split(":").pop() !== "ok") return;
+      best = Math.max(best, num(round.stats[k]));
+    });
+    return best < 0 ? null : best;
+  }
+
   function renderTower(rows, round) {
     var host = $("flow-tower");
     if (!host) return;
@@ -157,6 +169,35 @@
     var buckets = bucketize(rows);
 
     host.innerHTML = "";
+
+    /* ★★ 2026-12-03：先画表头，把两个数**分清楚**。
+     *
+     *   用户问：「ok 计数做一下」。根源是塔上只有一个数字列，而它同时
+     *   承载了两种完全不同的量：
+     *
+     *     探测器 ok（`下跌三引线…:ok=714`）  = 形态成立了几次
+     *     今日决策条数                        = 真的写进 decisions 的条数
+     *
+     *   生产实测同一轮：`ok=714` + `ok=721`，而**产出 0 条计划**
+     *   —— 中间还有去重（`dedupe:merged=161`）、窗口闸、定仓闸。
+     *   把 714 读成「714 单」是必然的误读，而且它会让「系统没单」
+     *   和「系统出了 1400 个信号但全被拦」看起来一模一样。
+     *
+     *   所以：**列名写死**，order 数只取引擎自己给的权威值 `round.n_plans`，
+     *   `ok` 单独一列并标注「形态」。前端不重算、不合并这两个数。
+     */
+    var head = document.createElement("div");
+    head.className = "ft-head";
+    [["", "ft-bar"], ["通道", "ft-name"], ["状态", "ft-state"],
+     ["形态", "ft-ok"], ["今日", "ft-cnt"], ["最近", "ft-ts"]]
+      .forEach(function (col) {
+        var s = document.createElement("span");
+        s.className = col[1];
+        s.textContent = col[0];
+        head.appendChild(s);
+      });
+    host.appendChild(head);
+
     var todayTotal = 0;
 
     CHANNELS.forEach(function (c) {
@@ -182,6 +223,7 @@
        *   日志每轮都写「已启用」，代码里那个开关却是 False。
        */
       var why = idle ? scanReason(round, c) : null;
+      var ok = scanOk(round, c);
       // 已下线的形态：状态是「已下线」，不是「空转」——两者处置不同。
       var retired = !!c.retired;
 
@@ -192,8 +234,11 @@
                    : (last ? "｜最近 " + fmtTs(last.ts) + "｜今日 " + today + " 条｜"
                              + String(last.reason || "").slice(0, 140)
                            : "｜6 小时内无决策"))
-        + (why ? ("\n本轮扫描：" + why.label + "（" + why.n + " 次）")
-               : "\n本轮扫描：无统计"));
+        + "\n形态成立(ok) = " + (ok === null ? "无统计" : ok)
+        + " 次 ｜ 今日落库决策 = " + today + " 条"
+        + (why ? ("\n本轮卡在：" + why.label + "（" + why.n + " 次）")
+               : "\n本轮卡在：无统计")
+        + "\n★ ok 是「形态成立」，不是下单数 —— 中间还有去重与各道闸。");
 
       var bar = document.createElement("span");
       bar.className = "ft-bar";
@@ -218,12 +263,16 @@
       }
       row.appendChild(st);
 
+      // 形态成立次数（ok）—— 与「今日决策」**分列**，绝不合并
+      var okEl = document.createElement("span");
+      okEl.className = "ft-ok";
+      okEl.textContent = retired ? "—" : (ok === null ? "--" : fmtK(ok));
+      row.appendChild(okEl);
+
       var cnt = document.createElement("span");
       cnt.className = "ft-cnt";
-      // 空转时这一列显示「被拒次数」——那才是这一轮的真相；
-      // 有信号时显示今日条数；已下线没有意义。
-      cnt.textContent = retired ? "—"
-        : ((idle && why) ? fmtK(why.n) : (today + ""));
+      // 今日决策条数：始终是 decisions 里的真实条数（用户要的「当日累计」）
+      cnt.textContent = retired ? "—" : (today + "");
       row.appendChild(cnt);
 
       var ts = document.createElement("span");
@@ -234,12 +283,25 @@
       host.appendChild(row);
     });
 
+    /* 脚注：本轮**真正产出**了几条计划 —— 用引擎写的 `n_plans`（权威），
+     * 不拿各通道 ok 相加（那是两回事，加出来会假装成订单数）。 */
+    var note = $("flow-note");
+    if (note) {
+      var np = round ? num(round.n_plans) : null;
+      note.textContent = (np === null
+        ? "本轮产出 -- 条计划（扫描统计还没落库）"
+        : ("本轮产出 " + np + " 条计划 ｜ 形态成立 ≠ 下单，中间有去重与各道闸"))
+        + (round && round.bar_ts ? ("｜扫至 " + fmtTs(round.bar_ts)) : "");
+    }
+
     var tot = $("flow-today");
     if (tot) {
       tot.textContent = "今日决策 " + todayTotal + " 条"
         + (round && round.bar_ts ? ("｜扫至 " + fmtTs(round.bar_ts)) : "");
     }
   }
+
+  /** 已下线的形态没有 ok 统计（它根本不扫），返回 "—" 用不到数字。 */
 
   /* ---------------- 信号总线 ---------------- */
 

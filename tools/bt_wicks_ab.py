@@ -171,12 +171,9 @@ def _start_index(bars, plan):
     ts = _ts_list(bars)
     if not ts:
         return 0
-    claim_ts = int(getattr(plan, "claim_ts", 0) or 0)
-    if claim_ts > 0:
-        cut = claim_ts + P._space_ms("5m")      # 5m 执行网格
-    else:
-        space = str(getattr(plan, "bar_space", "15m") or "15m")
-        cut = int(plan.bar_ts) + P._space_ms(space)
+    # ★ cut 的算法与 `_decision_cut()` **同源**（2026-12-03 抽出来），
+    #   这样「第一个可成交下标」与「挂单生效时刻」不可能各算一份。
+    cut = _decision_cut(plan)
     return bisect.bisect_left(ts, cut)
 
 
@@ -230,7 +227,131 @@ def settle(bars, plan, horizon=12):
     return r - _fee
 
 
-def scan(bars, ctx, direction, kind=None, params=None):
+def _decision_cut(plan):
+    """决策时刻（ms）：挂单从这一刻起生效。
+
+    · 有 `claim_ts`（倒V：声明在那根 5m 自己的收盘）→ 决策 = claim_ts，
+      执行网格是 5m，所以 cut = claim_ts + 5m。
+      ★ 这里**不能**用 bar_ts + 15m：倒V 的 bar_ts 是包含信号的那根 15m
+        的起点，等它收盘要多等 10 分钟，就是历史上 343/1053 条被判
+        already_triggered 的原因。
+    · 没有 claim_ts（三引线 on_entry=False / EMA拒绝）→ 决策 = 那根 K
+      的收盘 = bar_ts + 该序列周期。
+
+    `_start_index()` 与本函数**同源**：两者算的是同一个 cut，
+    所以「第一个可成交的下标」和「挂单生效时刻」永远对得上。
+    """
+    claim_ts = int(getattr(plan, "claim_ts", 0) or 0)
+    if claim_ts > 0:
+        return claim_ts + P._space_ms("5m")      # 5m 执行网格
+    space = str(getattr(plan, "bar_space", "15m") or "15m")
+    return int(plan.bar_ts) + P._space_ms(space)
+
+
+def settle_production(bars, plan, pending_ms=None, hold_cap=None):
+    """按**生产出场语义**结算一个计划，返回净 R（含手续费折 R）。
+
+    ★★ 为什么必须有这个函数（2026-12-03）
+
+      `settle()` 的 `horizon=12` 是「**整笔交易**最多 13 根」。而生产是：
+
+        · 挂单有效期 `PendingParams.horizon_min = 90` **分钟**
+          （`pending_plan.py:316`；与网格周期无关，5m 路径 18 根、
+           15m 路径 6 根，都不是 12 根）
+        · 成交之后**没有任何时间闸**：`max_hold_bars` 已按用户裁决删除
+          （`pending_plan.py:317-324`：「不设持仓时间闸」），只认止损/止盈
+
+      把这两件事混成一个 `horizon`，后果不是"少了几根"，而是**口径错**：
+      1 小时视野的数被当成「生产期望」引用，符号都可能翻。
+
+      实测（117 天，倒V 两向合并）：
+          `settle()`  1 小时视野        −0.101 R/笔  CI [−0.158, −0.045]
+          生产状态机（bt_zero_decomp）  +0.036 R/笔  CI [−0.116, +0.188]
+      工具自己那行并排就写着「与生产口径差 +0.137 R/笔，
+      正=生产更好，说明 1h 截断在砍赢家」。
+
+    ★ 为什么**不改** `settle()`：仓库里多份报告的数字是按它的口径写的，
+      `docs/REPORT-三形态-口径对账.md` 把它记成「事故三」，并明确
+      「−0.048 / −0.073 / −0.028 是 1 小时视野期望，不是生产期望」。
+      静默改掉会让那些数变成来源不明。要生产期望，用本函数。
+
+    Args:
+        pending_ms: 挂单有效期。默认取生产的 `PendingParams.horizon_min`。
+        hold_cap: 持仓扫描的工程上限（根）；`None` = 直到样本末尾。
+            只用于**性能**，不参与判定 —— 到末尾还没出场返回 ``None``
+            （= 未平仓），与 `bt_zero_decomp` 的 `未平仓:holding` 同口径。
+
+    Returns:
+        净 R；`None` 表示「没成交」或「到样本末仍未出场」。
+    """
+    entry = float(plan.order_price)
+    stop = float(plan.stop_price)
+    target = float(plan.target_price)
+    up = str(plan.direction).upper() != "DOWN"
+    risk = abs(entry - stop)
+    if risk <= 0:
+        return None
+    is_stop = str(plan.order_type).upper().endswith("STOP")
+    _fee = _B.fee_r(entry, risk, plan.order_type, "MARKET")
+    start = _start_index(bars, plan)
+    if start >= len(bars):
+        return None
+    _pend = int(pending_ms) if pending_ms is not None else int(
+        getattr(_PARAMS, "horizon_min", 90) or 90) * 60_000
+    expire_ms = int(_decision_cut(plan)) + _pend
+    last_j = len(bars) - 1 if hold_cap is None else \
+        min(len(bars) - 1, start + int(hold_cap))
+
+    filled = False
+    for j in range(start, last_j + 1):
+        b = bars[j]
+        if not filled:
+            # ★ 挂单有效期：只约束「还没成交」这一段，成交后不再看时间。
+            if int(b.ts) >= expire_ms:
+                return None
+            hit = ((b.h >= entry) if up else (b.l <= entry)) if is_stop \
+                else ((b.l <= entry) if up else (b.h >= entry))
+            if not hit:
+                continue
+            filled = True
+        # ★ 成交后**只认止损/止盈**；同一根内止损优先 = 保守假设。
+        if up:
+            if b.l <= stop:
+                return -1.0 - _fee
+            if b.h >= target:
+                return (target - entry) / risk - _fee
+        else:
+            if b.h >= stop:
+                return -1.0 - _fee
+            if b.l <= target:
+                return (entry - target) / risk - _fee
+    # 到扫描末尾仍未出场 = 未平仓，**不冒充一个收益率**
+    return None
+
+
+def sides(kind):
+    """返回 ``[(direction, 标签)]``，标签按**该形态自己的基准方向**定，不写死。
+
+    ★★ 2026-12-03：这里踩过坑。两个工具（`bt_window_inside` /
+      `bt_window_exempt`，都是我写的）都写死了
+
+          ((P.UP, "镜像版"), (P.DOWN, "基准版"))
+
+      这对 EMA拒绝（`PATTERN_SPEC` 基准方向 = DOWN）恰好是对的，
+      但倒V 与三引线的基准方向是 **UP** —— 于是「基准版」这一行
+      打印的其实是镜像，「镜像版」打印的才是基准。
+
+      后果不是显示问题：标签一反，「做多亏、做空赚」会被读成
+      「镜像亏、基准赚」，进而把"方向性亏损"误判成"形态无效"。
+      本项目已经有过一次同类事故（`HORIZON-1`：同一字段两个语义）。
+      所以这里**只从 PATTERN_SPEC 取基准方向**，一处定义。
+    """
+    base = P.PATTERN_SPEC[kind]["direction"]
+    mirror = P.DOWN if base == P.UP else P.UP
+    return [(base, "基准版"), (mirror, "镜像版")]
+
+
+def scan(bars, ctx, direction, kind=None, params=None, settle_fn=None):
     """扫全序列。★ 探测器返回**单个** `Optional[Plan]`（不是列表），
     第一个参数是"以第 i 根为最后一根"的下标语义。
 
@@ -241,12 +362,13 @@ def scan(bars, ctx, direction, kind=None, params=None):
     kind = KIND if kind is None else kind
     params = _PARAMS if params is None else params
     det = P.DETECTORS[kind]
+    _settle = settle if settle_fn is None else settle_fn
     out = []
     for i in range(1, len(bars)):
         plan, why = det(i, ctx, params, direction)
         if plan is None:
             continue
-        r = settle(bars, plan)
+        r = _settle(bars, plan)
         if r is not None:
             out.append({"r": r, "ts": int(bars[i].ts)})
     return out

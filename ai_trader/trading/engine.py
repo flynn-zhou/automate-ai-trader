@@ -2787,10 +2787,17 @@ class DecisionEngine:
                         self.adopted_pos = None
                     else:
                         self.pos = None
-                        # 地板单已成交：清本地记录，免得下一轮拿旧 oid
-                        # 去撤一张已经不存在的单（会产生噪声 + 白一次请求）。
-                        if _real:
+                        # ★ HALT-2（2026-12-04 生产事故）：**只有**这一笔是我们自己的
+                        #   地板单/保护单成交的，才能直接清记录 —— 那张单已消耗。
+                        #   若它是系统外（手单）平的，地板单**还挂在交易所上**，
+                        #   而原来这里无条件清空 = 丢掉唯一句柄：之后价格碰到它
+                        #   就会成交，此时系统认为空仓 → 反向开出一笔谁都不认识的仓。
+                        #   实测 24h 内 3 次 position_disappeared_unexplained。
+                        if _mine:
                             self._system_stop = {}
+                        else:
+                            await self._cancel_system_stop_order(
+                                "仓位已被系统外平掉，撤掉残留地板单")
                     continue
                 # 还原不了才退回占位记账 —— 但**不再静默**：留一条风险事件，
                 # 因为这条路径记出来的盈亏是 0，不是真实结果。
@@ -2823,7 +2830,12 @@ class DecisionEngine:
                     self.adopted_pos = None
                 else:
                     self.pos = None
-                    self._system_stop = {}
+                    # ★ HALT-2：价未知 = 我们**不知道**这个仓是怎么没的，
+                    #   那张地板单极可能还挂在交易所上。原来这里是无条件
+                    #   `self._system_stop = {}`，只清本地、不撤交易所，
+                    #   句柄一丢下一轮没人再去动它。
+                    await self._cancel_system_stop_order(
+                        "仓位消失且查不到成交价，撤掉残留地板单")
             # ★ B8（2026-11-27 生产事故）：**这一支必须到此为止**。
             #
             #   原来这里没有 return，两个槽都关掉之后流程继续往下走到

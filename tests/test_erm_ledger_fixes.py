@@ -486,10 +486,12 @@ def test_b8_空仓分支必须收口不再落到接管():
       而不是把控制流漏给下面的 else。
     """
     lines = _code_lines(eng.DecisionEngine._reconcile_positions)
-    # `_system_stop = {}` 有两处：`if _real:` 里面那处后面跟 continue（正常），
-    # 这里要查的是**兜底（占位）那处**，即最后一处。
+    # 锚点改用「兜底（占位）分支撤残留地板单」那句。
+    # ★ HALT-2（2026-12-04）之后这里不再是 `self._system_stop = {}`：
+    #   价未知 = 不知道怎么消失的，必须**撤交易所侧**地板单而不是只清本地，
+    #   所以锚点从「清记录」换成「撤记录」。判据（收口 + 硬停）不变。
     idx = max(i for i, s in enumerate(lines)
-              if s.startswith("self._system_stop = {}"))
+              if "撤掉残留地板单" in s)
     tail = lines[idx + 1:idx + 60]
     assert "return" in tail, "空仓分支没有收口，会漏进接管分支"
     # 收口之前必须已经把「仓库消失」的硬停判定做掉

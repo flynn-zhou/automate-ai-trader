@@ -1486,6 +1486,47 @@ MUTATIONS = [
         "123.9 天只剩 3 个事件（实测）",
         "tests/test_three_push.py",
     ),
+    (
+        "安慰剂_flip不改方向_对照变成自己",
+        "tools/bt_zero_placebo.py",
+        "                            up=not _is_up(pl),\n",
+        "                            up=_is_up(pl),\n",
+        "翻向组方向没翻 → 对照组与真实组是同一批交易，"
+        "「差」恒等于 0，于是永远判「分不开」，"
+        "「方向有没有信息」这个问题被静默地答成「没有」",
+        "tests/test_bt_zero_placebo.py",
+    ),
+    (
+        "安慰剂_后挪照抄点数_成本结构不可比",
+        "tools/bt_zero_placebo.py",
+        "                            risk=new_entry * risk_pct, rr=rr,\n",
+        "                            risk=risk, rr=rr,\n",
+        "挪到低价区时风险距凭空变大 → 费/1R 与真实组不同，"
+        "「同赔付结构」这条实验前提破掉，差里混进成本差",
+        "tests/test_bt_zero_placebo.py",
+    ),
+    (
+        "安慰剂_起点越界静默取0_回到ZERO-1",
+        "tools/bt_zero_placebo.py",
+        "    i = _bisect(ts_list, ts)\n"
+        "    return i if i < len(ts_list) else None\n",
+        "    i = _bisect(ts_list, ts)\n"
+        "    return i if i < len(ts_list) else 0\n",
+        "★ 越界返回 0 = 从数据第一根开始跑，正是 ZERO-1 量出"
+        "「三引线 −0.048 变 −0.487」的那个 bug；"
+        "对照组会静默用上几个月前的价格",
+        "tests/test_bt_zero_placebo.py",
+    ),
+    (
+        "安慰剂_显著也说分不开_结论永远安全",
+        "tools/bt_zero_placebo.py",
+        "    if abs(t) < 1.96:\n        return \"分不开\"\n",
+        "    if True:\n        return \"分不开\"\n",
+        "判定退化成恒真 → 任何对照都「分不开」，"
+        "表格看着齐全但一个问题都没回答；"
+        "这正是「沉默的失效」最危险的一种：它给出的是保守结论，没人会去查",
+        "tests/test_bt_zero_placebo.py",
+    ),
 ]
 
 

@@ -368,6 +368,164 @@
   }
 
   /* ==================================================================
+     信号电弧 —— 「信号总线」这个名字的视觉兑现
+     ==================================================================
+     ★ 用户给这块起名叫「信号总线」。总线是一根**会通电的线**，
+       但改版前它只是一列静止文字，谁也没看见"信号在流"。
+
+     电弧把「塔产生信号 → 沿总线落到最新一条」画出来：
+     每次有新决策落进聊天流，就沿画布与聊天栏之间那道缝打一道电弧，
+     终点是**刚落地那条消息**。
+
+     ★ 四个必须守的约束（少一条它就从"信息"退化成"装饰"，甚至有害）：
+
+       1. `pointer-events:none`（在 CSS 里）—— 覆盖层绝不能挡住
+          聊天流的滚动/点击/过滤器。"好看但没法用"是最经典的翻车。
+       2. **节流** —— 一轮轮询可能一次追加几十条（首屏 200 条全算"新"）。
+          不节流会同时打几十道弧：屏幕变迪厅，而且掉帧。
+       3. **首屏不打** —— 首次加载是历史回填，不是"新信号到达"。
+          首屏放电弧等于每次刷新都谎报一次"刚刚有信号"。
+       4. 只用**一条**电弧表达一轮到达，挑最高的那条语义（见 ARC_PRIORITY）。
+          按条数打弧会让"西方 1 条重要信号"和"200 条观望"看起来一样响。
+  */
+
+  var ARC_SVG = null;
+  var ARC_LAST_MS = 0;
+  var ARC_MIN_GAP = 320;        // 同一轮/相邻轮最多 320ms 一道
+  var ARC_LIVE_MS = 620;        // 与 CSS 动画时长对齐，到点清掉节点
+
+  /* 一轮里挑了多条新消息时，用哪个颜色 —— 语义优先级，不是数量。 */
+  var ARC_PRIORITY = ["armed", "blocked", "other", "watch"];
+
+  function reducedMotion() {
+    try {
+      return !!(window.matchMedia
+        && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    } catch (e) { return false; }
+  }
+
+  function arcHost() {
+    if (ARC_SVG && ARC_SVG.parentNode) return ARC_SVG;
+    var wrap = $("acct-wrap");
+    if (!wrap) return null;
+    ARC_SVG = svgEl("svg", { id: "acct-arc", "aria-hidden": "true" });
+    wrap.appendChild(ARC_SVG);
+    return ARC_SVG;
+  }
+
+  /**
+   * 打一道电弧：从塔底沿「画布↔聊天栏」的缝落到最新一条消息。
+   *
+   * @param {string} kind rowClass() 的返回值，决定颜色与优先级
+   */
+  function fireArc(kind) {
+    if (reducedMotion()) return;
+    var now = Date.now();
+    if (now - ARC_LAST_MS < ARC_MIN_GAP) return;
+    ARC_LAST_MS = now;
+
+    var svg = arcHost();
+    var wrap = $("acct-wrap"), chat = $("acct-chat"), tower = $("acct-tower-rail");
+    if (!svg || !wrap || !chat || !tower) return;
+
+    var w = wrap.clientWidth, h = wrap.clientHeight;
+    if (!w || !h) return;
+    // viewBox 用真实像素尺寸 → 1 单位 = 1px，坐标不用换算
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("width", w);
+    svg.setAttribute("height", h);
+
+    var wr = wrap.getBoundingClientRect();
+    var cr = chat.getBoundingClientRect();
+    var tr = tower.getBoundingClientRect();
+    var seamX = cr.left - wr.left;               // 缝的 x（聊天栏左边界）
+    var y0 = Math.max(0, tr.bottom - wr.top);    // 起点：塔的下沿
+
+    // 终点：最新那条消息的垂直中心。取不到就退到聊天区一半高。
+    var host = $("flow-bus");
+    var y1 = h * 0.5;
+    if (host) {
+      var msgs = host.querySelectorAll(".chat-msg");
+      var last = msgs.length ? msgs[msgs.length - 1] : null;
+      if (last) {
+        var mr = last.getBoundingClientRect();
+        y1 = mr.top - wr.top + mr.height / 2;
+      }
+    }
+    // 夹进可见范围，并保证至少有 40px 长度（否则"电弧"看起来像噪点）
+    y1 = Math.min(h - 6, Math.max(y0 + 40, y1));
+
+    var color = kind === "armed" ? "#5ee6b0"
+      : (kind === "blocked" ? "#f0c56a" : "#6f93b8");
+    var d = arcPath(seamX, y0, y1);
+
+    var path = svgEl("path", {
+      "class": "acct-arc-path",
+      d: d,
+      stroke: color,
+      "stroke-width": kind === "armed" ? 2 : 1.4
+    });
+    path.style.filter = "drop-shadow(0 0 5px " + color + ")";
+    svg.appendChild(path);
+
+    // 落点火花：告诉眼睛"信号落在哪一条"
+    var head = svgEl("circle", {
+      "class": "acct-arc-head",
+      cx: seamX, cy: y1, r: kind === "armed" ? 3.2 : 2.2,
+      fill: color
+    });
+    head.style.filter = "drop-shadow(0 0 7px " + color + ")";
+    svg.appendChild(head);
+
+    setTimeout(function () {
+      if (path.parentNode) path.parentNode.removeChild(path);
+      if (head.parentNode) head.parentNode.removeChild(head);
+    }, ARC_LIVE_MS);
+  }
+
+  /**
+   * 生成一条**锯齿**折线（直线不是电弧，是"线"）。
+   *
+   * 抖动幅度按 `sin(t·π)` 收放：两端稳、中间抖 ——
+   * 这是真实电弧的形状（电极处收敛、空中乱窜）。
+   * 端点抖动强制为 0，否则电弧会和塔/消息错开，看起来像bug。
+   */
+  function arcPath(x, y0, y1) {
+    var segs = 15;
+    var span = y1 - y0;
+    var pts = ["M " + x.toFixed(1) + " " + y0.toFixed(1)];
+    for (var i = 1; i <= segs; i++) {
+      var t = i / segs;
+      var y = y0 + span * t;
+      var amp = Math.sin(t * Math.PI) * 15;          // 中间最抖
+      var jitter = (Math.random() * 2 - 1) * amp;
+      if (i === segs) jitter = 0;                    // 落点必须精确
+      pts.push("L " + (x + jitter).toFixed(1) + " " + y.toFixed(1));
+    }
+    return pts.join(" ");
+  }
+
+  /**
+   * 从本轮新到达的消息里挑出**语义最高**的那一条，打一道电弧。
+   *
+   * ★ 为什么只挑一条而不是逐条打：一轮里可能同时到达 1 条「在管」
+   *   和 40 条「观望」。按条数打弧会让这两种情况看起来一模一样响，
+   *   而它们的含义天差地别。电弧是"总线通电"的信号，不是计数器。
+   */
+  function fireArcFor(freshRows) {
+    if (!freshRows || !freshRows.length) return;
+    var best = "watch";
+    var bestRank = ARC_PRIORITY.length;
+    freshRows.forEach(function (r) {
+      var k = rowClass(r);
+      var rank = ARC_PRIORITY.indexOf(k);
+      if (rank < 0) rank = ARC_PRIORITY.length;
+      if (rank < bestRank) { bestRank = rank; best = k; }
+    });
+    fireArc(best);
+  }
+
+  /* ==================================================================
      信号总线 · 聊天室流
      ==================================================================
      ★ 三个状态必须分开维护，混在一起就会出现"滚上去被拽回来"：
@@ -382,6 +540,8 @@
   var CHAT_UNREAD = 0;
   var CHAT_FILTER = "all";
   var CHAT_LAST_DAY = "";
+  /* 首屏标记：只有它为 true 时才允许打电弧（见 renderBus 与 fireArc 的注释） */
+  var CHAT_BOOTED = false;
 
   /* DOM 上限。页面开着不动会一直往 DOM 里追加（这正是"往上翻看历史"
    * 的实现方式），但必须有个上限，否则开一整天会堆到几万节点、
@@ -586,6 +746,7 @@
     var wasBottom = nearBottom(host);
 
     var appended = 0;
+    var fresh = [];                 // 本轮真正**新到达**的行（喂给电弧）
     var needDay = !CHAT_LAST_DAY;
     asc.forEach(function (r) {
       var key = rowKey(r);
@@ -600,6 +761,7 @@
       }
       host.appendChild(msgEl(r, sep));
       CHAT_ROWS.push(r);
+      fresh.push(r);
       appended++;
     });
 
@@ -614,7 +776,12 @@
         CHAT_UNREAD += appended;
         showJump();
       }
+      /* ★ 首屏不打电弧：首次加载是**历史回填**，不是"新信号到达"。
+       *   首屏放电弧等于每次刷新都谎报一次"刚刚有信号"。
+       *   `CHAT_BOOTED` 在第一次 renderBus 结束时置位。 */
+      if (CHAT_BOOTED) fireArcFor(fresh);
     }
+    CHAT_BOOTED = true;
   }
 
   function resetChat() {

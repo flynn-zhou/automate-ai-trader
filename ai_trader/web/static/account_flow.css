@@ -57,7 +57,54 @@ body:has(#acct-wrap) { overflow: hidden; }
   min-height: 0;
   min-width: 0;
   gap: 0;
+  /* 电弧层（`#acct-arc`）要按本容器坐标画，所以这里必须建立定位上下文。 */
+  position: relative;
 }
+
+/* ==========================================================================
+   信号电弧 · 「信号总线」这个名字的视觉兑现
+   ==========================================================================
+   ★ 为什么要有它（不是为了好看）：
+     用户给这块起的名字是「信号总线」——总线是**一根会通电的线**。
+     但在改版前它只是一列静止文字，谁也没看见"信号在流"。
+     电弧做的是把「塔产生信号 → 沿总线落到最新一条」这件事画出来：
+     每次有新决策落进聊天流，就沿着画布与聊天栏之间那道缝打一道电弧，
+     终点是**刚落地那条消息**。
+
+   ★ 三个必须遵守的约束（少了任一条它就是有害的装饰）：
+     1. `pointer-events: none` —— 电弧是覆盖层，绝不能挡住聊天流的
+        滚动/点击/过滤器。视觉层抢了交互是最经典的"好看但没法用"。
+     2. **节流** —— 一轮轮询可能一次追加几十条（首屏 200 条），
+        不节流会同时打几十道弧，屏幕变迪厅且掉帧。只打一道。
+     3. **首屏不打** —— 首次加载不是"新信号到达"，那是历史回填。
+        首屏放电弧等于每次刷新都谎报一次"刚刚有信号"。
+     另外 `prefers-reduced-motion` 下整层不画。
+*/
+#acct-arc {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;      /* ★ 绝不抢交互 */
+  z-index: 9;
+  overflow: visible;
+}
+.acct-arc-path {
+  fill: none;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  animation: acct-arc-fade .56s ease-out forwards;
+}
+.acct-arc-head {
+  animation: acct-arc-fade .56s ease-out forwards;
+}
+@keyframes acct-arc-fade {
+  0%   { opacity: 0; }
+  10%  { opacity: 1; }
+  45%  { opacity: .95; }
+  100% { opacity: 0; }
+}
+
 #acct-tower-rail { grid-area: tower; }
 #acct-root { grid-area: field; min-width: 0; min-height: 0; }
 #acct-chat { grid-area: chat; }
@@ -561,4 +608,8 @@ body:has(#acct-wrap) { overflow: hidden; }
   .ft-cell.ft-idle .ft-orb, .chat-dot-live,
   .chat-msg, .chat-idle-wave path { animation: none; }
   .chat-stream { scroll-behavior: auto; }
+  /* 电弧整层不出现：前庭敏感用户对闪电状高频抖动反应强烈。
+     注意是 `display:none` 而不是 `animation:none` ——
+     后者会把路径冻在 opacity 1 上，留下一道**静止的锯齿**更难看。 */
+  #acct-arc { display: none; }
 }

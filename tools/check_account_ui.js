@@ -173,9 +173,67 @@ has(body("txtPlate").length ? js : js, "function txtPlate", "有带底衬的文�
 ok(/txtPlate\(ctx,\s*"☠ "/.test(js), "强平价标记用了底衬");
 ok(/txtPlate\(ctx,\s*fx\(num\(p\.entry/.test(js), "entry→mark 标记用了底衬");
 
+/* ============================================================
+   组 10 · 信号电弧（UI-BUS-A）
+   ============================================================
+   电弧是个**覆盖层**，这类东西出错的代价不对称：
+   画得难看只是丑，抢了交互就是不能用，谎报"刚有信号"就是误导。
+   所以这里查的不是画得好不好，是那四条约束有没有被守住。
+
+   另外查一条纯逻辑不变量：**锯齿折线的端点抖动必须为 0**。
+   端点抖了，电弧就和塔/消息错开 —— 看起来像渲染 bug，
+   而且会让人以为信号落到了**错误的那一条**上。 */
+(function () {
+  console.log("\n【组 10】信号电弧（总线通电的视觉）");
+  const flowJs = fs.readFileSync(
+    path.join(ROOT, "ai_trader/web/static/account_flow.js"), "utf8");
+  const flowCss = fs.readFileSync(
+    path.join(ROOT, "ai_trader/web/static/account_flow.css"), "utf8");
+
+  has(flowJs, 'id: "acct-arc"', "电弧层被创建（#acct-arc）");
+  has(flowCss, "#acct-arc", "电弧层有样式");
+  /* ★ 约束 1：绝不能抢交互
+   *
+   * ★★ 这里必须**块级**判定，不能全文件搜字符串 —— 我第一版就是这么写的，
+   *    结果被自己的变异测试打回：CSS 顶部那段说明注释里本来就写着
+   *    `pointer-events: none`（讲道理用的），于是把真规则改成 auto 之后
+   *    `/pointer-events:\s*none/.test(css)` 仍然命中注释 → 闸照样全绿。
+   *    这正是本项目反复栽的那个形状：**门禁只能查它被写出来查的东西**，
+   *    而"文档里提到了"和"代码里做了"是两件事。
+   *    现在先把 `#acct-arc { ... }` 那段规则抠出来，只在段内找。 */
+  (function () {
+    const m = flowCss.match(/#acct-arc\s*\{([^}]*)\}/);
+    const blob = m ? m[1] : "";
+    ok(/pointer-events:\s*none/.test(blob),
+       "电弧层 pointer-events:none（绝不挡住聊天流的滚动与点击）",
+       "判定范围仅限 #acct-arc 规则块，不匹配说明注释");
+  })();
+  ok(/#acct-wrap\s*\{[^}]*position:\s*relative/.test(flowCss),
+     "#acct-wrap 建立了定位上下文（否则电弧按错误坐标画）");
+  /* ★ 约束 2：节流 */
+  has(flowJs, "ARC_MIN_GAP", "有节流常量（一轮几十条不会同时打几十道弧）");
+  ok(/now - ARC_LAST_MS < ARC_MIN_GAP/.test(flowJs), "节流判据真的被用上");
+  /* ★ 约束 3：首屏不打 */
+  has(flowJs, "CHAT_BOOTED", "有首屏标记");
+  ok(/if \(CHAT_BOOTED\) fireArcFor\(fresh\)/.test(flowJs),
+     "首屏（历史回填）不许打电弧 —— 否则每次刷新都谎报一次「刚有信号」");
+  /* ★ 约束 4：一轮只挑语义最高的一条 */
+  has(flowJs, "ARC_PRIORITY", "有语义优先级（在管 > 被拦 > 其他 > 观望）");
+  has(flowJs, "function fireArcFor", "有按优先级挑一条的入口");
+  /* ★ 可访问性：前庭敏感用户 */
+  ok(/prefers-reduced-motion[\s\S]{0,400}#acct-arc\s*\{\s*display:\s*none/.test(flowCss),
+     "prefers-reduced-motion 下整层不显示",
+     "用 display:none 而不是 animation:none —— 后者会把路径冻在 opacity 1，留下静止锯齿");
+  /* ★ 端点必须精确：锯齿的抖动幅度按 sin(t·π) 收放，两端为 0 */
+  has(flowJs, "Math.sin(t * Math.PI)", "抖动幅度两端收放（电弧形状，不是直线）");
+  ok(/if \(i === segs\) jitter = 0/.test(flowJs),
+     "落点抖动强制为 0（否则电弧指向错误的那条消息）");
+  ok(/M " \+ x\.toFixed\(1\)/.test(flowJs), "起点抖动为 0");
+})();
+
 console.log("\n" + "-".repeat(78));
 if (bad) {
   console.log("❌ " + bad + " 项不成立");
   process.exit(1);
 }
-console.log("✅ 全部成立（" + 9 + " 组）");
+console.log("✅ 全部成立（" + 10 + " 组）");

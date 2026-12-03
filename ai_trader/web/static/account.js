@@ -1156,29 +1156,35 @@
                (r.reason ? "  reason=" + r.reason : ""));
     if (r.client_id) lines.push("client_id: " + r.client_id);
     var txt = r.text === "" ? "(服务端未提供 text 字段)" : r.text;
-    var wrapped = wrapText(txt, 74);
-    for (var i = 0; i < wrapped.length && i < 4; i++) lines.push(wrapped[i]);
-    if (wrapped.length > 4) lines.push("…（更长，完整内容见证据带）");
+    /* ★ 字号 11 → 13px、行高 15 → 19、每行 74 → 52 字
+       （2026-12-04 用户原话：「tooltip 字体太小！」）。
+       字号变大后每行能放的字自然变少，所以折行宽度同步缩小，
+       否则框会横向拉出画布。 */
+    var FS = 13, LH = 19, PAD_X = 11, PAD_Y = 13;
+    var wrapped = wrapText(txt, 52);
+    for (var i = 0; i < wrapped.length && i < 5; i++) lines.push(wrapped[i]);
+    if (wrapped.length > 5) lines.push("…（更长，完整内容见证据带）");
 
-    ctx.font = "11px " + monoFont();
+    ctx.font = FS + "px " + monoFont();
     var wMax = 0, k;
     for (k = 0; k < lines.length; k++) {
       var m = ctx.measureText(lines[k]).width;
       if (m > wMax) wMax = m;
     }
-    var bw = wMax + 18, bh = lines.length * 15 + 12;
-    var bx = clamp(hv.mx + 14, 4, W - bw - 4);
-    var by = clamp(hv.my - bh - 12, 4, LAY.playH - bh - 4);
+    var bw = wMax + PAD_X * 2, bh = lines.length * LH + PAD_Y * 2 - 4;
+    var bx = clamp(hv.mx + 14, 4, Math.max(4, W - bw - 4));
+    var by = clamp(hv.my - bh - 14, 4, Math.max(4, LAY.playH - bh - 4));
 
-    ctx.fillStyle = "rgba(5,9,14,.95)";
-    ctx.strokeStyle = "rgba(90,140,180,.55)";
+    ctx.fillStyle = "rgba(5,9,14,.96)";
+    ctx.strokeStyle = "rgba(110,170,215,.65)";
     ctx.lineWidth = 1;
     ctx.fillRect(bx, by, bw, bh);
     ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
 
+    ctx.textAlign = "left";
     for (k = 0; k < lines.length; k++) {
-      ctx.fillStyle = k === 0 ? "#8fd7ff" : "#c9d8e6";
-      ctx.fillText(lines[k], bx + 9, by + 18 + k * 15);
+      ctx.fillStyle = k === 0 ? "#8fd7ff" : "#dbe8f4";
+      ctx.fillText(lines[k], bx + PAD_X, by + PAD_Y + k * LH + 2);
     }
   }
 
@@ -2425,9 +2431,15 @@
   }
   function hitTestRibs(x, y) {
     var i, r;
+    /* ★ 命中带放宽（2026-12-04 用户原话：「每个账户事件停下来的区域太小了」）。
+       原来只有 y ±4px —— 一条 2.1px 厚的光条，要求鼠标精确压在 8px 的带子里，
+       手一抖就滑出去了。现在 ±9px，并且左右各留 6px 余量，
+       让"去抓那条线"这件事变成一个能完成的手部动作，而不是打靶。 */
+    var band = 9;
     for (i = HIT.ribs.length - 1; i >= 0; i--) {
       r = HIT.ribs[i];
-      if (y >= r.y - 4 && y <= r.y + 4 && x >= r.x && x <= r.x + r.w) return r;
+      if (y >= r.y - band && y <= r.y + band &&
+          x >= r.x - 6 && x <= r.x + r.w + 6) return r;
     }
     return null;
   }

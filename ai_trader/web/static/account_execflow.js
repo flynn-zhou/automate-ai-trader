@@ -96,13 +96,6 @@
     var sideChar = it.side === "做多" ? "多" : (it.side === "做空" ? "空" : "?");
     var open = isOpen(it.id);
 
-    var tries = Number(it.attempts || 0);
-    var max = Number(it.max_attempts || 12);
-    var triesTxt = tries > max
-      ? ("尝试 " + tries + " 次·超限 " + max)
-      : ("尝试 " + tries + "/" + max);
-    var warn = tries >= max ? "2" : (tries >= Math.max(3, max - 3) ? "1" : "0");
-
     /* ★ 头行是**读数线**：方向 → 时间 → 判定。
        用户原话「要优先显示：方向，时间」—— 所以这两样在头行，
        形态名单独一行，不和它们抢宽度。 */
@@ -118,16 +111,51 @@
 
     /* 折叠态：仍然给最近一步的说明，收起不等于看不见 */
     if (!open) {
-      var last = (it.steps && it.steps.length) ? it.steps[it.steps.length - 1] : null;
-      var brief = last
-        ? (esc(last.label) + (last.detail ? '：<b>' + esc(last.detail) + '</b>' : ""))
-        : "（还没有动作）";
       return '<article class="xf-card" data-v="' + esc(v) + '" data-open="0"' +
                (isLive ? ' data-live="1"' : "") + '>' +
-        head + '<span class="xf-brief">' + brief + '</span></article>';
+        head + '<span class="xf-brief">' + briefHtml(it) + '</span></article>';
     }
 
-    var steps = (it.steps || []).map(function (s) {
+    return '<article class="xf-card" data-v="' + esc(v) + '" data-open="1"' +
+             (isLive ? ' data-live="1"' : "") + '>' +
+      head +
+      bodyHtml(it, stepsHtmlOf(it)) +
+    '</article>';
+  }
+
+  /* 展开体单独一份，是为了**就地展开**（见 onToggle）：
+     折叠卡点开时不必重绘整张列表，否则滚动条会跳。 */
+  function bodyHtml(it, stepsHtml) {
+    var tries = Number(it.attempts || 0);
+    var max = Number(it.max_attempts || 12);
+    var triesTxt = tries > max
+      ? ("尝试 " + tries + " 次·超限 " + max)
+      : ("尝试 " + tries + "/" + max);
+    var warn = tries >= max ? "2" : (tries >= Math.max(3, max - 3) ? "1" : "0");
+    return '<div class="xf-body">' +
+      '<div class="xf-px">' +
+        '<div><span>入场</span><b>' + px(it.order_price) + '</b></div>' +
+        '<div><span>止损</span><b>' + px(it.stop_price) + '</b></div>' +
+        '<div><span>目标</span><b>' + px(it.target_price) + '</b></div>' +
+      '</div>' +
+      '<div class="xf-tl">' + stepsHtml + '</div>' +
+      '<div class="xf-foot">' +
+        '<span class="xf-tries" data-w="' + warn + '">' + esc(triesTxt) + '</span>' +
+        etaHtml(it) +
+      '</div>' +
+    '</div>';
+  }
+
+  /* 折叠态那一行附注（收起≠看不见） */
+  function briefHtml(it) {
+    var last = (it.steps && it.steps.length) ? it.steps[it.steps.length - 1] : null;
+    return last
+      ? (esc(last.label) + (last.detail ? '：<b>' + esc(last.detail) + "</b>" : ""))
+      : "（还没有动作）";
+  }
+
+  function stepsHtmlOf(it) {
+    return (it.steps || []).map(function (s) {
       return '<div class="xf-step" data-ok="' + (s.ok ? "1" : "0") + '" data-k="' + esc(s.k) + '">' +
         '<div class="xf-step-h">' +
           '<span class="xf-step-t">' + esc((s.ts ? timeOf(s.ts) : "")) + '</span>' +
@@ -136,23 +164,6 @@
         (s.detail ? '<div class="xf-step-d">' + esc(s.detail) + '</div>' : "") +
       '</div>';
     }).join("");
-
-    return '<article class="xf-card" data-v="' + esc(v) + '" data-open="1"' +
-             (isLive ? ' data-live="1"' : "") + '>' +
-      head +
-      '<div class="xf-body">' +
-        '<div class="xf-px">' +
-          '<div><span>入场</span><b>' + px(it.order_price) + '</b></div>' +
-          '<div><span>止损</span><b>' + px(it.stop_price) + '</b></div>' +
-          '<div><span>目标</span><b>' + px(it.target_price) + '</b></div>' +
-        '</div>' +
-        '<div class="xf-tl">' + steps + '</div>' +
-        '<div class="xf-foot">' +
-          '<span class="xf-tries" data-w="' + warn + '">' + esc(triesTxt) + '</span>' +
-          etaHtml(it) +
-        '</div>' +
-      '</div>' +
-    '</article>';
   }
 
   function etaHtml(it) {
@@ -303,31 +314,34 @@
     if (!id) return;
     if (openSet[id]) delete openSet[id];
     else openSet[id] = 1;
-    /* 就地改，不整表重绘：重绘会让滚动位置和焦点跳走 */
     var card = btn.closest(".xf-card");
     if (!card) return;
     var open = !!openSet[id];
     card.setAttribute("data-open", open ? "1" : "0");
     btn.setAttribute("aria-expanded", open ? "true" : "false");
+
+    var it = lastItems.filter(function (x) { return x.id === id; })[0];
     var body = card.querySelector(".xf-body");
     var brief = card.querySelector(".xf-brief");
-    if (!body && open) {
-      /* 折叠态没有 body DOM：直接重绘一次（用户刚点的这条，
-         滚动位置由卡片本身保持，不会跳） */
-      render(lastItems);
-    } else if (body && !open) {
+
+    if (open && !body) {
+      /* ★ 就地插入展开体，**不整表重绘**：
+         重绘会让这块列表的 scrollTop 跳走 —— 用户正在第 6 条上点开，
+         结果视线被甩回顶部，等于没点成功。
+         （2026-12-04 用户投诉「下面的卡片点击高度只能看到一行内容」，
+           查下来一半是被 flex 压扁，另一半就是这种重绘/跳动的观感。） */
+      if (brief) brief.remove();
+      var wrap = document.createElement("div");
+      wrap.innerHTML = it ? bodyHtml(it, stepsHtmlOf(it)) : "";
+      if (wrap.firstChild) card.appendChild(wrap.firstChild);
+    } else if (!open && body) {
       body.remove();
-      var it = lastItems.filter(function (x) { return x.id === id; })[0];
-      var last = (it && it.steps && it.steps.length) ? it.steps[it.steps.length - 1] : null;
       var span = document.createElement("span");
       span.className = "xf-brief";
-      span.innerHTML = last
-        ? (esc(last.label) + (last.detail ? '：<b>' + esc(last.detail) + "</b>" : ""))
-        : "（还没有动作）";
+      span.innerHTML = it ? briefHtml(it) : "（还没有动作）";
       card.appendChild(span);
-    } else {
-      render(lastItems);
     }
+    tick();
   }
 
   /* ------------------------------------------------------------ 拉取 */

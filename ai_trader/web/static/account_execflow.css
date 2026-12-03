@@ -143,6 +143,18 @@
 
 .xf-card {
   position: relative;
+  /* ★★ 2026-12-04 用户原话：「每一个卡片还是看不完全，摘挡住一部分了！
+     只有第一张卡片展开高度还可以（也是有摘挡），下面的卡片点击高度只能看到
+     一行内容！」
+     
+     真因就在这里：`#xf-list` 是 flex 列容器，而 flex 子项的默认值是
+     `flex-shrink: 1` —— 内容总高超过容器时，浏览器**先压缩卡片**、
+     压缩到最小才让容器滚动。再配上 `.xf-card` 的 `overflow: hidden`，
+     结果就是每张卡被压成一行、剩下的内容被裁掉。
+     
+     `flex: 0 0 auto` = 卡片永远保持内容高度，超出交给 `#xf-list` 滚动。
+     这一行是"看得全"和"看不全"的分界，别删。 */
+  flex: 0 0 auto;
   border-radius: 8px;
   border: 1px solid rgba(120, 160, 200, .14);
   background: linear-gradient(180deg, rgba(255, 255, 255, .030), rgba(255, 255, 255, .010));

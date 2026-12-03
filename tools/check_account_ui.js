@@ -231,9 +231,66 @@ ok(/txtPlate\(ctx,\s*fx\(num\(p\.entry/.test(js), "entry→mark 标记用了底�
   ok(/M " \+ x\.toFixed\(1\)/.test(flowJs), "起点抖动为 0");
 })();
 
+/* ==========================================================================
+ * 组 11 · 光条可抓性（2026-12-04 用户投诉两条）
+ *
+ *   「每个账户事件停下来的区域太小了，且 tooltip 字体太小！」
+ *
+ *   这两条都是**手感问题，但能写成硬判据**：
+ *     · 命中带必须有明确的最小宽度，且必须比光条本身（2.1px）宽得多 ——
+ *       否则就是要求用户拿鼠标打靶；
+ *     · tooltip 字号必须 ≥ 13px —— 11px 在深色流场背景上读不动；
+ *     · 光标下的那一条必须**停住**，否则"抓到"这件事在物理上不成立。
+ *
+ *   ★ 判定方式同组 10：抠出函数体再在体内找，不在全文件搜字符串。
+ *     因为注释里也会出现 "band = 9" 这种说明，全文件搜会被自己的文档骗过。
+ * ========================================================================== */
+(function () {
+  function bodyOf(name) {
+    const m = js.match(new RegExp("function\\s+" + name + "\\s*\\([^)]*\\)\\s*\\{"));
+    if (!m) return "";
+    let i = m.index + m[0].length, depth = 1;
+    while (i < js.length && depth > 0) {
+      const ch = js[i];
+      if (ch === "{") depth++;
+      else if (ch === "}") depth--;
+      i++;
+    }
+    return js.slice(m.index, i);
+  }
+
+  const hitBody = bodyOf("hitTestRibs");
+  ok(hitBody.length > 0, "能定位 hitTestRibs 函数体");
+  const bandM = hitBody.match(/band\s*=\s*(\d+)/);
+  const band = bandM ? parseInt(bandM[1], 10) : 0;
+  ok(band >= 8, "光条命中带 ≥ ±8px（原 ±4px 等于要求用户打靶）", "实测 band=" + band);
+  ok(/y\s*>=\s*r\.y\s*-\s*band/.test(hitBody) && /y\s*<=\s*r\.y\s*\+\s*band/.test(hitBody),
+     "命中带真的被用在 y 判据里（不是只定义不用）");
+
+  const ttBody = bodyOf("drawTooltip");
+  ok(ttBody.length > 0, "能定位 drawTooltip 函数体");
+  const fsM = ttBody.match(/FS\s*=\s*(\d+)/);
+  const fs2 = fsM ? parseInt(fsM[1], 10) : 0;
+  ok(fs2 >= 13, "tooltip 字号 ≥ 13px（原 11px 读不动）", "实测 FS=" + fs2);
+  ok(new RegExp("ctx\\.font\\s*=\\s*FS\\s*\\+").test(ttBody),
+     "字号变量真的被用在 ctx.font 里（不是只定义不用）");
+  const lhM = ttBody.match(/LH\s*=\s*(\d+)/);
+  ok(lhM && parseInt(lhM[1], 10) >= 18,
+     "行高随之放宽（字号变大了行高不跟着变会挤成一条）",
+     "实测 LH=" + (lhM ? lhM[1] : 0));
+
+  /* 光标下的光条必须停住，否则"抓得住"是假的 */
+  const stepBody = bodyOf("stepSim");
+  ok(/hovered\s*&&\s*hovered\.rec\s*===\s*rib\.rec/.test(stepBody),
+     "光标压住的那条不推进（停了才读得到 tooltip）");
+  ok(/S\.mouse\s*=\s*\{\s*x:\s*p\.x,\s*y:\s*p\.y\s*\}/.test(js),
+     "onMove 每帧记录光标位置（stepSim 依赖它）");
+})();
+
 console.log("\n" + "-".repeat(78));
 if (bad) {
   console.log("❌ " + bad + " 项不成立");
   process.exit(1);
 }
-console.log("✅ 全部成立（" + 10 + " 组）");
+console.log("✅ 全部成立（" + 11 + " 组）");
+

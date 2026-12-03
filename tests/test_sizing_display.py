@@ -36,7 +36,23 @@ def test_derive_numbers_match_documented_formula():
     assert d.risk_per_trade == 5
     assert abs(d.liq_distance_pct - 4.045) < 0.001
     assert abs(d.max_stop_distance_pct - 1.618) < 0.001
-    assert d.margin_cap_amount == 40.0
+    # ★★ 2026-12-03（SIZE-CAP）：40.0 → 100.0。
+    #
+    #   这一项原来是 40.0 —— 只存在于 `SizingConfig` 的 dataclass 默认值里，
+    #   而**引擎从来没按 40% 执行过**（`_sizing_params()` 硬编码 100.0）。
+    #   所以配置页显示的「单笔保证金上限 40 U」是一句谎话：真的按 100U 放行。
+    #
+    #   为什么最后定 100 而不是让引擎服从 40：40% 与「最小手数兜底」在低杠杆下
+    #   **数学上互斥**。最小手数占本金比 = MIN_QTY × 价格 ÷ (100 × 杠杆)，
+    #   与本金大小无关（两者等比放大）：
+    #       22x、78000 价位 → 0.018 × 78000 ÷ 2200 = **63.8%**
+    #   即只要兜底手数生效，40% 上限必然把每一笔都拒掉（实测 12 个用例变红）。
+    #   生产是 83x，同一比值只有 11.6%，两条约束才兼容。
+    #
+    #   语义因此明确为「不额外截断」：真正管住"这张单开不开得出来"的是
+    #   **可用保证金**（`GATE_MARGIN`，读 availableBalance）。
+    #   要「别开太大」请动 `sizing.risk_pct`，不要动这一项。
+    assert d.margin_cap_amount == 100.0
     assert d.lives == 20
 
 

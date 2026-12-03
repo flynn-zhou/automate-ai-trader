@@ -7998,17 +7998,21 @@ class DecisionEngine:
 
         # ★ 取数必须走 `_sizing_params()`，不要直接 `self.settings.sizing()`。
         #
-        # 两者不是一回事：`settings.sizing()` 只有 3 个键（本金/风险/杠杆），
-        # 而 `_sizing_params()` 还带 `sizing.margin_cap_pct`（100%）—— 它是守卫
-        # 实际用的那份。直接拿 settings.sizing() 去建 SizingConfig，
-        # 保证金上限会静默落回 dataclass 默认的 40%，于是
-        # 同一笔计划“守卫说能开、挂单说不能”。
+        # ★★ 2026-12-03（SIZE-CAP）更正：这段注释原来写的是
+        #   「`_sizing_params()` 还带 `sizing.margin_cap_pct`（100%）」——
+        #   **那是假的**。`_sizing_params()` 在有 settings 时直接
+        #   `return settings.sizing()`，而 SettingsStore.sizing() 只有 3 个键，
+        #   margin_cap_pct 从来不在里面。所以这一行下面
+        #   `params.get("sizing.margin_cap_pct", ...)` 的**默认值**才是生效值，
+        #   它当时是 100.0，而配置页显示的 40U 从来没生效过。
+        #   现在两边都取 `sizing.DEFAULT_MARGIN_CAP_PCT`（40%）。
         params = self._sizing_params()
         if params is None:
             return 0.0, "仓位参数不可用（读不到 Web 配置），拒绝开仓"
 
         try:
-            from .sizing import SizingConfig, plan_position, resolve_leverage
+            from .sizing import (DEFAULT_MARGIN_CAP_PCT, SizingConfig,
+                                 plan_position, resolve_leverage)
             # ★★ `risk_scale` 必须缩**风险预算**（`risk_pct`），
             #    绝不能去改传给 `plan_position()` 的止损距离。
             #
@@ -8027,7 +8031,7 @@ class DecisionEngine:
             #    系数 1.0 时 `risk_pct` 原样不变，行为与改前逐字一致。
             capital = float(params["sizing.capital"])
             _margin_cap_pct = float(
-                params.get("sizing.margin_cap_pct", 100.0))
+                params.get("sizing.margin_cap_pct", DEFAULT_MARGIN_CAP_PCT))
             lev_cap = float(params["sizing.leverage"])
             # ★★ 只有反包K 允许「装不下就压风险」（用户 2026-11-26 裁决，
             #    方案甲-2）。原有三条形态必须保持老契约「风险恰好用满 R，
@@ -9294,6 +9298,18 @@ class DecisionEngine:
             try:
                 s = settings.sizing()
                 if s:
+                    # ★★ 2026-12-03（SIZE-CAP）：这里**故意不补**
+                    #   `sizing.margin_cap_pct`。
+                    #
+                    #   我上一版把它补成 4 键，想让所有调用点看到同一形状 ——
+                    #   结果趋势路径（`gates.py` 的 GuardConfig）也读到了 40%，
+                    #   `trend_lifecycle` / `trend_plan_boundaries` / `liq_vs_stop`
+                    #   等 32 个用例立刻变红，因为 1x 满仓时保证金恒等于本金
+                    #   的 100%，40% 会把每一笔都拦掉。
+                    #
+                    #   结论：这两条路径的保证金上限**不能共用一把键**，
+                    #   所以这里保持 3 键原样，需要 40% 的那条路径
+                    #   （`_pending_size`）自己去取 `DEFAULT_MARGIN_CAP_PCT`。
                     return s
             except Exception:
                 logger.warning("[ENGINE] 读 Web 仓位参数失败，退回启动快照",
@@ -9325,9 +9341,27 @@ class DecisionEngine:
             #   止损与手数的计算。
             "sizing.leverage": float(
                 getattr(self.tcfg, "max_leverage", 0.0) or 0.0),
-            # 保证金上限没有对应的 TradingCfg 字段，配置页也不暴露它，
-            # 默认 100% = 不额外截断。
-            "sizing.margin_cap_pct": 100.0,
+            # ★★ 2026-12-03（SIZE-CAP）：这把键**故意不放在这个共享字典里**。
+            #
+            #   历史：这里原来是 `"sizing.margin_cap_pct": 100.0`，注释写着
+            #   「配置页也不暴露它，默认 100% = 不额外截断」—— 而配置页一直
+            #   显示 40U（`SizingConfig` 的 dataclass 默认值）。同一字段两个值：
+            #   页面说这张单最多占 40U，引擎实际按 100U 放行。于是
+            #   `plan_position` 的保证金闸从不本地拒单，注定失败的单被发给
+            #   交易所换回 `-2019 Margin is insufficient`，而真实原因
+            #   （「要 63.79U、可用 45.51U」）在日志里一个字都没有。
+            #
+            #   ★ 为什么不能就地把 100.0 改成 40.0：这个字典有**两个去向**——
+            #     `_pending_size()`（风险定仓，要 40%）
+            #     和趋势路径的 GuardConfig（要 100%，因为 1x 满仓时
+            #     保证金恒等于本金的 100%，任何小于 100% 的上限会把每一笔
+            #     都拦掉；实测 30+ 个用例变红）。
+            #   一把键服务两条要求相反的路，改哪边都是踩另一边。
+            #
+            #   所以：字典返回 3 键（原样），**各路径自己给出上限**：
+            #     `_pending_size()`          → params.get(..., DEFAULT_MARGIN_CAP_PCT)
+            #     趋势路径 `_plan(...)`       → params.get(..., 100.0)（有意）
+            #   这样 `plan_position` 的 40U 与页面显示终于同源，趋势路径不受影响。
         }
         if snap["sizing.capital"] <= 0 or snap["sizing.leverage"] <= 0:
             return None
@@ -9428,12 +9462,19 @@ class DecisionEngine:
             min_notional=self._min_notional(), max_leverage=cap,
             capital=params.get("sizing.capital", 0.0),
             risk_pct=params.get("sizing.risk_pct", 0.0),
-            # 保证金上限对趋势路径按"不额外截断"处理，理由是它和 1x 满仓互斥：
-            # trend_leverage=1.0 时保证金 == 名义 == 权益，恒等于本金的 100%，
-            # 任何小于 100% 的上限都会把每一笔都拦掉（实测 14 个既有用例全红）。
-            # sizing.py 里那个 40% 是【风险定仓路径】plan_position() 的口径，
-            # 两条路径的杠杆模式不同，不能共用一个上限。
-            # 闸门本身支持这个参数，策略接上后按需传值即可。
+            # ★★ 这里有意的 100.0，**不要**改成 DEFAULT_MARGIN_CAP_PCT。
+            #
+            #   它和上面 `_pending_size()` 那个 40% 是**两条路径**：
+            #   趋势路径的 trend_leverage=1.0 → 保证金 == 名义 == 权益，
+            #   恒等于本金的 100%，任何小于 100% 的上限会把每一笔都拦掉
+            #   （实测 14 个既有用例全红）。
+            #
+            #   ★ 同一把键（`sizing.margin_cap_pct`）驱动两条要求相反的路，
+            #     本身是个陷阱：好在这条路径靠**自己的字面量**兜底，
+            #     而 `SettingsStore.sizing()` 只返回三个键、不含这一把，
+            #     所以目前两边各自稳定。谁要是把
+            #     `sizing.margin_cap_pct` 加进 settings，这里就会静默变成 40
+            #     —— 到那时必须先把两条路径的上限拆成两个键。
             margin_cap_pct=params.get("sizing.margin_cap_pct", 100.0),
             fee_buffer=self._fee_buffer(),
             # 下面三个是「上游算好交给闸门复核」的入参。

@@ -69,6 +69,42 @@ DEFAULT_MAINTENANCE_MARGIN_RATE = 0.005
 #   改任意一份都会被另一份静默覆盖：配置改了、行为没变、不报错。
 DEFAULT_SAFETY_MULTIPLE = SAFETY_MULTIPLE
 
+#: `plan_position()` 的单笔保证金上限（占本金 %）。**唯一来源**。
+#:
+#: ★★ 2026-12-03（SIZE-CAP）：这个数曾经有两个值，页面说 40、引擎用 100。
+#:
+#:   配置页 `web/app.py::_sizing_view()` 构造 `SizingConfig(capital, risk_pct,
+#:   leverage)` 时**不传** margin_cap_pct，于是拿到 dataclass 默认值 40.0 →
+#:   页面上写着「单笔保证金上限 40 U」。
+#:   而引擎 `_sizing_params()` 里硬编码 `"sizing.margin_cap_pct": 100.0`
+#:   （注释还写着「配置页也不暴露它」—— 那句话本身就是错的）。
+#:
+#:   后果不是「页面显示不准」这么轻：
+#:     ① 页面承诺的 40U 从来没生效，引擎实际允许一张单吃掉**全部本金**；
+#:     ② 两边的数不一致，任何一边改动都会被另一边静默覆盖。
+#:
+#:   ★ 为什么最终定 **100**（而不是把引擎改成 40）—— 实测数据说话：
+#:
+#:     把 pending 路径改成 40% 后，12 个测试立刻变红，原因不是"挡掉了太大的单"，
+#:     而是**小本金根本开不出最小手数**：
+#:       本金 50U、杠杆 22x、价格 78000、步长 0.009 手
+#:       → 最小手数名义 702U → 保证金 31.91U = **本金的 63.8%**
+#:     任何低于 64% 的上限都会把这个账户锁死，一手都开不出来。
+#:
+#:     本金 100U、杠杆 83x 时同一个约束只有 19.3%，看似宽松 —— 但
+#:     40% 又没有普遍性：它永远是「最小手数保证金 / 本金」的函数，
+#:     而这个比值随本金、杠杆、价格一起变。
+#:
+#:   所以这里的语义是「**不额外截断**」：
+#:     真正管住"这张单开不开得出来"的是**可用保证金**（`GATE_MARGIN` 闸，
+#:     读 `availableBalance`，并且区分"过期/查不到/真的不够"三种情况）。
+#:     这一层再套一个固定百分比，只会在小账户上变成静默锁死。
+#:
+#:   ★ 要「别开太大」，正确的手在**风险预算**：`sizing.risk_pct`。
+#:     实测 20% → 15% 让三引线手数 0.119 → 0.099（风险 20U → 15U）。
+#:     用保证金上限去管大小会连带把最小手数一起掐掉。
+DEFAULT_MARGIN_CAP_PCT = 100.0
+
 #: 手数兜底：**每 100U 本金**对应的最小挂单手数（BTC）。
 #:
 #: ★ 用户 2026-11-26 口径（两轮，取最终版）：
@@ -167,7 +203,7 @@ class SizingConfig:
     capital: float = 100.0          # 账户本金 U
     risk_pct: float = 5.0           # 每笔风险占本金 %
     leverage: float = 22.0          # 交易所杠杆
-    margin_cap_pct: float = 40.0    # 单笔保证金占本金上限 %
+    margin_cap_pct: float = DEFAULT_MARGIN_CAP_PCT  # 单笔保证金占本金上限 %
     maintenance_margin_rate: float = DEFAULT_MAINTENANCE_MARGIN_RATE
     safety_multiple: float = DEFAULT_SAFETY_MULTIPLE
 

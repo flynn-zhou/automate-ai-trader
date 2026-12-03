@@ -31,7 +31,12 @@ def test_derive_defaults_match_documented_values():
     assert d.risk_per_trade == 5.0
     assert abs(d.liq_distance_pct - 4.045) < 1e-3
     assert abs(d.max_stop_distance_pct - 1.618) < 1e-3
-    assert d.margin_cap_amount == 40.0
+    # ★★ 2026-12-03（SIZE-CAP）：40.0 → 100.0。完整推导见
+    #   `test_sizing_display.py::test_derive_numbers_match_documented_formula`：
+    #   40% 上限与「最小手数兜底」在 22x 下数学互斥（兜底手数就要占本金
+    #   63.8%，且该比值与本金大小无关），所以这一项的语义是「不额外截断」，
+    #   真正管住能不能开的是可用保证金闸。要「别开太大」请动 risk_pct。
+    assert d.margin_cap_amount == 100.0
     assert d.lives == 20
 
 

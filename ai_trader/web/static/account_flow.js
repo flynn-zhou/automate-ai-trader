@@ -22,15 +22,29 @@
 
   /* 8 条通道的**固定清单**。顺序即塔的层序。
    * match 用「包含匹配」：形态名可能出现在 signal 或 reason 里。 */
+  /* ★★ 这 8 条就是**生产中真实存在的 8 个 strategy kind**，不多不少。
+   *
+   *   上一版第 8 条写的是「镜像（三个反向）」—— 那是我凭空造的：
+   *   镜像版就是「上涨三引线 / 上涨逆向倒V / 上涨中继EMA」本身，
+   *   它们已经是独立通道了。多出来那一条**永远命中 0 条**，
+   *   于是塔上平白多一格「空转」，看起来像有个策略死了。
+   *
+   *   另外上一版把 EMA 写成一条 `match:"EMA"`，会把上涨/下跌两条
+   *   混成一格 —— 而它们的期望值差得很远（基准 +0.010R / 镜像 −0.121R），
+   *   混在一起看就把问题掩盖了。必须分开。
+   *
+   *   匹配串注意：「区间突破失败·反包延续」含「反包延续」，
+   *   「15m反包K」含「反包K」，两者互不含对方的串，不会串味。
+   */
   var CHANNELS = [
-    { key: "engulf", name: "15m反包K", match: "反包K" },
-    { key: "fbk", name: "区间反包延续", match: "反包延续" },
-    { key: "tri_up", name: "上涨三引线", match: "上涨三引线" },
     { key: "tri_dn", name: "下跌三引线", match: "下跌三引线" },
-    { key: "v_up", name: "上涨逆向倒V", match: "上涨逆向倒V" },
+    { key: "tri_up", name: "上涨三引线", match: "上涨三引线" },
     { key: "v_dn", name: "下跌逆向倒V", match: "下跌逆向倒V" },
-    { key: "ema", name: "EMA 拒绝", match: "EMA" },
-    { key: "mirror", name: "镜像（三个反向）", match: "镜像" }
+    { key: "v_up", name: "上涨逆向倒V", match: "上涨逆向倒V" },
+    { key: "ema_dn", name: "下跌中继EMA", match: "下跌中继EMA" },
+    { key: "ema_up", name: "上涨中继EMA", match: "上涨中继EMA" },
+    { key: "engulf", name: "15m反包K", match: "反包K" },
+    { key: "fbk", name: "区间反包延续", match: "反包延续" }
   ];
 
   function $(id) { return document.getElementById(id); }

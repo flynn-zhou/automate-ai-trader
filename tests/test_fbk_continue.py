@@ -23,8 +23,13 @@ from ai_trader.trading import thesis as T         # noqa: E402
 
 M15 = 900_000
 H1 = 3_600_000
-CUR = 1_700_000_100_000          # 任意 15m ts
-RANGE_TS = CUR - H1              # 刚收盘的那根 1h
+# ★ 必须**整点对齐**：生产库里 `range_evolution.ts` 全是整点。
+#   以前这里用一个 :15 的 ts 当 `CUR`（`1_700_000_100_000`），
+#   于是 `RANGE_TS` 也是 :15 —— 那在生产里**不存在**。
+#   这个不真实的 fixture 恰好掩盖了 2026-12-03 那个 bug：
+#   真实生产里 `cur15 − 1h` 四次里只有一次是整点，其余全部查不到行。
+CUR = 1_699_999_200_000          # 整点对齐的 15m ts
+RANGE_TS = CUR - H1              # 刚收盘的那根 1h（也是整点）
 
 
 def _mkdb(tmp_path, tag="反包", direction="UP", close=100.0,
@@ -169,3 +174,41 @@ def test_环境变量开关():
     assert F.allowed_from({"AI_FBK_SYMBOLS": "btcusdt, ethusdt"}) == \
         ("BTCUSDT", "ETHUSDT")
     assert F.allowed_from({}) == ("BTCUSDT",)
+
+
+# ---------------------------------------------------------------- 2026-12-03
+
+def test_非整点的cur15也能命中(tmp_path):
+    """★ 这个 bug 的形状：`cur15 − 1h` 落在 :15/:30/:45 时查不到整点行。
+
+    生产里 15m ts 有 3/4 的机会不是整点，旧代码在那些轮次一律
+    `no_tag` 返回 —— 于是「有反包事件」和「没反包事件」在观测上同形。
+    """
+    kbar, rng = _mkdb(tmp_path)
+    src = F.FbkSource(kbar_db=kbar, range_db=rng, symbol="BTCUSDT")
+    # 把 15m 收盘价放在非整点的那根上，模拟真实场景
+    off = CUR + M15
+    kbar2, rng2 = _mkdb(tmp_path, bar_ts=off)
+    src2 = F.FbkSource(kbar_db=kbar2, range_db=rng2, symbol="BTCUSDT")
+    plans, stats = src2.plans(None, cur15=off)
+    assert plans, ("cur15 落在 :15 时也必须能查到那一小时的区间行；"
+                   "stats=%r" % (stats,))
+    assert stats.get("反包tag:ok") == 1
+
+
+def test_同一行区间身份稳定(tmp_path):
+    """同一行区间在之后每根 15m 上都产出**同一个** bar_ts。
+
+    这是「向下取整」不会变成重复下单的前提：
+    thesis_id 由 bar_ts 决定，一样就只会落一条。
+    """
+    kbar, rng = _mkdb(tmp_path, bar_ts=CUR + M15)
+    a = F.FbkSource(kbar_db=kbar, range_db=rng, symbol="BTCUSDT")
+    pl1, _ = a.plans(None, cur15=CUR + M15)
+    kbar2, rng2 = _mkdb(tmp_path, bar_ts=CUR + 2 * M15)
+    b = F.FbkSource(kbar_db=kbar2, range_db=rng2, symbol="BTCUSDT")
+    pl2, _ = b.plans(None, cur15=CUR + 2 * M15)
+    assert pl1 and pl2
+    assert pl1[0].bar_ts == pl2[0].bar_ts == CUR, (
+        "bar_ts 必须是「区间已知的第一根 15m」，不是 cur15 —— "
+        "否则同一行区间会被不同 15m 各下一单")

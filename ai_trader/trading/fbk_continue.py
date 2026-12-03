@@ -192,10 +192,31 @@ class FbkSource:
             stats["反包tag:品种不在白名单"] = 1
             return [], stats
 
-        tag, direction = self._tag_at(cur15 - H1_MS)
+        # ★★★ 2026-12-03：查区间行必须**向下取整到整点**。
+        #
+        #   原来写的是 `self._tag_at(cur15 - H1_MS)` —— 精确相等匹配。
+        #   而 `range_evolution.ts` 全是**整点**，`cur15` 是 15m 的 ts
+        #   （:00/:15/:30/:45）。于是只有 `cur15` 恰好落在 :00 时
+        #   `cur15 - 1h` 才是整点，**四次机会里只有一次能命中**。
+        #
+        #   更糟的是这是一次性的：每小时只有那一根 15m 有资格触发，
+        #   而区间引擎写那一行是在 T+1h **之后**（`created_at` 实测
+        #   可能晚几十秒）。撞上就没第二次机会 —— 生产实测
+        #   `反包tag:no_tag=1` 每轮都是，48 次反包 tag 零产出。
+        #
+        #   ★ 为什么向下取整是安全的（不会重复下单）：
+        #     计划的 `bar_ts` / 身份用的是 `canonical_ts = tag_ts + 1h`
+        #     （那一行区间「已知」的第一根 15m），**不是 cur15**。
+        #     于是同一行区间在它之后的每根 15m 上产出的计划
+        #     **thesis_id 完全一样**，引擎按 id 去重 → 只落一条。
+        #     `claim_ts` 仍必须是 cur15（引擎的 claim 闸，
+        #     `engine.py:4722` 要求 `claim_ts == cur15`）。
+        tag_ts = ((cur15 - H1_MS) // H1_MS) * H1_MS
+        tag, direction = self._tag_at(tag_ts)
         if tag != TAG:
             stats["反包tag:no_tag"] = 1
             return [], stats
+        canonical_ts = tag_ts + H1_MS
         # ★ 大小写必须归一：`range_evolution.direction` 存的是 "UP"/"DOWN"
         #   大写，而 `thesis.UP/DOWN` 是小写 "up"/"down"。不归一会走进
         #   「方向不明」分支 —— 只是永远不出计划，不报错。
@@ -232,14 +253,17 @@ class FbkSource:
             direction=d,
             order_type=T.ORDER_STOP,
             bar_index=0,
-            bar_ts=cur15,
+            # ★ 用「区间已知的第一根 15m」，不用 cur15：
+            #   同一行区间在之后每根 15m 上都产出**同一个** bar_ts，
+            #   于是 thesis_id 稳定 → 引擎去重 → 不会一根一根重复下单。
+            bar_ts=canonical_ts,
             order_price=order_price,
             stop_price=stop_price,
             target_price=target_price,
             bar_space="15m",
             evidence={
                 "tag": TAG,
-                "range_ts": cur15 - H1_MS,
+                "range_ts": tag_ts,
                 "tag_direction": direction,
                 "entry_close": close,
                 "risk_frac": RISK_FRAC,

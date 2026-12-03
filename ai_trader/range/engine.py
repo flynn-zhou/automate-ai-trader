@@ -117,9 +117,28 @@ def load_1h(verbose=True, csv_path=None):
 
 LAST = {}      # build() 产物缓存：events / states / cands
 
-def build(bars, soft_overrides=None):
+def build(bars, soft_overrides=None, follow=False):
     """soft_overrides: {区间号family: 人工设定的软边界}；下跌区间软上沿不得越过 R，上涨区间镜像。
-    注意：全仓库当前无任何调用点传入非空值（见 docs 规范 v10 §9.1）。"""
+    注意：全仓库当前无任何调用点传入非空值（见 docs 规范 v10 §9.1）。
+
+    follow: **区间跟随模式**（2026-12-04 用户口径），默认 False = v11 基线。
+    ------------------------------------------------------------------
+    为什么要有这个开关，而不是直接改行为：
+
+    `tests/test_range_v11_fidelity.py` 用金标准库锁死四线
+    （soft_up/soft_dn/hard_up/hard_dn/key）必须**逐根复现老项目
+    automate-k-trader 在生产上实际跑出来的 1439 根状态**。那是迁移保真
+    契约，不是可以随手更新的快照。
+
+    R1（上沿跟随反弹腿）会改 `soft`；B1（阴跌也能产生突破事件）会改切段
+    时点，从而改这四线。两者都会让金标准不一致 —— 实测 3265 处。所以：
+
+      follow=False（默认）→ v11 基线，金标准继续有效，回归照旧能抓
+      follow=True        → 跟随模式，另有一组测试覆盖
+
+    这样「老契约」和「新行为」各有各的锁，不会出现「为了上新行为把保真
+    测试删掉」这种把门禁当负担的处理。
+    """
     family = 0
     segment = 0
     seg_serial = 0
@@ -142,20 +161,26 @@ def build(bars, soft_overrides=None):
     trend_virgin = False   # 顺向边界是否处于新鲜期（规范 v11 §11.1）
     rr_ext = None          # 反弹(回调)极值（§11.2 回落三根）
     rr_guard = None        # 含极值往前数第三根的对侧极值（回落/回升判据）
+    # ---- R1/B1（2026-12-04 用户口径：「区间跟随，新鲜行情还在走」） ----
+    # leg_hi   本段「反弹腿」高点：自最近一次下沿确认以来的最高 high（UP 方向镜像为 leg_lo）
+    # leg_done 自上一次突破以来是否**出现过一次反弹腿确认**（下沿确认 / 下沿定格）
+    leg_hi = None
+    leg_done = False
     events, states = [], []
 
     def snapshot():
         """保存可回滚的全部区间状态（规范 v11 §3 反包退回用）"""
         return (family, segment, seg_serial, direction, hard, soft, trend, key,
                 settled, reb_hi, forming, cand, len(events), len(states), trend_virgin,
-                rr_ext, rr_guard)
+                rr_ext, rr_guard, leg_hi, leg_done)
 
     def restore(sn):
         nonlocal family, segment, seg_serial, direction, hard, soft, trend, key
         nonlocal settled, reb_hi, forming, cand, trend_virgin, rr_ext, rr_guard
+        nonlocal leg_hi, leg_done
         (family, segment, seg_serial, direction, hard, soft, trend, key,
          settled, reb_hi, forming, cand, ne, ns, trend_virgin,
-         rr_ext, rr_guard) = sn
+         rr_ext, rr_guard, leg_hi, leg_done) = sn
         del events[ne:]
         # 规范 §3「反包 => 退回上一区间，按 P0 那根不产生任何新区间处理」：
         #   「不产生新区间」≠「这几根没有状态」。P0 及成形窗口内的每根都是真实 K 线，
@@ -228,7 +253,7 @@ def build(bars, soft_overrides=None):
                     trend = hi; key = hi; cand = None
                     family += 1; segment = 1; seg_serial += 1
                     settled = False; reb_hi = hi
-                    scand = None; dwell = 0; close_ext = None; ext_run = 0; roll_cnt = 0; prev_close = None; pend = {"p0o": o, "n": 0, "R": None, "S": None, "snap": None}
+                    scand = None; dwell = 0; close_ext = None; ext_run = 0; roll_cnt = 0; prev_close = None; pend = {"p0o": o, "n": 0, "R": None, "S": None, "snap": None}; leg_hi = None; leg_done = False
                     events.append((ts8(ts), "birth", c, family, segment, "prev_hi", run_hi, None))
                     states.append((ts, None, None, seg_serial, direction, None, None, key, "birth", family, segment)); continue
                 if c < run_lo:
@@ -236,7 +261,7 @@ def build(bars, soft_overrides=None):
                     trend = lo; key = lo; cand = None
                     family += 1; segment = 1; seg_serial += 1
                     settled = False; reb_hi = None
-                    scand = None; dwell = 0; close_ext = None; ext_run = 0; roll_cnt = 0; prev_close = None; pend = {"p0o": o, "n": 0, "R": None, "S": None, "snap": None}
+                    scand = None; dwell = 0; close_ext = None; ext_run = 0; roll_cnt = 0; prev_close = None; pend = {"p0o": o, "n": 0, "R": None, "S": None, "snap": None}; leg_hi = None; leg_done = False
                     events.append((ts8(ts), "birth", c, family, segment, "prev_lo", run_lo, None))
                     states.append((ts, None, None, seg_serial, direction, None, None, key, "birth", family, segment)); continue
             run_lo = lo if run_lo is None else min(run_lo, lo)
@@ -350,23 +375,38 @@ def build(bars, soft_overrides=None):
                             events.append((ts8(ts), "R滚动", cand_r, family, segment, "拾取根", cand_r, marg))
 
         # M1 [D1] 顺向突破 + 停留门槛：停留不足 REST_BARS 根的同向新低只延长本段，不切段
+        #
+        # B1（2026-12-04，用户口径）：「区间宽度跟时间没关系……我现在看到的问题是
+        # 区间一直向下突破，上沿没动」。实测 12-03 从 61139 跌到 50818 的
+        # **10000 点阴跌，一条「向下突破」事件都没产生** —— 因为连续创新低时
+        # `dwell` 恒为 0，永远过不了 `prior_dwell > REST_BARS`。没有突破事件
+        # 就没有开仓窗口，倒V/EMA 被 outside_window 挡了 59571 次。
+        #
+        # 改法：停留门槛**或**「这一段下跌里出现过一次反弹腿确认」（`leg_done`）。
+        # 语义是「跌了一段 → 反弹被确认 → 再创新低」= 一次真正的向下突破；
+        # 而连续阴跌中间没有反弹，仍然只算一次，不刷屏。
+        # `REST_BARS` 本身不动（用户 2026-11 定的 1）。
         if not forming and settled:
-            if direction == "DOWN" and key_prev is not None and c < key_prev and prior_dwell > REST_BARS:
+            if (direction == "DOWN" and key_prev is not None and c < key_prev
+                    and (prior_dwell > REST_BARS or (follow and leg_done))):
                 snap0 = snapshot()
                 marg = (key_prev - c) / key_prev * 100
                 segment += 1; seg_serial += 1
                 events.append((ts8(ts), "向下突破", c, family, segment, "K", key_prev, marg))
                 hard = soft = None; forming = True; cand = None; settled = False
                 trend = lo; key = lo; reb_hi = None
+                leg_hi = None; leg_done = False
                 scand = None; dwell = 0; close_ext = None; ext_run = 0; roll_cnt = 0; prev_close = None; pend = {"p0o": o, "n": 0, "R": None, "S": None, "snap": snap0}
                 states.append((ts, None, None, seg_serial, "DOWN", None, None, key, "突破", family, segment)); continue
-            if direction == "UP" and key_prev is not None and c > key_prev and prior_dwell > REST_BARS:
+            if (direction == "UP" and key_prev is not None and c > key_prev
+                    and (prior_dwell > REST_BARS or (follow and leg_done))):
                 snap0 = snapshot()
                 marg = (c - key_prev) / key_prev * 100
                 segment += 1; seg_serial += 1
                 events.append((ts8(ts), "向上突破", c, family, segment, "K", key_prev, marg))
                 hard = soft = None; forming = True; cand = None; settled = False
                 trend = hi; key = hi; reb_hi = hi
+                leg_hi = None; leg_done = False
                 scand = None; dwell = 0; close_ext = None; ext_run = 0; roll_cnt = 0; prev_close = None; pend = {"p0o": o, "n": 0, "R": None, "S": None, "snap": snap0}
                 states.append((ts, None, None, seg_serial, "UP", None, None, key, "突破", family, segment)); continue
 
@@ -386,6 +426,7 @@ def build(bars, soft_overrides=None):
             key = hi if rev == "UP" else lo
             settled = False
             reb_hi = hi if rev == "UP" else lo
+            leg_hi = None; leg_done = False
             scand = None; dwell = 0; close_ext = None; ext_run = 0; roll_cnt = 0; prev_close = None; pend = {"p0o": o, "n": 0, "R": None, "S": None, "snap": snap0}
             events.append((ts8(ts), "向上反转" if rev == "UP" else "向下反转", c, family, segment, "R", R_before, marg))
             states.append((ts, None, None, seg_serial, rev, None, None, key, "反转", family, segment)); continue
@@ -451,6 +492,44 @@ def build(bars, soft_overrides=None):
             for _d in reversed(cands):
                 if _d["status"] == "pending" and _d["kind"] in ("软上沿候选", "软下沿候选"):
                     _d.update(status="confirmed", confirm_ts=ts, confirm_close=c, applied=soft); break
+
+        # ===== R1 区间跟随（2026-12-04，用户口径）=====
+        # 用户的观察：「区间一直向下突破，上沿没动，导致区间这么高，如何突破呢？
+        #              区间上沿至少要移动到 55000 左右」
+        #
+        # 旧行为：下跌段里 `soft` 只会被 `advance_soft` 的 `max()` 往上推
+        #        （engine.py:203「软上沿只升不降」），上沿从头到尾钉在段首高点。
+        #        实测 12-03 全天下跌 7767 点，soft_up 从 16:00 起一直 59180.5。
+        #
+        # 新行为：**软上沿 = 本段最近一条反弹腿的高点**。
+        #        腿的边界就是「下沿确认 / 下沿定格」——它代表「下跌告一段落、
+        #        反弹被确认」，那一刻之后的最高 high 才是当前这个箱子的上沿。
+        #        所以上沿会随着每一段下跌**阶梯下移**，也在反弹继续时跟着抬，
+        #        但始终被硬边界（反转防线）钳住。
+        #
+        # 真实数据回放（12-03）：59180.5 → 56445.7 → 54000 → 55029.4，
+        # 下沿 51413.1，箱高从 7767 点降到 3616 点。纯结构判据，
+        # 不含时间、不含宽度百分比 —— 用户明确说过「10 天一个区间行不行？当然行」。
+        _is_dn = (direction == "DOWN")
+        _leg_next = (note in ("下沿确认", "下沿定格")) if _is_dn else (note in ("上沿确认", "上沿定格"))
+        _prev_leg = leg_hi
+        if _is_dn:
+            leg_hi = hi if (_leg_next or leg_hi is None) else max(leg_hi, hi)
+            _leg_v = leg_hi
+            if hard is not None and _leg_v is not None:
+                _leg_v = min(_leg_v, hard)          # 上沿不许穿过反转防线
+        else:
+            leg_hi = lo if (_leg_next or leg_hi is None) else min(leg_hi, lo)
+            _leg_v = leg_hi
+            if hard is not None and _leg_v is not None:
+                _leg_v = max(_leg_v, hard)
+        if follow and _leg_v is not None and _leg_v != soft:
+            events.append((ts8(ts), "软边界跟随", _leg_v, family, segment,
+                           ("leg_hi" if _is_dn else "leg_lo"), _prev_leg, None))
+            soft = _leg_v
+        if _leg_next:
+            leg_done = True                          # B1 用：这一段下跌里出现过反弹腿
+
         if family in soft_overrides:
             v = soft_overrides[family]
             soft = min(v, hard) if (direction == "DOWN" and hard) else (max(v, hard) if hard else v)

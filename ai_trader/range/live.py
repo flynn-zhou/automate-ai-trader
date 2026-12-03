@@ -251,6 +251,21 @@ def load_series(range_db, market_store, symbol: str):
     return closed, forming
 
 
+def follow_enabled() -> bool:
+    """区间跟随开关（2026-12-04，用户口径「区间跟随，新鲜行情还在走」）。
+
+    默认**开**。`RANGE_FOLLOW=0` 可回退到 v11 基线行为 —— 金标准测试跑的
+    就是基线，所以回退路径永远有测试守着。
+
+    为什么做成开关而不是直接改行为：`engine.build` 的 v11 四线
+    （soft_up/soft_dn/hard_up/hard_dn/key）被金标准库逐根锁死，那是
+    迁移保真契约；跟随模式会改这四线。两个行为各有各的锁，才不会出现
+    「为了上新行为把保真测试删掉」。
+    """
+    return os.environ.get("RANGE_FOLLOW", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
 def compute(range_db, market_store, symbol: str, forming=None):
     """算一次：返回 (已收盘 states 行, events 行, 未完成桶的附加状态)。
 
@@ -268,7 +283,8 @@ def compute(range_db, market_store, symbol: str, forming=None):
                     len(closed), MIN_BARS)
         return [], [], None
 
-    events, states = build(closed)
+    _follow = follow_enabled()
+    events, states = build(closed, follow=_follow)
     st_rows = rows_from_states(states, ts8_of)
     ev_rows = rows_from_events(events, ts8_of)
 
@@ -277,7 +293,9 @@ def compute(range_db, market_store, symbol: str, forming=None):
         # 未完成桶：接在已收盘序列后面再算一次，取最后一行。
         # 这不是猜 —— build 是纯函数，喂什么算什么；只是这一行要到收盘才定稿，
         # 所以只给页面看，不写库。
-        _ev2, st2 = build(closed + [forming])
+        # ★ 必须和上面同一口径（同 follow），否则「末根预览」和「收盘后落库」
+        #   会算出两个不同的上沿，页面在整点会跳一下。
+        _ev2, st2 = build(closed + [forming], follow=_follow)
         if st2:
             last = rows_from_states(st2, ts8_of)[-1]
             tail = {

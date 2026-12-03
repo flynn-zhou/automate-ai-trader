@@ -1527,6 +1527,45 @@ MUTATIONS = [
         "这正是「沉默的失效」最危险的一种：它给出的是保守结论，没人会去查",
         "tests/test_bt_zero_placebo.py",
     ),
+    # ------------------------------------------------------------------
+    # 2026-12-03：仓库消失的硬停判据（「每结束一单就硬停一次」事故）
+    #
+    # 三条各钉一个方向。事故本身是**自指**：判据要求一笔成交去解释
+    # 我们刚刚亲手关掉、亲手记完账的平仓，而记账把归因的时间界推到了
+    # 那笔成交自己身上 → 永远 unknown → 永远硬停。
+    # 所以这三条里前两条守「保护不许松」，第三条守「别把已解释的当未知」。
+    # ------------------------------------------------------------------
+    (
+        "仓库消失_价未知也不再硬停",
+        "ai_trader/trading/engine.py",
+        "                _unpriced.append(\"%s %s qty=%.8f\"\n"
+        "                                 % (_which, _slot[\"side\"],\n"
+        "                                    float(_slot[\"qty\"] or 0.0)))\n",
+        "                pass\n",
+        "价未知（只能按入场价占位、盈亏记 0）也不再硬停 → 系统拿一笔"
+        "编出来的盈亏当真实权益继续算仓位，保护的正是这种「说不清怎么消失」",
+        "tests/test_position_disappeared_halt.py",
+    ),
+    (
+        "仓库消失_我们自己的单漏账也不硬停",
+        "ai_trader/trading/engine.py",
+        "                elif _priced_ours:\n",
+        "                elif False:\n",
+        "「平仓成交里有我们自己的单」被放行 → 我们漏了成交回报却继续交易，"
+        "整条对账链路唯一敢说「我们的敞口在哪」的机会被跳过",
+        "tests/test_position_disappeared_halt.py",
+    ),
+    (
+        "仓库消失_价已还原仍判成未知",
+        "ai_trader/trading/engine.py",
+        "                    (_priced_ours if _mine else _priced_manual).append(\n",
+        "                    (_priced_ours if _mine else _unpriced).append(\n",
+        "★ 这条复现 2026-12-03 事故本身：价已按真实成交还原的仓位也被算进"
+        "「价未知」→ 每次仓位结束都硬停一次。"
+        "生产实测同一秒里 trades.close_reason 写「已按成交流水还原」、"
+        "risk_events 写「无法归因」—— 同一件事两种结局",
+        "tests/test_position_disappeared_halt.py",
+    ),
 ]
 
 

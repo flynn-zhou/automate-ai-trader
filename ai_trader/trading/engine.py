@@ -2697,6 +2697,11 @@ class DecisionEngine:
             #     地板单 AI-SLP-<entry_ts>（策略仓）
             #     接管仓 AI-SL-<entry_ts>（人工仓）
             #   查得到就用真价 + 真手续费；查不到才退回占位，并留风险事件。
+            # ★ HALT-1（2026-12-03 生产事故）：逐槽记录**结局**，
+            #   硬停判据改成用它 —— 不再用本节末尾那个必然非零的旧差额。
+            _unpriced = []        # 只能按入场价占位（价未知）→ 说不清怎么消失 → 硬停
+            _priced_ours = []     # 由我们自己的地板单/保护单成交 → 漏了回报 → 硬停
+            _priced_manual = []   # 由系统外成交（手单）平掉 → 已完成对账 → 不硬停
             for _which in ("pos", "adopted"):
                 _slot = getattr(self, "adopted_pos" if _which == "adopted" else "pos")
                 if not _slot:
@@ -2730,6 +2735,15 @@ class DecisionEngine:
                         paper=int(_slot.get("paper") or 0),
                         strategy=getattr(self.tcfg, "strategy", ""),
                         mfe_override=_mfe, mae_override=_mae)
+                    # ★ HALT-1：这一槽**已经按真实成交价关账**了 —— 先把结局记下来。
+                    #   硬停判据不再去问「这笔消失是谁造成的」：问不出来，而且
+                    #   上面那句 `_settle_close` 刚把 exit_ts 写成这笔成交的时刻，
+                    #   归因的时间界因此被推到它自己身上（见本节末尾的长注释）。
+                    _mine = (str(_src).startswith("策略仓地板单")
+                             or str(_src).startswith("接管仓保护单"))
+                    (_priced_ours if _mine else _priced_manual).append(
+                        "%s %s @ %.2f（%s）"
+                        % (_which, _slot["side"], float(_xp), _src))
                     if _which == "adopted":
                         self.adopted_pos = None
                     else:
@@ -2745,6 +2759,11 @@ class DecisionEngine:
                     "position_closed_unpriced",
                     "%s: 交易所已无此仓，查不到我方平仓单的成交价 → 按入场价占位记账"
                     % _which)
+                # ★ HALT-1：价未知 = 我们**确实**不知道仓位是怎么没的 →
+                #   这一槽单独构成硬停理由（保护没有变松）。
+                _unpriced.append("%s %s qty=%.8f"
+                                 % (_which, _slot["side"],
+                                    float(_slot["qty"] or 0.0)))
                 # ★ BOOK-1：多腿槽必须逐腿关，否则第二腿的行永远开着，
                 #   重启后 `_restore_open_positions` 会把它当成还有仓位 →
                 #   「库里有仓、交易所没有」的幽灵仓，随后又是一次接管。
@@ -2787,29 +2806,47 @@ class DecisionEngine:
             #     已完成对账，不硬停；解释不了或依据不足 → 硬停。
             #     这与 §13.2 的既有约定一致，也正好是 #42 该走的结论
             #     （它那笔是用户手挂的止损单成交，属于已知原因）。
+            #
+            # ★★★ HALT-1（2026-12-03 生产事故）：上面那段判据的**自变量是错的**。
+            #
+            #   它拿 `db_qty` 算差额，而 `db_qty` 是本方法**开头**（循环之前）
+            #   累加出来的局部变量 —— 上面那个循环把两个槽都关掉之后，
+            #   它一次都没有被更新过。于是这里问的是：
+            #
+            #       「交易所是 0、我们（旧账）有仓，这个差额是谁平掉的？」
+            #
+            #   也就是**要求一笔成交去解释我们刚刚在上面亲手关掉、亲手记完账
+            #   的那笔平仓**。而 `_settle_close` 会把 `exit_ts` 写成那笔平仓成交
+            #   的时刻，`last_booked_fill_ts()` 又取 `MAX(exit_ts)` →
+            #   归因的时间界恰好被推到那笔成交**自己**身上；
+            #   `fills_explaining_delta` 的判据是 `ts <= 界就跳过` →
+            #   那笔成交不合格 → 凑不出差额 → `prov=unknown` → **硬停**。
+            #
+            #   实测（2026-12-03，当天三次硬停全部命中，不是巧合）：
+            #     09:26:58 硬停  floor=09:26:41  该仓平仓成交=09:26:41  逐秒相等
+            #     09:42:04 硬停  floor=09:37:36  该仓平仓成交=09:37:36  逐秒相等
+            #   而同一秒里 `trades.close_reason` 写的是
+            #     「交易所已无此仓（交易所成交流水 1 笔）」= 价已还原、已解释，
+            #   `risk_events` 却同时写 `position_disappeared_unexplained` ——
+            #   **同一件事被记成「已解释」和「无法归因」**。
+            #
+            #   自指的根源：那个循环在交易所空仓时**无条件关掉所有槽**，
+            #   所以循环之后本地仓位按定义就是 0，再用旧差额去触发
+            #   「必须有解释」的保护，必然每次都触发。
+            #
+            #   所以判据改成**逐槽结局**（循环里已经在记）：
+            #     · 只能按入场价占位（价未知）→ 确实不知道仓怎么没的 → 硬停
+            #     · 由我们自己的地板单/保护单成交 → 我们漏了回报     → 硬停
+            #     · 由系统外成交（手单）平掉   → 已完成对账          → 不硬停
+            #   保护没有变松：真的说不清怎么消失的仍然硬停，
+            #   只是不再因为自己的记账把界推过去而自指硬停。
             if self.guard is not None:
-                _why = ("实盘对账：仓库在交易所侧消失（本地曾有仓，"
-                        "交易所已空），已按交易所为准关账并尽力还原平仓价")
-                try:
-                    _delta8 = float(ex_qty) - float(db_qty)
-                    _prov8, _used8 = await self._classify_position_delta(_delta8)
-                except Exception:
-                    _prov8, _used8 = PROV_UNKNOWN, []
-                if _prov8 == PROV_MANUAL:
-                    _detail8 = ("仓库消失由 %d 笔系统外成交解释（%s），"
-                                "已按 §13.2 记接管类事件、不硬停"
-                                % (len(_used8),
-                                   _fmt_ms(_used8[-1]["ts"]) if _used8 else "?"))
-                    logger.warning("[对账] %s", _detail8)
-                    try:
-                        self.db.log_risk("manual_position_adopted", _detail8)
-                        self.guard.manual_position_adopted(_detail8)
-                    except Exception:
-                        logger.error("仓位消失事件的记录通道失败（账已修正，继续）",
-                                     exc_info=True)
-                else:
-                    logger.error("[对账] 仓库消失但来源无法归因（prov=%s），硬停",
-                                 _prov8)
+                if _unpriced:
+                    _why = ("实盘对账：仓库在交易所侧消失，且 %d 个仓位查不到平仓"
+                            "成交价（只能按入场价占位记账）：%s"
+                            % (len(_unpriced), "；".join(_unpriced)))
+                    logger.error("[对账] 仓库消失且价未知（%d 个槽），硬停：%s",
+                                 len(_unpriced), _why)
                     try:
                         self.db.log_risk("position_disappeared_unexplained",
                                          _why[:300])
@@ -2820,6 +2857,35 @@ class DecisionEngine:
                     except Exception:
                         logger.error("仓位消失的告警通道失败（继续）",
                                      exc_info=True)
+                elif _priced_ours:
+                    _why = ("实盘对账：仓库在交易所侧消失，平仓成交里有**我们自己**"
+                            "的单（漏了成交回报）：%s" % "；".join(_priced_ours))
+                    logger.critical("[对账] %s", _why)
+                    try:
+                        self.db.log_risk("position_closed_by_our_stop",
+                                         _why[:300])
+                    except Exception:
+                        pass
+                    try:
+                        self.guard.position_mismatch(_why)
+                    except Exception:
+                        logger.error("仓位消失的告警通道失败（继续）",
+                                     exc_info=True)
+                elif _priced_manual:
+                    _detail8 = ("仓库消失由 %d 个槽的系统外成交解释（%s），"
+                                "已按真实成交价关账、按 §13.2 记事件、不硬停"
+                                % (len(_priced_manual),
+                                   "；".join(_priced_manual)))
+                    logger.warning("[对账] %s", _detail8)
+                    try:
+                        self.db.log_risk("manual_position_adopted", _detail8)
+                        self.guard.manual_position_adopted(_detail8)
+                    except Exception:
+                        logger.error("仓位消失事件的记录通道失败（账已修正，继续）",
+                                     exc_info=True)
+                else:
+                    # 没有槽可关（理论上到不了：上面已判过 ex_qty==0 且 db_qty!=0）
+                    logger.info("[对账] 仓位消失：没有待关的槽，无需处置")
             return
         else:
             # 交易所有仓、而我们记的不一致。**先判这笔差额是谁造成的，

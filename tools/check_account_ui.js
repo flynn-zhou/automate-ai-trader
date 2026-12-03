@@ -287,10 +287,77 @@ ok(/txtPlate\(ctx,\s*fx\(num\(p\.entry/.test(js), "entry→mark 标记用了底�
      "onMove 每帧记录光标位置（stepSim 依赖它）");
 })();
 
+/* ==========================================================================
+ * 组 12 · 口径：本轮 vs 全历史（CAL-1，2026-12-04）
+ * --------------------------------------------------------------------------
+ * 用户原话：「为什么策略只有下跌三引线在管，其他都是卡在外？」
+ *
+ * 查下去三件事都出在**观测面**上，而且都不报错：
+ *   ① `stats` 来自 `detect_all`，而 `PlanSource` 的 `LOOKBACK_15M=None`
+ *      → 每轮扫**全历史**（62 天 / 6000 根 15m）。`三引线:ok=721` 是
+ *      62 天累计，**不是本轮**。
+ *   ② `scanReason` 只按「包含通道名」筛，于是 `ok`（命中）也参选，
+ *      而它是**最大**的那个 —— 塔上写「卡在 命中 721 次」，
+ *      读起来像在干活，实际一条都没落库。
+ *   ③ `本轮:` 流水键若混进拒绝原因排名，会在「本轮确实没有拒绝」时
+ *      顶替真正的闸门。
+ *
+ * 这三条都不会让任何 Python 测试变红，也不会报错 —— 只能靠这一组盯。
+ * ========================================================================== */
+console.log("\n【组 12】口径：本轮 vs 全历史不许互相冒充");
+(function () {
+  const FLOW = path.join(ROOT, "ai_trader/web/static/account_flow.js");
+  const flow = fs.readFileSync(FLOW, "utf8");
+
+  /* 判定方式同组 10/11：抠出函数体再在体内找，不在全文件搜字符串
+     （注释里也写着 `ok` / `本轮:`，全文件搜会被自己的文档骗过）。 */
+  function bodyOf2(name) {
+    const m = new RegExp("function\\s+" + name + "\\s*\\(").exec(flow);
+    if (!m) return "";
+    const start = m.index;
+    let depth = 0, seen = false;
+    for (let i = start; i < flow.length; i++) {
+      const c = flow[i];
+      if (c === "{") { depth++; seen = true; }
+      else if (c === "}") { depth--; if (seen && depth === 0) return flow.slice(start, i + 1); }
+    }
+    return flow.slice(start);
+  }
+
+  const reason = bodyOf2("scanReason");
+  ok(reason.length > 0, "能定位 scanReason 函数体");
+  ok(/NOT_A_REASON\[tail\]/.test(reason),
+     "scanReason 用白名单排除「不是拒绝原因」的键（ok / 命中）",
+     "没有这一步时，塔上会把「命中 721」写成拒绝原因");
+  ok(/indexOf\("本轮:"\)\s*===\s*0/.test(reason),
+     "scanReason 排除 本轮: 流水键（它是流水，不是闸门）");
+
+  const nm = /var\s+NOT_A_REASON\s*=\s*\{([^}]*)\}/.exec(flow);
+  ok(!!nm, "能定位 NOT_A_REASON 定义");
+  if (nm) {
+    ok(/\bok\s*:\s*1\b/.test(nm[1]),
+       "NOT_A_REASON 明确包含 ok（形态命中不是拒绝）", nm[1].trim());
+  }
+
+  /* 本轮落库必须单独取：ok 是全历史，拿它当本轮信号数会得出
+     「721 个信号被卡住」的错觉。 */
+  const radd = bodyOf2("scanRoundAdded");
+  ok(radd.length > 0, "存在 scanRoundAdded（本轮落库的唯一来源）");
+  ok(/indexOf\("本轮:"\)\s*!==\s*0/.test(radd),
+     "scanRoundAdded 只看 本轮: 键（不许读全历史）");
+  ok(/"落库"/.test(radd), "scanRoundAdded 只统计 `落库` 尾键");
+
+  /* 文案：全历史与本轮必须分开写，否则数字对了也会被读错 */
+  ok(/全历史卡在/.test(flow),
+     "空转状态文案标明「全历史卡在」（不是「本轮卡在」）");
+  ok(/本轮落库\s*=/.test(flow), "tooltip 单独给出「本轮落库」");
+  ok(/不是本轮/.test(flow), "tooltip 明确写「ok 是全历史、不是本轮」");
+})();
+
 console.log("\n" + "-".repeat(78));
 if (bad) {
   console.log("❌ " + bad + " 项不成立");
   process.exit(1);
 }
-console.log("✅ 全部成立（" + 11 + " 组）");
+console.log("✅ 全部成立（" + 12 + " 组）");
 

@@ -152,6 +152,34 @@ def _variant_name(kind: str, direction: str) -> str:
     return kind if direction == base else mirror_kind(kind)
 
 
+def variant_label(plan: Any) -> str:
+    """计划对应的**变体名**（区分基准版 / 镜像版）。
+
+    ★ 为什么要把它暴露出来（2026-12-04，CAL-1）：
+      `Plan.kind` **不带方向**，所以「下跌三引线」和「上涨三引线」的
+      `kind` 是同一个字符串。任何按 `kind` 分组的地方都会把镜像方向
+      整批并进基准方向，而且**不报错**。
+
+      ZERO-5 就这么栽过一次：`bt_zero_context` 按 `pl.kind` 分组，
+      n=448 只覆盖做多方向，统计上等于把一半样本静默丢掉。
+
+      判据只有 `_variant_name` 一处（它拿基准方向比，不是拿方向本身比
+      —— 写成 `mirror if direction == UP else kind` 会把三引线/倒V 的
+      基准版和镜像版名字对调）。这里只是给它加一层容错，**不复制判据**。
+
+    容错：`kind` 不在 `PATTERN_SPEC` 里时（例如区间反包延续
+    「区间突破失败·反包延续」）退回原样，不抛 —— 统计口径不允许
+    因为多一条策略就把整轮的计数全丢掉。
+    """
+    kind = str(getattr(plan, "kind", "") or "")
+    direction = str(getattr(plan, "direction", "") or "")
+    try:
+        return _variant_name(kind, direction)
+    except Exception:  # noqa: BLE001  不认识的 kind 退回原样
+        return kind
+
+
+
 #: ★ 每条形态属于哪个**家族** —— 失效判据的轴（用户 2026-11-17 口径）。
 #:
 #:   * ``reversal``（反转：大跌抄底做多 / 上涨摸顶做空）→ 只看止损价

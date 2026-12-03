@@ -294,6 +294,21 @@ PENDING_FILL_REASON = "挂单成交"
 #: 「部分成交」压成「成交」，`_pending_book_fill` 就会按全额落账。
 _FILLED_STATES = ("FILLED", "PARTIALLY_FILLED")
 
+#: 采集口径的中英对照（CAL-1，2026-12-04）。
+#:
+#: `_pending_harvest` 内部的计数器用英文键（代码里读得懂），
+#: 但写进 `stats` / `scan_stats` / `/api/trade/scan_stats` 时必须是中文 ——
+#: 与 `stats` 里既有的 `未启用` / `空` / `无时钟` 同一种语言。
+#: 对不上的后果是界面显示 `checked`、`clock_mismatch` 这种半截英文，
+#: 而这类键正是「本轮 vs 全历史」唯一的分辨依据，看不懂就等于没分开。
+_ROUND_CN = {
+    "checked": "检视",
+    "clock_mismatch": "时钟不匹配",
+    "invalid": "自洽不过",
+    "dup": "重复",
+    "added": "落库",
+}
+
 
 def _engulf_kind() -> str:
     """反包K 的形态名。★ 唯一来源是 `engulf.KIND_ENGULF`，不写字面量。
@@ -4968,17 +4983,49 @@ class DecisionEngine:
         from . import pending_plan as _P
         from . import pending_thesis_store as _PTS
         from . import thesis as _T
+        #: ★★ 2026-12-04（CAL-1）：**两套口径必须分开记**。
+        #:
+        #:   `stats` 来自 `detect_all`，而 `PlanSource` 的 `LOOKBACK_15M=None`
+        #:   —— 它每轮都扫**全历史**（实测 62 天 / 6000 根 15m）。于是
+        #:   `三引线:ok=721` 是 62 天累计，**不是本轮**。日志原来原样写
+        #:   「本轮 0 条新计划…三引线:ok=721」，读起来是「721 个信号被卡住」，
+        #:   而本轮可能一个都没触发 —— 这正是「拿不承载该信息的字段判事」。
+        #:
+        #:   本轮口径只能在这里算：`cur15`/`cur5` 是这里唯一的权威。
+        #:   （让 `detect_all` 自己从 `ctx.bars15[-1]` 推就是第二个来源，
+        #:     而两条路径的最后一根 K 不保证是同一根 —— 那正是本项目
+        #:     反复吃亏的「同一事实两个来源」。）
+        #:
+        #:   `_round` 的五个键就是「一个计划从产出到落库」的全部出口。
+        #:   每个 `continue` 都必须在其中留下计数：静默过滤是这个项目
+        #:   最贵的一类 bug（少了一千条没人知道，比报错难查得多）。
+        _round = {"checked": 0, "clock_mismatch": 0, "invalid": 0,
+                  "dup": 0, "added": 0}
+        #: 按**变体名**（区分基准版/镜像版）分组 —— 不能按 `pl.kind` 分：
+        #: `kind` 不带方向，上涨/下跌两条通道同名，按它分组会把镜像方向
+        #: 整批并进基准方向（ZERO-5 踩过：n=448 只覆盖做多方向）。
+        _by_label: Dict[str, Dict[str, int]] = {}
         added = 0
         for pl in (plans or ()):
+            _round["checked"] += 1
             # ★ 只收「决策时刻 = 当前这根」的计划，时钟跟着形态自己的周期
             _claim_ts = int(getattr(pl, "effective_claim_ts", 0) or 0)
             _want = cur5 if bool(getattr(pl, "claim_on_entry", False)) else cur15
             if not _want or _claim_ts != _want:
+                # ★ 原来是纯 `continue`，连一个计数器都没有 —— 谁也不知道
+                #   它吞了多少。这是「静默过滤」，必须留痕。
+                _round["clock_mismatch"] += 1
                 continue
+            _label = _P.variant_label(pl)
+            _lab = _by_label.setdefault(
+                _label, {"cand": 0, "invalid": 0, "dup": 0, "added": 0})
+            _lab["cand"] += 1
             try:
                 pl.validate()
             except Exception as e:
-                logger.warning("[挂单] 计划自洽性不过，丢弃 %s：%s", getattr(pl, "kind", ""), e)
+                _round["invalid"] += 1
+                _lab["invalid"] += 1
+                logger.warning("[挂单] 计划自洽性不过，丢弃 %s：%s", _label, e)
                 continue
             tid = self._pending_plan_key(pl)
             # ★★ P1（2026-11-25 交易域审查）：**必须**走 `to_thesis()`。
@@ -5004,11 +5051,42 @@ class DecisionEngine:
                         th, state=_T.EXPECTED, next_index=0,
                         bar_ts=int(pl.bar_ts))):
                     added += 1
+                    _round["added"] += 1
+                    _lab["added"] += 1
+                else:
+                    # `add_if_new` 返回 False = 同一个 thesis_id 已经在了。
+                    # 这不是错误，但也**不是「没有计划」** —— 必须能分开看。
+                    _round["dup"] += 1
+                    _lab["dup"] += 1
             except Exception as e:
                 logger.error("[挂单] 新计划落库失败 %s：%s",
                              tid, e, exc_info=True)
+        #: ★ 两套口径并进同一张统计表：本轮用 `本轮:` 前缀，探测器原键保持不动。
+        #:   前缀不是装饰 —— 任何读统计的人（日志、`/api/trade/scan_stats`、
+        #:   策略塔）都必须能一眼分出「本轮」和「62 天累计」，否则又会
+        #:   读成「721 个信号被卡住」。
+        try:
+            if isinstance(stats, dict):
+                # 代码里用英文键（读得懂），落库/接口用中文键（与
+                # `stats` 其它键同一种语言：`未启用` / `空` / `无时钟`）。
+                # 对不上的后果是界面显示 `checked` 这种半截英文。
+                for _k, _v in _round.items():
+                    stats["本轮:" + _ROUND_CN[_k]] = _v
+                for _lbl, _c in _by_label.items():
+                    stats["本轮:%s:候选" % _lbl] = _c["cand"]
+                    stats["本轮:%s:落库" % _lbl] = _c["added"]
+                    if _c["invalid"]:
+                        stats["本轮:%s:自洽不过" % _lbl] = _c["invalid"]
+                    if _c["dup"]:
+                        stats["本轮:%s:重复" % _lbl] = _c["dup"]
+        except Exception as e:  # noqa: BLE001  观测绝不许影响交易
+            logger.warning("[挂单] 本轮统计汇总失败（不影响交易）：%s", e)
+        _rtext = ("检视 %d｜时钟不匹配 %d｜自洽不过 %d｜重复 %d｜落库 %d"
+                  % (_round["checked"], _round["clock_mismatch"],
+                     _round["invalid"], _round["dup"], _round["added"]))
         if added:
-            logger.warning("[挂单] 采集到 %d 条新计划（bar_ts=%s）", added, cur15)
+            logger.warning("[挂单] 采集到 %d 条新计划（bar_ts=%s）。本轮：%s",
+                           added, cur15, _rtext)
         # ★★ 2026-11-28 修复：`stats` 在此之前**只在赋值那一行出现过一次**，
         #   之后全文再没被引用 —— 每道闸的拒绝原因（no_engulf / amp_too_small /
         #   regime_not_down / outside_window / ref_too_far …）100% 丢弃。
@@ -5023,7 +5101,12 @@ class DecisionEngine:
             if not added:
                 _why = ""
                 if stats:
-                    _top = sorted(stats.items(), key=lambda kv: -kv[1])[:8]
+                    # ★ 排名只排**探测器**的拒绝原因：`本轮:` 键是本轮
+                    #   的流水（0~2），混进来会在「本轮确实没拒绝」时
+                    #   冒充拒绝原因，把真正的闸挤下去。
+                    _top = sorted(((k, v) for k, v in stats.items()
+                                   if not k.startswith("本轮:")),
+                                  key=lambda kv: -kv[1])[:8]
                     _why = "；".join("%s=%d" % (k, v) for k, v in _top)
                     # ★★ 2026-12-03：「区间反包延续」的拒绝计数**永远进不了 TOP 8**。
                     #
@@ -5045,10 +5128,12 @@ class DecisionEngine:
                         _why += "｜反包源：" + "；".join(
                             "%s=%d" % (k, v) for k, v in _tagged[:6])
                 logger.warning(
-                    "[挂单] 本轮 0 条新计划（bar_ts=%s）。拒绝原因 TOP：%s",
-                    cur15, _why or "（计划源未给出任何统计）")
+                    "[挂单] 本轮 0 条新计划（bar_ts=%s）。本轮：%s｜"
+                    "探测器累计 TOP（全历史，不是本轮）：%s",
+                    cur15, _rtext, _why or "（计划源未给出任何统计）")
                 self.db.log_risk("pending_no_plan",
-                                 "bar_ts=%s %s" % (cur15, _why[:400]))
+                                 "bar_ts=%s %s｜全历史TOP %s"
+                                 % (cur15, _rtext, _why[:360]))
             elif stats:
                 # ★ 2026-12-01 修：这里原来写 `now_ms`，而 `_pending_harvest`
                 #   的签名是 `(b15, b5=None)` —— **这个作用域里根本没有 now_ms**。
@@ -5062,8 +5147,14 @@ class DecisionEngine:
                 _now_s = int(time.time() * 1000 // 1000)
                 if _now_s - int(getattr(self, "_plan_stats_ts", 0) or 0) >= 3600:
                     self._plan_stats_ts = _now_s
-                    _top = sorted(stats.items(), key=lambda kv: -kv[1])[:8]
-                    logger.info("[挂单] 本轮拒绝原因 TOP：%s",
+                    # ★ 排名只排**探测器**的拒绝原因：`本轮:` 键是本轮
+                    #   的流水（0~2），混进来会在「本轮确实没拒绝」时
+                    #   冒充拒绝原因，把真正的闸挤下去。
+                    _top = sorted(((k, v) for k, v in stats.items()
+                                   if not k.startswith("本轮:")),
+                                  key=lambda kv: -kv[1])[:8]
+                    logger.info("[挂单] 本轮：%s｜探测器累计 TOP（全历史）：%s",
+                                _rtext,
                                 "；".join("%s=%d" % (k, v) for k, v in _top))
         except Exception as e:
             logger.warning("[挂单] 记录拒绝原因失败：%s", e)
@@ -5079,7 +5170,16 @@ class DecisionEngine:
         #     绝不允许它影响交易主循环（本项目栽过太多次这种）。
         try:
             if stats and cur15:
-                self.db.log_scan_stats(int(cur15), len(added or ()), stats)
+                # ★★ 2026-12-04（CAL-1）：这里原来写 `len(added or ())`。
+                #   `added` 是 **int**，所以 `added or ()` 在 added>0 时
+                #   返回 int，`len(int)` 直接 TypeError → 被下面那个
+                #   `except` 吞成一行「写扫描统计失败」。
+                #
+                #   后果正是最坏的那种：**只有「本轮真的落了库」的轮次
+                #   写不进统计表**，于是 scan_stats 里全是 n_plans=0，
+                #   看起来永远风平浪静。观测面在有数据的时候静默失效，
+                #   比没有观测面危险得多（本项目点名要防的第一类）。
+                self.db.log_scan_stats(int(cur15), added, stats)
         except Exception as e:  # noqa: BLE001
             logger.warning("[挂单] 写扫描统计失败（不影响交易）：%s", e)
 

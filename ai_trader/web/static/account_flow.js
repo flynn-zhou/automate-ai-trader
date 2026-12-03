@@ -112,18 +112,51 @@
     return String(n);
   }
 
-  /** 从一轮扫描统计里，挑出这条通道的拒绝原因（取计数最大的那个）。 */
+  /** 从一轮扫描统计里，挑出这条通道的拒绝原因（取计数最大的那个）。
+   *
+   *  ★★ 2026-12-04（CAL-1）：这里原来只按「包含通道名」筛，于是 `ok`
+   *    （形态命中）也会参选，而它是**最大**的那个 —— 塔上就变成
+   *    「卡在 命中 721 次」，读起来像在干活，实际一条都没落库。
+   *    「命中」不是拒绝原因，必须排除。
+   *
+   *  ★ 同时排除 `本轮:` 前缀：那些是本轮流水（候选/落库/重复），
+   *    混进排名会把真正的闸挤下去。
+   */
+  var NOT_A_REASON = { ok: 1, "命中": 1 };
+
   function scanReason(round, ch) {
     if (!round || !round.stats) return null;
     var best = null, bestN = -1;
     Object.keys(round.stats).forEach(function (k) {
       if (String(k).indexOf(ch.scan) < 0) return;
+      if (String(k).indexOf("本轮:") === 0) return;
+      var tail = String(k).split(":").pop();
+      if (NOT_A_REASON[tail]) return;
       var n = num(round.stats[k]);
       if (n > bestN) { bestN = n; best = k; }
     });
     if (best === null) return null;
-    var tail = String(best).split(":").pop();
-    return { code: tail, label: REASON_CN[tail] || tail, n: bestN };
+    var tail2 = String(best).split(":").pop();
+    return { code: tail2, label: REASON_CN[tail2] || tail2, n: bestN };
+  }
+
+  /** 本轮真正落库的条数（`本轮:<变体名>:落库`）。
+   *
+   *  ★ 为什么单独取：`ok` 是**全历史**口径（PlanSource 的
+   *    `LOOKBACK_15M=None`，每轮扫 62 天），拿它当「本轮出了多少信号」
+   *    会得出「721 个信号被卡住」的错觉。本轮只有这里能给。
+   */
+  function scanRoundAdded(round, ch) {
+    if (!round || !round.stats) return null;
+    var sum = null;
+    Object.keys(round.stats).forEach(function (k) {
+      var s = String(k);
+      if (s.indexOf("本轮:") !== 0) return;
+      if (s.indexOf(ch.scan) < 0) return;
+      if (s.split(":").pop() !== "落库") return;
+      sum = (sum === null ? 0 : sum) + num(round.stats[k]);
+    });
+    return sum;
   }
 
   function $(id) { return document.getElementById(id); }
@@ -286,6 +319,7 @@
        */
       var why = idle ? scanReason(round, c) : null;
       var ok = scanOk(round, c);
+      var radd = scanRoundAdded(round, c);
       // 已下线的形态：状态是「已下线」，不是「空转」——两者处置不同。
       var retired = !!c.retired;
 
@@ -298,9 +332,11 @@
                            : "｜6 小时内无决策"))
         + "\n形态成立(ok) = " + (ok === null ? "无统计" : ok)
         + " 次 ｜ 今日落库决策 = " + today + " 条"
-        + (why ? ("\n本轮卡在：" + why.label + "（" + why.n + " 次）")
-               : "\n本轮卡在：无统计")
-        + "\n★ ok 是「形态成立」，不是下单数 —— 中间还有去重与各道闸。");
+        + "\n本轮落库 = " + (radd === null ? "无统计" : radd) + " 条"
+        + (why ? ("\n全历史主要卡在：" + why.label + "（" + why.n + " 次）")
+               : "\n全历史主要卡在：无统计")
+        + "\n★ ok 是「形态成立」的**全历史**累计（扫全序列），不是本轮信号数；"
+        + "本轮落库才是这一轮真正写进预期的条数。");
 
       // ---- 头行：状态球 + 通道名 ----
       var top = document.createElement("div");
@@ -338,8 +374,10 @@
       if (retired) {
         st.textContent = "已下线";
       } else if (idle) {
-        // 空转时显示原因；没有统计才退化成「空转」
-        st.textContent = why ? ("卡在 " + why.label) : "空转·待机";
+        // 空转时显示原因；没有统计才退化成「空转」。
+        // ★ 这里的 why 是**全历史**主导闸门，不是本轮 —— 文案必须写明，
+        //   否则又变成「拿全历史数字冒充本轮」。
+        st.textContent = why ? ("全历史卡在 " + why.label) : "空转·待机";
         if (why) st.classList.add("ft-why");
       } else {
         st.textContent = armed ? ("在管 " + armed + " 单") : ("被拦 " + blocked + " 次");

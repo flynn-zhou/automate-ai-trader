@@ -1,82 +1,156 @@
 /* 账户流场 · 决策流三块（2026-12-03）
- * 前置：account.css 里的变量（--acct-dim 等）。这里只加新块的样式，
- * 不改既有规则 —— 账户流场的 canvas 层与证据带不受影响。
+ *
+ * ★★ 布局纪律：`#acct-root` 是 `position:relative; overflow:hidden` 的画布容器，
+ *    `#acct-hud`（EQUITY / AVAIL 那一行）是 `position:absolute; top:10px; z-index:4`。
+ *    我第一次把三块写成**普通流式元素**，它以 top:0 起排，正好压住 HUD 那一行
+ *    —— 这是「新块放进容器却没参与它的定位体系」造成的重叠，不是 z-index 问题。
+ *
+ *    现在的定位：贴在 HUD 之下（top:46px），z-index:3（低于 HUD 的 4），
+ *    半透明 + 模糊底，画布仍然透得出来。窄屏时自动缩为单列并降高度。
  */
 
 /* ---------------- 容器 ---------------- */
 #acct-flow {
-  position: relative;
-  margin: 10px 12px 0;
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  top: 46px;
+  z-index: 3;
+  max-height: 40vh;
+  overflow-y: auto;
+  padding: 8px 10px 10px;
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr) minmax(0, 1fr);
-  gap: 10px;
+  grid-template-columns: 268px minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  border-radius: 8px;
+  background: rgba(6, 11, 17, .62);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+  border: 1px solid rgba(120, 160, 200, .10);
   font: 12px/1.45 var(--acct-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   color: var(--acct-dim, #93a7bb);
+  box-sizing: border-box;
 }
 #acct-flow .fl-title {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  gap: 8px;
   margin: 0 0 6px;
   font-size: 11px;
   letter-spacing: .08em;
   text-transform: uppercase;
   color: var(--acct-dim, #93a7bb);
-  opacity: .85;
+  opacity: .9;
 }
-#acct-flow .fl-title .fl-sub { letter-spacing: 0; text-transform: none; opacity: .7; }
+#acct-flow .fl-title .fl-sub {
+  letter-spacing: 0; text-transform: none; opacity: .72; font-size: 11px;
+}
 
 /* ---------------- 策略塔 ---------------- */
 #flow-tower { display: flex; flex-direction: column; gap: 3px; }
 .ft-row {
   display: grid;
-  grid-template-columns: 42px minmax(0, 1fr) auto auto;
+  grid-template-columns: 46px minmax(0, 1fr) 54px 20px 54px;
   align-items: center;
   gap: 6px;
   padding: 3px 6px;
   border-radius: 5px;
-  background: rgba(255, 255, 255, .02);
+  background: rgba(255, 255, 255, .022);
 }
-.ft-bar { height: 6px; border-radius: 3px; background: #3f4d5c; }
+.ft-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: #3f4d5c;
+  position: relative;
+  overflow: hidden;
+}
+/* 光带走动：表达「这条链路通电了」，与有没有信号无关 */
+.ft-bar::after {
+  content: "";
+  position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .55), transparent);
+  transform: translateX(-100%);
+  animation: ft-sweep 2.6s linear infinite;
+}
 .ft-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ft-state { font-size: 11px; opacity: .9; white-space: nowrap; }
-.ft-ts { font-size: 11px; opacity: .55; font-variant-numeric: tabular-nums; }
+.ft-state { font-size: 11px; opacity: .92; white-space: nowrap; }
+.ft-cnt {
+  font-size: 11px; text-align: right; font-variant-numeric: tabular-nums;
+  opacity: .78;
+}
+.ft-ts { font-size: 11px; opacity: .5; font-variant-numeric: tabular-nums; text-align: right; }
 
-/* 在管：绿；被拦：橙；空转：灰且整体压暗 —— 空转必须看得见 */
+/* 在管：绿；被拦：橙；空转：灰但**仍在呼吸** —— 空转看得见，但不冒充在干活 */
 .ft-live .ft-bar { background: #2fbf71; box-shadow: 0 0 8px rgba(47, 191, 113, .45); }
 .ft-live .ft-state { color: #2fbf71; }
+.ft-live .ft-cnt { color: #8fe3b6; }
 .ft-blocked .ft-bar { background: #e0913a; box-shadow: 0 0 8px rgba(224, 145, 58, .4); }
 .ft-blocked .ft-state { color: #e0913a; }
-.ft-idle { opacity: .45; }
+.ft-blocked .ft-cnt { color: #e8b273; }
+.ft-idle { opacity: .58; }
 .ft-idle .ft-bar { background: #44515f; }
+.ft-idle .ft-bar::after { animation-duration: 4.4s; opacity: .45; }
 .ft-idle .ft-state { color: #7d8b9a; }
-.ft-error, .fb-empty, .fs-empty {
-  padding: 8px; border-radius: 6px;
-  background: rgba(255, 255, 255, .03);
-  color: var(--acct-dim, #93a7bb); opacity: .8;
+.ft-idle .ft-cnt { color: #7d8b9a; }
+.ft-idle { animation: ft-breathe 3.6s ease-in-out infinite; }
+
+@keyframes ft-sweep {
+  from { transform: translateX(-100%); }
+  to   { transform: translateX(200%); }
+}
+@keyframes ft-breathe {
+  0%, 100% { opacity: .46; }
+  50%      { opacity: .72; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ft-bar::after, .ft-idle { animation: none; }
 }
 
 /* ---------------- 信号总线 ---------------- */
-#flow-bus { display: flex; flex-direction: column; gap: 2px; max-height: 236px; overflow-y: auto; }
+#flow-bus {
+  display: flex; flex-direction: column; gap: 2px;
+  max-height: 34vh; overflow-y: auto;
+}
 .fb-item {
   display: grid;
-  grid-template-columns: 8px 52px minmax(0, 118px) minmax(0, 1fr);
+  grid-template-columns: 8px 56px minmax(0, 116px) minmax(0, 1fr);
   align-items: baseline;
   gap: 6px;
   padding: 2px 4px;
   border-radius: 4px;
 }
 .fb-item:hover { background: rgba(255, 255, 255, .045); }
-.fb-dot { width: 6px; height: 6px; border-radius: 50%; background: #44515f; align-self: center; }
+.fb-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: #44515f; align-self: center;
+}
 .fb-armed .fb-dot { background: #2fbf71; box-shadow: 0 0 6px rgba(47, 191, 113, .6); }
 .fb-blocked .fb-dot { background: #e0913a; box-shadow: 0 0 6px rgba(224, 145, 58, .55); }
+/* 空载光点：持续脉冲，代表总线本身是活的 */
+.fb-idle .fb-dot {
+  background: #3a4a5a;
+  animation: fb-pulse 2.2s ease-in-out infinite;
+}
+.fb-idle .fb-k { color: #6f7f8f; }
+.fb-idle .fb-x { opacity: .45; }
+@keyframes fb-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(90, 170, 220, 0); background: #33414f; }
+  50%      { box-shadow: 0 0 7px 2px rgba(90, 170, 220, .38); background: #4c6c86; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fb-idle .fb-dot { animation: none; }
+}
 .fb-t { opacity: .55; font-variant-numeric: tabular-nums; }
 .fb-k { color: #cfdae6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fb-x { opacity: .72; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fb-blocked .fb-x { color: #e8b273; opacity: .95; }
 
 /* ---------------- 定仓演算 ---------------- */
-#flow-sizing { display: flex; flex-direction: column; gap: 6px; max-height: 236px; overflow-y: auto; }
+#flow-sizing {
+  display: flex; flex-direction: column; gap: 6px;
+  max-height: 34vh; overflow-y: auto;
+}
 .fs-card {
   padding: 6px 8px;
   border-radius: 6px;
@@ -88,8 +162,22 @@
 .fs-line b { color: #eaf2fa; font-weight: 600; }
 .fs-why { margin-top: 3px; font-size: 11px; opacity: .6; }
 
+.ft-error, .fb-empty, .fs-empty {
+  padding: 8px; border-radius: 6px;
+  background: rgba(255, 255, 255, .03);
+  color: var(--acct-dim, #93a7bb); opacity: .8;
+}
+
+/* 矮屏：收到屏幕下半部分之外就不再挤画布 */
+@media (max-height: 720px) {
+  #acct-flow { max-height: 34vh; top: 44px; }
+  #flow-bus, #flow-sizing { max-height: 26vh; }
+}
 /* 窄屏：三块竖排 */
 @media (max-width: 980px) {
-  #acct-flow { grid-template-columns: 1fr; }
-  #flow-bus, #flow-sizing { max-height: 180px; }
+  #acct-flow {
+    grid-template-columns: 1fr;
+    max-height: 46vh;
+  }
+  #flow-bus, #flow-sizing { max-height: 18vh; }
 }

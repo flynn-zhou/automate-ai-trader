@@ -4,27 +4,29 @@
  *
  *     信号出来之后，发生了什么？
  *
- * 用户原话：
+ * 用户原话（第一版）：
  *   「信号出了，一直被拒绝下单或者说没下单成功，原因是什么？
- *     成功了现在是什么状态，什么时间下的单，预计剩余等待时间撤单，
- *     这些过程我希望在账户流程表达出来」
+ *     成功了现在是什么状态，什么时间下的单，预计剩余等待时间撤单」
  *
- * ★ 设计约束（不是审美偏好，每一条都对应一个真实的误读）：
+ * ★★ 用户原话（第二版，2026-12-04 —— 这一版是为了修它）：
  *
- *   1. **一屏读完一条计划的全部生命周期**。所以卡片是自上而下的：
- *      头部(是什么) → 价位(按什么价) → 时间线(经历了什么) → 底部(还要等多久)。
- *      把时间线放中间是因为它是"过程"，头尾是"结论"——人眼先看结论再看过程。
+ *   「左边这一块挤压的太厉害，完全看不到每一条在说什么：这里要优先显示：
+ *     方向，时间，下面带颜色的圆点文字都看不见，要不然就做成可展开的，
+ *     默认展开最近 3 个卡，其余的默认折叠，这块区域放不下几块！」
  *
- *   2. **失败必须比成功显眼**。用户来这块是查"为什么没成"，不是看战绩。
- *      所以失败节点用红点+红字，且失败卡片左侧有红色强调条。
+ *   所以这一版的三条硬改动：
  *
- *   3. **剩余时间必须有"会走"的观感**。一条静止的「还剩 42 分钟」看不出
- *      紧迫感，也看不出它是不是卡住了。所以给一条进度条 + 每秒本地递减，
- *      让"等待"这件事有形状。★ 递减只在前端做视觉补间，**不重算规则**：
- *      截止时间是服务端给的，前端只按 now 求差。
+ *   1. **字体全面上调**。上一版时间线是 10px —— 在深色低对比背景上
+ *      10px 汉字基本等于不可读（用户原话「带颜色的圆点文字都看不见」）。
+ *      现在时间线正文 12px、时间戳 11px、卡片标题 13px，行高 1.55。
+ *      宁可少显示几条，也不能显示了看不见。
  *
- *   4. **没数据时不许显示空白**。空白会被读成"页面坏了"，而真实含义是
- *      "还没有计划"。所以有空态文案，且说清是在等信号还是没接线。
+ *   2. **折叠**。这块区域一次放不下几块，而"看不到"比"少看到"更糟。
+ *      默认只展开**最近 3 条**，其余收成一行。收起的一行仍然给全
+ *      用户要的三个优先信息：方向、时间、判定。
+ *
+ *   3. **头行信息重排**：方向 → 时间 → 判定 是一条**读数线**，
+ *      用胶囊和等宽数字让它一眼能扫；形态名单独一行，不再和时间挤。
  */
 
 #acct-flow {
@@ -40,43 +42,42 @@
   --xf-ok: #3ddc97;
   --xf-bad: #ff5d6c;
   --xf-warn: #ffb020;
-  --xf-idle: #7f93a8;
+  --xf-idle: #8ba0b5;
   --xf-accent: #4fa8ff;
-  --xf-ink: #c9d8e6;
-  --xf-dim: #7f93a8;
+  --xf-ink: #d6e4f0;
+  --xf-dim: #93a8bd;
 }
 
 /* ---------------------------------------------------------------- 头部 */
 
 #xf-head {
   flex: none;
-  padding: 9px 12px 8px;
+  padding: 10px 12px 9px;
   border-bottom: 1px solid rgba(120, 160, 200, .12);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
 
 .xf-title {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: .04em;
-  color: #d8e6f2;
+  color: #dfeaf4;
 }
 
 .xf-title .xf-sub {
   margin-left: auto;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 400;
   letter-spacing: 0;
   color: var(--xf-dim);
   font-variant-numeric: tabular-nums;
 }
 
-/* 活着的呼吸点：有在管计划时亮，全空时灰。颜色由 JS 切 `data-live`。 */
 #xf-dot {
   width: 6px;
   height: 6px;
@@ -94,24 +95,22 @@
   50%      { box-shadow: 0 0 0 4px rgba(79, 168, 255, .0); }
 }
 
-/* 三枚计数胶囊：在管 / 被拦 / 已挂 */
 .xf-stats { display: flex; gap: 6px; }
 .xf-stat {
   flex: 1;
   display: flex;
   align-items: baseline;
   justify-content: center;
-  gap: 4px;
-  padding: 3px 0 4px;
+  gap: 5px;
+  padding: 4px 0 5px;
   border-radius: 5px;
   background: rgba(255, 255, 255, .028);
   border: 1px solid rgba(120, 160, 200, .10);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--xf-dim);
-  letter-spacing: .02em;
 }
 .xf-stat b {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--xf-ink);
@@ -127,10 +126,10 @@
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 8px 8px 12px;
+  padding: 8px 8px 14px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   scrollbar-width: thin;
   scrollbar-color: rgba(120, 160, 200, .26) transparent;
 }
@@ -139,7 +138,6 @@
   background: rgba(120, 160, 200, .26);
   border-radius: 4px;
 }
-#xf-list::-webkit-scrollbar-track { background: transparent; }
 
 /* ---------------------------------------------------------------- 卡片 */
 
@@ -148,7 +146,7 @@
   border-radius: 8px;
   border: 1px solid rgba(120, 160, 200, .14);
   background: linear-gradient(180deg, rgba(255, 255, 255, .030), rgba(255, 255, 255, .010));
-  padding: 8px 9px 9px 12px;
+  padding-left: 10px;
   overflow: hidden;
 }
 /* 左侧强调条：这张计划的**判定**一眼可见（颜色由 data-v 决定） */
@@ -165,77 +163,142 @@
 .xf-card[data-v="placed"]::before  { background: var(--xf-accent); }
 .xf-card[data-v="filled"]::before  { background: var(--xf-ok); }
 .xf-card[data-v="done"]::before    { background: rgba(61, 220, 151, .55); }
-.xf-card[data-v="void"]::before    { background: rgba(127, 147, 168, .45); }
+.xf-card[data-v="void"]::before    { background: rgba(139, 160, 181, .45); }
 
-/* 最新一条（正在推进的那条）加一层极淡的光，标出"这就是现在" */
 .xf-card[data-live="1"] {
   border-color: rgba(79, 168, 255, .30);
   box-shadow: 0 0 0 1px rgba(79, 168, 255, .07), 0 6px 18px -12px rgba(79, 168, 255, .55);
 }
 
-.xf-row1 { display: flex; align-items: center; gap: 6px; }
-.xf-kind {
-  font-size: 12px;
-  font-weight: 600;
-  color: #dbe9f5;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
+/* ---- 头行：一条**读数线**（方向 → 时间 → 判定），点整行折叠/展开 ---- */
+.xf-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 8px 10px 7px 2px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+  color: inherit;
+  font: inherit;
 }
-/* 方向胶囊：做多 / 做空 */
+.xf-head:hover { background: rgba(255, 255, 255, .022); }
+.xf-head:focus-visible {
+  outline: 1px solid rgba(79, 168, 255, .55);
+  outline-offset: -1px;
+  border-radius: 5px;
+}
+
+/* 展开/折叠指示 */
+.xf-caret {
+  flex: none;
+  width: 9px;
+  font-size: 9px;
+  color: #6d819a;
+  transition: transform .14s ease;
+}
+.xf-card[data-open="1"] .xf-caret { transform: rotate(90deg); }
+
+/* 方向胶囊：第一优先信息 */
 .xf-side {
   flex: none;
-  font-size: 10px;
+  font-size: 11.5px;
+  font-weight: 600;
   line-height: 1;
-  padding: 2.5px 5px;
+  padding: 3.5px 6px;
   border-radius: 4px;
   letter-spacing: .04em;
 }
-.xf-side[data-s="多"] { color: #7ee0b0; background: rgba(61, 220, 151, .12); }
-.xf-side[data-s="空"] { color: #ff9aa4; background: rgba(255, 93, 108, .12); }
+.xf-side[data-s="多"] { color: #8ff0c0; background: rgba(61, 220, 151, .15); }
+.xf-side[data-s="空"] { color: #ffb0b8; background: rgba(255, 93, 108, .15); }
+.xf-side[data-s="?"] { color: var(--xf-dim); background: rgba(139, 160, 181, .12); }
 
-/* 判定胶囊：这张计划现在处于什么结论 */
+/* 时间：第二优先信息，等宽数字，绝不换行 */
+.xf-time {
+  flex: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #b9cbdb;
+  letter-spacing: .01em;
+}
+
+/* 判定胶囊：靠右，第三优先 */
 .xf-verdict {
   margin-left: auto;
   flex: none;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
-  padding: 3px 6px;
+  padding: 4px 7px;
   border-radius: 4px;
   white-space: nowrap;
   color: var(--xf-dim);
-  background: rgba(127, 147, 168, .12);
+  background: rgba(139, 160, 181, .14);
 }
-.xf-card[data-v="blocked"] .xf-verdict { color: #ffc2c7; background: rgba(255, 93, 108, .16); }
-.xf-card[data-v="placed"]  .xf-verdict { color: #bcdcff; background: rgba(79, 168, 255, .16); }
-.xf-card[data-v="filled"]  .xf-verdict { color: #a9f0cd; background: rgba(61, 220, 151, .16); }
-.xf-card[data-v="done"]    .xf-verdict { color: #a9f0cd; background: rgba(61, 220, 151, .10); }
+.xf-card[data-v="blocked"] .xf-verdict { color: #ffcdd2; background: rgba(255, 93, 108, .19); }
+.xf-card[data-v="placed"]  .xf-verdict { color: #c8e2ff; background: rgba(79, 168, 255, .19); }
+.xf-card[data-v="filled"]  .xf-verdict,
+.xf-card[data-v="done"]    .xf-verdict { color: #b5f2d5; background: rgba(61, 220, 151, .15); }
 
-/* 价位行：三格等宽，数字用等宽字形对齐，避免"跳字" */
+/* 形态名：单独一行，13px 加粗，不再和时间挤在一起 */
+.xf-kind {
+  display: block;
+  padding: 0 10px 0 2px;
+  margin-top: -2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #e2eefa;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.xf-card[data-open="0"] .xf-kind { padding-bottom: 9px; }
+
+/* 收起时的一行附注：最近发生了什么（不展开也能读到） */
+.xf-brief {
+  display: block;
+  padding: 1px 10px 9px 2px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--xf-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.xf-brief b { color: #ffb3ba; font-weight: 500; }
+.xf-card[data-v="done"] .xf-brief b,
+.xf-card[data-v="void"] .xf-brief b { color: #a9c4d8; font-weight: 500; }
+
+/* ---- 展开体 ---- */
+.xf-body { padding: 0 10px 10px 2px; }
+.xf-card[data-open="0"] .xf-body { display: none; }
+
+/* 价位：三格等宽，数字等宽字形对齐 */
 .xf-px {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
-  margin: 6px 0 7px;
+  gap: 6px;
+  margin: 2px 0 9px;
 }
 .xf-px > div {
   background: rgba(8, 16, 26, .34);
-  border-radius: 4px;
-  padding: 3px 5px 4px;
+  border-radius: 5px;
+  padding: 4px 6px 5px;
   min-width: 0;
 }
 .xf-px span {
   display: block;
-  font-size: 9px;
+  font-size: 10.5px;
   color: var(--xf-dim);
   letter-spacing: .06em;
+  margin-bottom: 1px;
 }
 .xf-px b {
   display: block;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
-  color: #cfe0ee;
+  color: #d9e8f4;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -244,125 +307,117 @@
 
 /* ---------------------------------------------------------- 时间线 */
 
-/* 竖向导轨 + 节点。这条线是整块面板的主视觉：
-   "信号成立 → 一次次失败 → 终于挂上 → 撤/平" 的因果顺序就靠它表达。 */
 .xf-tl {
   position: relative;
-  padding-left: 13px;
+  padding-left: 15px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 8px;
 }
 .xf-tl::before {
   content: "";
   position: absolute;
   left: 4px;
-  top: 5px;
-  bottom: 5px;
+  top: 6px;
+  bottom: 6px;
   width: 1px;
   background: linear-gradient(180deg,
     rgba(120, 160, 200, .05),
-    rgba(120, 160, 200, .28) 12%,
-    rgba(120, 160, 200, .28) 88%,
+    rgba(120, 160, 200, .30) 10%,
+    rgba(120, 160, 200, .30) 90%,
     rgba(120, 160, 200, .05));
 }
 
 .xf-step { position: relative; min-width: 0; }
-/* 节点圆点 */
 .xf-step::before {
   content: "";
   position: absolute;
-  left: -12px;
-  top: 4px;
-  width: 6px;
-  height: 6px;
+  left: -14px;
+  top: 5px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: #0c1622;
-  border: 1px solid rgba(120, 160, 200, .55);
+  border: 1.5px solid rgba(120, 160, 200, .60);
 }
 .xf-step[data-ok="1"]::before { border-color: var(--xf-ok); background: var(--xf-ok); }
 .xf-step[data-ok="0"]::before { border-color: var(--xf-bad); background: var(--xf-bad); }
 .xf-step[data-k="signal"]::before {
   border-color: var(--xf-accent);
   background: var(--xf-accent);
-  box-shadow: 0 0 0 3px rgba(79, 168, 255, .14);
+  box-shadow: 0 0 0 3px rgba(79, 168, 255, .16);
 }
 
 .xf-step-h {
   display: flex;
   align-items: baseline;
-  gap: 6px;
-  font-size: 10.5px;
-  line-height: 1.35;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.4;
 }
 .xf-step-t {
   flex: none;
   font-variant-numeric: tabular-nums;
-  color: #6d819a;
-  font-size: 10px;
+  color: #8fa6bc;
+  font-size: 11.5px;
 }
 .xf-step-l {
-  color: var(--xf-ink);
+  color: #dbe8f3;
   font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.xf-step[data-ok="0"] .xf-step-l { color: #ffb3ba; }
-.xf-step[data-k="signal"] .xf-step-l { color: #a9cdf5; }
+.xf-step[data-ok="0"] .xf-step-l { color: #ffc0c6; }
+.xf-step[data-k="signal"] .xf-step-l { color: #b6d6f7; }
 
-/* 失败原因：允许折行（它是用户最想看的那句话），但压到 3 行以内 */
+/* 失败原因：这是用户最想看的那句话，给足字号和行高 */
 .xf-step-d {
-  font-size: 10px;
-  line-height: 1.45;
-  color: var(--xf-dim);
-  margin: 1px 0 0 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: #9db2c6;
+  margin: 2px 0 0 0;
   word-break: break-word;
 }
-.xf-step[data-ok="0"] .xf-step-d { color: #d99aa2; }
+.xf-step[data-ok="0"] .xf-step-d { color: #e6a9b0; }
 
 /* ---------------------------------------------------- 底部：等待/撤单 */
 
 .xf-foot {
-  margin-top: 8px;
+  margin-top: 10px;
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-size: 10px;
+  gap: 8px;
+  font-size: 11.5px;
   color: var(--xf-dim);
+  flex-wrap: wrap;
 }
 
-/* 尝试次数徽章：x/12。接近上限时变黄、到顶变红 —— 这就是"快被作废"的预警 */
 .xf-tries {
   flex: none;
   font-variant-numeric: tabular-nums;
-  padding: 2px 5px;
+  padding: 2.5px 6px;
   border-radius: 4px;
-  background: rgba(127, 147, 168, .12);
+  background: rgba(139, 160, 181, .14);
   color: var(--xf-dim);
 }
-.xf-tries[data-w="1"] { background: rgba(255, 176, 32, .14); color: var(--xf-warn); }
-.xf-tries[data-w="2"] { background: rgba(255, 93, 108, .16); color: #ff9aa4; }
+.xf-tries[data-w="1"] { background: rgba(255, 176, 32, .16); color: #ffc45c; }
+.xf-tries[data-w="2"] { background: rgba(255, 93, 108, .19); color: #ffb0b8; }
 
 .xf-eta {
   margin-left: auto;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-/* 进度条：越接近截止越短。看不出"在走"的倒计时等于没有倒计时。 */
 .xf-bar {
   position: relative;
-  width: 46px;
-  height: 3px;
+  width: 44px;
+  height: 4px;
   border-radius: 2px;
-  background: rgba(120, 160, 200, .18);
+  background: rgba(120, 160, 200, .20);
   overflow: hidden;
   flex: none;
 }
@@ -375,11 +430,11 @@
   background: linear-gradient(90deg, rgba(79, 168, 255, .85), rgba(79, 168, 255, .45));
   transition: width .9s linear;
 }
-.xf-eta[data-urgent="1"] { color: var(--xf-warn); }
+.xf-eta[data-urgent="1"] { color: #ffc45c; }
 .xf-eta[data-urgent="1"] .xf-bar > i {
   background: linear-gradient(90deg, rgba(255, 176, 32, .9), rgba(255, 176, 32, .5));
 }
-.xf-eta[data-urgent="2"] { color: #ff9aa4; }
+.xf-eta[data-urgent="2"] { color: #ffb0b8; }
 .xf-eta[data-urgent="2"] .xf-bar > i {
   background: linear-gradient(90deg, rgba(255, 93, 108, .95), rgba(255, 93, 108, .5));
 }
@@ -393,16 +448,26 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  padding: 22px 18px;
+  gap: 8px;
+  padding: 24px 18px;
   text-align: center;
   color: var(--xf-dim);
 }
-.xf-empty .xf-empty-t { font-size: 12px; color: #93a9bf; }
-.xf-empty .xf-empty-d { font-size: 10.5px; line-height: 1.6; max-width: 26em; }
-.xf-empty[data-err="1"] .xf-empty-t { color: #ff9aa4; }
+.xf-empty .xf-empty-t { font-size: 13px; color: #a2b8cc; }
+.xf-empty .xf-empty-d { font-size: 11.5px; line-height: 1.65; max-width: 26em; }
+.xf-empty[data-err="1"] .xf-empty-t { color: #ffb0b8; }
+
+/* 底部提示：还有几条被折叠（否则用户以为只有 3 条） */
+.xf-more {
+  flex: none;
+  text-align: center;
+  padding: 6px 0 2px;
+  font-size: 11px;
+  color: #7d92a8;
+}
 
 @media (prefers-reduced-motion: reduce) {
   #xf-dot[data-live="1"] { animation: none; }
   .xf-bar > i { transition: none; }
+  .xf-caret { transition: none; }
 }

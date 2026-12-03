@@ -70,8 +70,13 @@ body:has(#acct-wrap) { overflow: hidden; }
    *
    *   ★ 为什么塔横跨前两列：8 格导轨本来就宽，被挤到 372px 会折成两行，
    *     破坏"贴顶一眼扫完"的初衷。
+   *
+   *   ★ 2026-12-04 加宽 372 → 420：用户原话「左边这一块挤压的太厉害，
+   *     完全看不到每一条在说什么」。10px 汉字在这块深色背景上等于不可读，
+   *     而"看不到"比"少看到"更糟。加宽 + 折叠（默认展开最近 3 条）
+   *     一起解决：该看的看得清，看不完的收起来。
    */
-  grid-template-columns: 372px minmax(0, 1fr) 404px;
+  grid-template-columns: 420px minmax(0, 1fr) 404px;
   grid-template-rows: auto minmax(0, 1fr) auto;
   grid-template-areas:
     "tower tower chat"
@@ -606,10 +611,10 @@ body:has(#acct-wrap) { overflow: hidden; }
 @media (max-width: 1500px) {
   /* 塔格变窄时允许换行成 4×2，仍保持"贴顶一眼扫完" */
   #flow-tower { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  #acct-wrap { grid-template-columns: 336px minmax(0, 1fr) 404px; }
+  #acct-wrap { grid-template-columns: 384px minmax(0, 1fr) 404px; }
 }
 @media (max-width: 1180px) {
-  #acct-wrap { grid-template-columns: 320px minmax(0, 1fr) 340px; }
+  #acct-wrap { grid-template-columns: 348px minmax(0, 1fr) 340px; }
   #flow-tower { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 /* 窄屏：上下布局（塔 → 链路 → 流场 → 演算 → 聊天），各自独立区域 */

@@ -11,27 +11,32 @@
  *      （成交侧判反、把 applied=0 当成功、把 close 当 place），
  *      在前端各写一遍就是把同一批坑埋第二遍。
  *
- *   2. **失败比成功显眼**。用户来这块是查"为什么没成"，
- *      所以失败节点红、失败卡片左侧红条、失败原因完整显示。
+ *   2. **失败比成功显眼**。用户来这块是查"为什么没成"。
  *
- *   3. **每秒只动倒计时那一小块**。整卡重绘会在滚动时抖、也会抢选中。
- *      所以结构只在数据指纹变化时重建，倒计时走单独的一遍轻量更新。
+ *   3. **默认只展开最近 3 条**（用户 2026-12-04 原话：
+ *      「默认展开最近 3 个卡，其余的默认折叠，这块区域放不下几块」）。
+ *      折叠态**仍然显示方向、时间、判定**和最近一步的说明 ——
+ *      收起不等于看不见，只是不占高度。
  *
- *   4. **不碰 account.js / account_flow.js 的任何全局**。
- *      自己找 DOM、自己拉 token，互不依赖 —— 那两块各有自己的轮询。
+ *   4. **展开状态是用户的，不是数据的**。轮询重绘必须保留用户手动
+ *      展开/收起的卡，否则每次 4 秒一到就"弹回去"，人根本没法读。
+ *
+ *   5. **不碰 account.js / account_flow.js 的任何全局**。
  */
 (function () {
   "use strict";
 
   var POLL_MS = 4000;         // 数据轮询
   var TICK_MS = 1000;         // 倒计时本地步进
-  var LIST_MAX = 8;
+  var LIST_MAX = 12;
+  var DEFAULT_OPEN = 3;       // 默认展开最近几条
 
   var elList = null, elDot = null, elSub = null, elStats = null;
-  var lastSig = "";           // 数据指纹：变了才重建 DOM
-  var lastItems = [];         // 最近一次数据（倒计时 tick 用）
+  var lastSig = "";
+  var lastItems = [];
   var timerPoll = 0, timerTick = 0;
   var root = null;
+  var openSet = null;         // null = 还没初始化过（首次渲染时展开前 3 条）
 
   /* ------------------------------------------------------------ 工具 */
 
@@ -54,7 +59,6 @@
     return n >= 1000 ? n.toFixed(2) : n.toFixed(3);
   }
 
-  /* 秒 → 「42 分」「1 小时 07 分」「38 秒」。只在展示层做，不改判定。 */
   function fmtRemain(sec) {
     sec = Math.max(0, Math.floor(sec));
     if (sec >= 3600) {
@@ -65,6 +69,13 @@
     return sec + " 秒";
   }
 
+  function timeOf(ms) {
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return "";
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
   /* ------------------------------------------------------- 单卡渲染 */
 
   var VERDICT_LABEL = {
@@ -72,13 +83,52 @@
     done: "已结束", void: "已作废", waiting: "等待中"
   };
 
+  /* openSet 是**普通对象**（id → 1），不是 Set。
+     ★ 2026-12-04：这里原来写 `openSet.has(id)`，而赋值处早就换成对象了，
+       于是第一次渲染就抛 TypeError，被 `.catch` 吞掉 → 整块面板全白。
+       闸（tools/check_execflow_ui.js）现在会盯死这个。 */
+  function isOpen(id) {
+    return !!(openSet && openSet[id]);
+  }
+
   function cardHtml(it, isLive) {
     var v = it.verdict_code || "waiting";
     var sideChar = it.side === "做多" ? "多" : (it.side === "做空" ? "空" : "?");
+    var open = isOpen(it.id);
+
+    var tries = Number(it.attempts || 0);
+    var max = Number(it.max_attempts || 12);
+    var triesTxt = tries > max
+      ? ("尝试 " + tries + " 次·超限 " + max)
+      : ("尝试 " + tries + "/" + max);
+    var warn = tries >= max ? "2" : (tries >= Math.max(3, max - 3) ? "1" : "0");
+
+    /* ★ 头行是**读数线**：方向 → 时间 → 判定。
+       用户原话「要优先显示：方向，时间」—— 所以这两样在头行，
+       形态名单独一行，不和它们抢宽度。 */
+    var head =
+      '<button type="button" class="xf-head" data-toggle="' + esc(it.id) + '"' +
+        ' aria-expanded="' + (open ? "true" : "false") + '">' +
+        '<span class="xf-caret">▶</span>' +
+        '<span class="xf-side" data-s="' + sideChar + '">' + esc(it.side || "?") + '</span>' +
+        '<span class="xf-time">' + esc(it.signal_at && it.signal_at !== "--" ? it.signal_at : "--") + '</span>' +
+        '<span class="xf-verdict">' + esc(VERDICT_LABEL[v] || v) + '</span>' +
+      '</button>' +
+      '<span class="xf-kind" title="' + esc(it.kind) + '">' + esc(it.kind || "--") + '</span>';
+
+    /* 折叠态：仍然给最近一步的说明，收起不等于看不见 */
+    if (!open) {
+      var last = (it.steps && it.steps.length) ? it.steps[it.steps.length - 1] : null;
+      var brief = last
+        ? (esc(last.label) + (last.detail ? '：<b>' + esc(last.detail) + '</b>' : ""))
+        : "（还没有动作）";
+      return '<article class="xf-card" data-v="' + esc(v) + '" data-open="0"' +
+               (isLive ? ' data-live="1"' : "") + '>' +
+        head + '<span class="xf-brief">' + brief + '</span></article>';
+    }
 
     var steps = (it.steps || []).map(function (s) {
-      var ok = s.ok ? "1" : "0";
-      return '<div class="xf-step" data-ok="' + ok + '" data-k="' + esc(s.k) + '">' +
+      return '<div class="xf-step" data-ok="' + (s.ok ? "1" : "0") + '" data-k="' + esc(s.k) + '">' +
         '<div class="xf-step-h">' +
           '<span class="xf-step-t">' + esc((s.ts ? timeOf(s.ts) : "")) + '</span>' +
           '<span class="xf-step-l">' + esc(s.label || "") + '</span>' +
@@ -87,50 +137,31 @@
       '</div>';
     }).join("");
 
-    var tries = Number(it.attempts || 0);
-    var max = Number(it.max_attempts || 12);
-    /* ★ 尝试次数可能**超过**上限（上限是 2026-12-03 才加的判据，
-       在此之前的老计划已经试了十几次）。写 "16/12" 看起来像算错了，
-       所以超限时换个说法 —— 它本身就是"这条计划太久没成"的强信号。 */
-    var triesTxt = tries > max
-      ? ("尝试 " + tries + " 次·超限 " + max)
-      : ("尝试 " + tries + "/" + max);
-    var warn = tries >= max ? "2" : (tries >= Math.max(3, max - 3) ? "1" : "0");
-
-    return '<article class="xf-card" data-v="' + esc(v) + '"' +
+    return '<article class="xf-card" data-v="' + esc(v) + '" data-open="1"' +
              (isLive ? ' data-live="1"' : "") + '>' +
-      '<div class="xf-row1">' +
-        '<span class="xf-kind" title="' + esc(it.kind) + '">' + esc(it.kind || "--") + '</span>' +
-        '<span class="xf-side" data-s="' + sideChar + '">' + esc(it.side || "") + '</span>' +
-        '<span class="xf-verdict">' + esc(VERDICT_LABEL[v] || v) + '</span>' +
-      '</div>' +
-      '<div class="xf-px">' +
-        '<div><span>入场</span><b>' + px(it.order_price) + '</b></div>' +
-        '<div><span>止损</span><b>' + px(it.stop_price) + '</b></div>' +
-        '<div><span>目标</span><b>' + px(it.target_price) + '</b></div>' +
-      '</div>' +
-      '<div class="xf-tl">' + steps + '</div>' +
-      '<div class="xf-foot">' +
-        '<span class="xf-tries" data-w="' + warn + '">' + esc(triesTxt) + '</span>' +
-        etaHtml(it) +
+      head +
+      '<div class="xf-body">' +
+        '<div class="xf-px">' +
+          '<div><span>入场</span><b>' + px(it.order_price) + '</b></div>' +
+          '<div><span>止损</span><b>' + px(it.stop_price) + '</b></div>' +
+          '<div><span>目标</span><b>' + px(it.target_price) + '</b></div>' +
+        '</div>' +
+        '<div class="xf-tl">' + steps + '</div>' +
+        '<div class="xf-foot">' +
+          '<span class="xf-tries" data-w="' + warn + '">' + esc(triesTxt) + '</span>' +
+          etaHtml(it) +
+        '</div>' +
       '</div>' +
     '</article>';
   }
 
-  /* 底部：何时撤单 + 还剩多久。`data-src` 决定文案口径，
-     ★ 三种口径必须说清 —— 把"重试兜底"说成"计划到期"就是骗人。
-
-     ★ 终态（已止盈/已止损/已作废）**不画倒计时**：给一条已经走完的计划
-       画一条空进度条 + "已到期"，读起来像"出问题了"，而它其实好好地结束了。
-       终态改说"用了多久"，那才是回头看时想知道的。 */
   function etaHtml(it) {
     var src = it.deadline_src || "none";
     if (src === "finished" || it.terminal) {
       var dur = Number(it.duration_s || 0);
-      var txt = dur > 0
-        ? (it.verdict + " · 历时 " + fmtRemain(dur))
-        : it.verdict;
-      return '<span class="xf-eta" data-none="1">' + esc(txt) + '</span>';
+      return '<span class="xf-eta" data-none="1">' +
+        esc(dur > 0 ? (it.verdict + " · 历时 " + fmtRemain(dur)) : it.verdict) +
+      '</span>';
     }
     var remain = Number(it.remain_s || 0);
     if (src === "none" || !it.deadline_ts) {
@@ -141,30 +172,27 @@
     var pct = totalMs > 0
       ? Math.max(0, Math.min(100, (remain * 1000 / totalMs) * 100))
       : 0;
-    var urgent = remain <= 0 ? "2" : (remain <= 300 ? "2" : (remain <= 900 ? "1" : "0"));
+    var urgent = remain <= 300 ? "2" : (remain <= 900 ? "1" : "0");
     var word = src === "retry_cap" ? "重试兜底到" : "预计撤销";
     return '<span class="xf-eta" data-urgent="' + urgent + '" data-dl="' + esc(it.id) + '"' +
-             ' data-ts="' + (it.deadline_ts || 0) + '" data-span="' + totalMs + '">' +
+             ' data-ts="' + (it.deadline_ts || 0) + '" data-span="' + totalMs + '"' +
+             ' data-at="' + esc(it.deadline_at || "") + '" data-word="' + esc(word) + '">' +
       '<span class="xf-bar"><i style="width:' + pct.toFixed(1) + '%"></i></span>' +
-      (remain > 0
-        ? esc(word + " " + (it.deadline_at || "") + "（还剩 " + fmtRemain(remain) + "）")
-        : esc(word + " " + (it.deadline_at || "") + "（已到期）")) +
+      '<span class="xf-eta-t">' + esc(etaText(word, it.deadline_at, remain)) + '</span>' +
     '</span>';
   }
 
-  /* 总时长：截止 - 起点。起点取"挂单时刻 or 信号时刻"，与服务端口径一致。 */
+  function etaText(word, at, remain) {
+    return remain > 0
+      ? (word + " " + (at || "") + "（还剩 " + fmtRemain(remain) + "）")
+      : (word + " " + (at || "") + "（已到期）");
+  }
+
   function etaSpanMs(it) {
     var base = Number(it.placed_ts || 0) || Number(it.signal_ts || 0);
     var dl = Number(it.deadline_ts || 0);
     if (!base || !dl || dl <= base) return 0;
     return dl - base;
-  }
-
-  function timeOf(ms) {
-    var d = new Date(Number(ms));
-    if (isNaN(d.getTime())) return "";
-    function p(n) { return (n < 10 ? "0" : "") + n; }
-    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
   }
 
   /* ------------------------------------------------------- 列表渲染 */
@@ -181,8 +209,9 @@
     return c;
   }
 
+  /* 指纹只取"会改变结构"的字段 —— 倒计时变化不该触发重建，
+     展开状态变化由用户操作直接改 DOM（见 onToggle）。 */
   function sigOf(items) {
-    /* 指纹只取"会改变结构"的字段。倒计时变化不该触发重建。 */
     return items.map(function (it) {
       return [it.id, it.state, it.verdict_code, it.attempts,
               (it.steps || []).length,
@@ -190,22 +219,28 @@
     }).join("@@");
   }
 
-  function render(items, meta) {
-    lastItems = items || [];
-    var c = counts(lastItems);
-
-    if (elDot) elDot.setAttribute("data-live", c.active > 0 ? "1" : "0");
-    if (elSub) {
-      elSub.textContent = c.active > 0 ? (c.active + " 条在途") : "无在途计划";
+  function ensureDefaults(items) {
+    if (openSet === null) {
+      openSet = {};
+      items.slice(0, DEFAULT_OPEN).forEach(function (it) { openSet[it.id] = 1; });
     }
+  }
+
+  function render(items) {
+    lastItems = items || [];
+    ensureDefaults(lastItems);
+
+    var c = counts(lastItems);
+    if (elDot) elDot.setAttribute("data-live", c.active > 0 ? "1" : "0");
+    if (elSub) elSub.textContent = c.active > 0 ? (c.active + " 条在途") : "无在途计划";
     if (elStats) {
       elStats.innerHTML =
         '<span class="xf-stat" data-k="blocked"><b>' + c.blocked + '</b>被拦</span>' +
         '<span class="xf-stat" data-k="placed"><b>' + c.placed + '</b>已挂</span>' +
         '<span class="xf-stat" data-k="filled"><b>' + c.filled + '</b>持仓</span>';
     }
-
     if (!elList) return;
+
     if (!lastItems.length) {
       elList.innerHTML =
         '<div class="xf-empty">' +
@@ -216,9 +251,24 @@
       return;
     }
 
+    var openN = lastItems.filter(function (it) { return isOpen(it.id); }).length;
+    var folded = lastItems.length - openN;
+
     elList.innerHTML = lastItems.map(function (it, i) {
       return cardHtml(it, i === 0);
-    }).join("");
+    }).join("") + (folded > 0
+      ? '<div class="xf-more">还有 ' + folded + ' 条已折叠 · 点标题行展开</div>'
+      : "");
+
+    stampTicks();
+  }
+
+  /* 让倒计时步进能拿到文案片段（避免二次解析 innerHTML） */
+  function stampTicks() {
+    Array.prototype.forEach.call(
+      elList.querySelectorAll(".xf-eta[data-ts]"), function (n) {
+        n.setAttribute("data-ok", "1");
+      });
   }
 
   /* -------------------------------------------------- 倒计时步进 */
@@ -235,28 +285,49 @@
       if (i && span > 0) {
         i.style.width = Math.max(0, Math.min(100, (remain * 1000 / span) * 100)).toFixed(1) + "%";
       }
-      n.setAttribute("data-urgent", remain <= 0 || remain <= 300 ? "2"
-                              : (remain <= 900 ? "1" : "0"));
-      var txt = n.lastChild;
-      if (txt && txt.nodeType === 3) {
-        var word = n.textContent.indexOf("重试兜底") >= 0 ? "重试兜底到" : "预计撤销";
-        var at = n.getAttribute("data-at") || "";
-        txt.nodeValue = " " + (remain > 0
-          ? (word + " " + at + "（还剩 " + fmtRemain(remain) + "）")
-          : (word + " " + at + "（已到期）"));
+      n.setAttribute("data-urgent", remain <= 300 ? "2" : (remain <= 900 ? "1" : "0"));
+      var t = n.querySelector(".xf-eta-t");
+      if (t) {
+        t.textContent = etaText(n.getAttribute("data-word") || "预计撤销",
+                               n.getAttribute("data-at") || "", remain);
       }
     });
   }
 
-  /* 让 tick 能读到截止时刻文案（它不在 data 属性里，避免二次解析 HTML） */
-  function stampAt() {
-    if (!elList) return;
-    Array.prototype.forEach.call(
-      elList.querySelectorAll(".xf-eta[data-ts]"), function (n) {
-        if (n.getAttribute("data-at")) return;
-        var m = /(\d\d-\d\d \d\d:\d\d:\d\d)/.exec(n.textContent || "");
-        if (m) n.setAttribute("data-at", m[1]);
-      });
+  /* ------------------------------------------------------ 折叠交互 */
+
+  function onToggle(ev) {
+    var btn = ev.target.closest ? ev.target.closest("[data-toggle]") : null;
+    if (!btn) return;
+    var id = btn.getAttribute("data-toggle");
+    if (!id) return;
+    if (openSet[id]) delete openSet[id];
+    else openSet[id] = 1;
+    /* 就地改，不整表重绘：重绘会让滚动位置和焦点跳走 */
+    var card = btn.closest(".xf-card");
+    if (!card) return;
+    var open = !!openSet[id];
+    card.setAttribute("data-open", open ? "1" : "0");
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+    var body = card.querySelector(".xf-body");
+    var brief = card.querySelector(".xf-brief");
+    if (!body && open) {
+      /* 折叠态没有 body DOM：直接重绘一次（用户刚点的这条，
+         滚动位置由卡片本身保持，不会跳） */
+      render(lastItems);
+    } else if (body && !open) {
+      body.remove();
+      var it = lastItems.filter(function (x) { return x.id === id; })[0];
+      var last = (it && it.steps && it.steps.length) ? it.steps[it.steps.length - 1] : null;
+      var span = document.createElement("span");
+      span.className = "xf-brief";
+      span.innerHTML = last
+        ? (esc(last.label) + (last.detail ? '：<b>' + esc(last.detail) + "</b>" : ""))
+        : "（还没有动作）";
+      card.appendChild(span);
+    } else {
+      render(lastItems);
+    }
   }
 
   /* ------------------------------------------------------------ 拉取 */
@@ -279,23 +350,40 @@
       var sig = sigOf(items);
       if (sig !== lastSig) {
         lastSig = sig;
-        render(items, d);
-        stampAt();
+        render(items);
       } else {
-        lastItems = items;   // 结构没变，但 remain_s 可能更新
+        lastItems = items;
       }
       tick();
     }).catch(function (e) {
       if (!elList) return;
-      /* 出错时**不要**清空已有卡片：一次超时不该让用户以为计划消失了。
-         只在原本就空的时候显示错误。 */
+      /* ★★ 绝不静默（2026-12-04 真踩到）：
+         这里原来只写「没数据才显示错误」，于是**渲染抛异常时页面全白、
+         控制台一声不响** —— fetch 回来了、数据也在，就是没卡片，
+         而且看起来跟"还没有计划"一模一样。这正是这个项目最贵的 bug 类型：
+         沉默的失效比报错危险得多。
+
+         现在：无论有没有旧数据都留痕（console），并且页面给可见告警。 */
+      if (window.console && console.error) {
+        console.error("[exec-flow] 执行链路渲染失败", e);
+      }
+      var hint = String((e && (e.message || e)) || "未知错误");
       if (!lastItems.length) {
         elList.innerHTML =
           '<div class="xf-empty" data-err="1">' +
             '<div class="xf-empty-t">读不到执行链路</div>' +
-            '<div class="xf-empty-d">' + esc(String(e && e.message || e)) +
-            ' —— 会自动重试。</div>' +
+            '<div class="xf-empty-d">' + esc(hint) + ' —— 会自动重试。</div>' +
           '</div>';
+      } else {
+        /* 有旧卡片就保留（一次解析失败不该把历史清空），
+           但在顶部挂一条可见告警，免得用户把陈旧数据当真。 */
+        var bar = elList.querySelector(".xf-errbar");
+        if (!bar) {
+          bar = document.createElement("div");
+          bar.className = "xf-errbar";
+          elList.insertBefore(bar, elList.firstChild);
+        }
+        bar.textContent = "本轮刷新失败，下面可能是旧数据：" + hint.slice(0, 120);
       }
     });
   }
@@ -310,12 +398,12 @@
     elStats = document.getElementById("xf-stats");
     if (!elList) return;
 
+    elList.addEventListener("click", onToggle);
+
     refresh();
     timerPoll = setInterval(refresh, POLL_MS);
-    timerTick = setInterval(function () { tick(); }, TICK_MS);
+    timerTick = setInterval(tick, TICK_MS);
 
-    /* 页面隐藏时不轮询：后台标签页跑轮询纯属浪费 CPU，
-       回来时 refresh() 一次就补齐了（数据本来是幂等快照）。 */
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) {
         clearInterval(timerPoll); clearInterval(timerTick);
@@ -323,7 +411,7 @@
       } else if (!timerPoll) {
         refresh();
         timerPoll = setInterval(refresh, POLL_MS);
-        timerTick = setInterval(function () { tick(); }, TICK_MS);
+        timerTick = setInterval(tick, TICK_MS);
       }
     });
   }

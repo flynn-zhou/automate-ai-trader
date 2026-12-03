@@ -511,11 +511,26 @@
   function stepSim(dt) {
     var i;
 
-    /* 层 4 光条左移 */
+    /* 层 4 光条左移
+     *
+     * ★★ 2026-12-04 用户原话：「动画区域我看到有一堆游动的小短横线在往右走，
+     *    不知道是什么，鼠标也抓不住」。
+     *
+     *    抓不住的原因不是没有命中区（`hitTestRibs` 一直在），而是**它们在动**：
+     *    光条以 (W+60)/RB_LIFE 的速度横穿整屏，等你的鼠标移过去，那条早就
+     *    滑走了 —— 一个"追不上的目标"，就算有 tooltip 也等于没有。
+     *
+     *    所以这里让**光标下的那一条停住**。命中用的是上一帧的 HIT（每帧重建），
+     *    因此延迟一帧，肉眼看不出来。停住之后 tooltip 就能读，
+     *    用户也能确认"我抓到的就是这一条"。
+     */
     var speed = (W + 60) / (RB_LIFE / 1000);
+    var hovered = (S.mouse && !S.dragging) ? hitTestRibs(S.mouse.x, S.mouse.y) : null;
     for (i = RIBS.length - 1; i >= 0; i--) {
-      RIBS[i].x -= speed * dt;
-      if (RIBS[i].x + RIBS[i].w < -40 || simNow - RIBS[i].t0 > RIBS[i].life) RIBS.splice(i, 1);
+      var rib = RIBS[i];
+      /* 光标压住的那条不推进：它此刻是"可读对象"，不是流的一部分 */
+      if (!(hovered && hovered.rec === rib.rec)) rib.x -= speed * dt;
+      if (rib.x + rib.w < -40 || simNow - rib.t0 > rib.life) RIBS.splice(i, 1);
     }
 
     /* 粒子 */
@@ -647,6 +662,7 @@
     drawSpectrum(now);         /* 请求谱：经过账户的各种请求 */
     drawEdgePulse(now);
     drawTooltip();
+    drawLegend(now);           /* 图例必须在 tooltip 之上：它是常驻说明 */
     drawFrozenTag(now);
   }
 
@@ -1093,7 +1109,44 @@
     ctx.fillText("画面已冻结（空格恢复；数据仍在进）", 14, LAY.playH - 12);
   }
 
-  /* ---- 悬停光条 → 精确文本（用 text 字段原文 + seq + 时间） ---- */
+  /* ---- 层 9 · 图例：把「这些动来动去的东西是什么」写在画面上 ----
+   *
+   * ★★ 2026-12-04 用户原话：「动画区域我看到有一堆游动的小短横线在往右走，
+   *    不知道是什么，鼠标也抓不住」。
+   *
+   *    「不知道是什么」是设计缺陷，不是用户的问题：一块画满编码（粗细、颜色、
+   *    方位、长度各有含义）的画布，如果没有任何一处说明，它对新用户就是一坨
+   *    没有名字的运动。而这个项目的老教训正是「沉默的失效比报错危险得多」——
+   *    看不懂的视觉编码等于失效的视觉编码。
+   *
+   *    所以这里给一行**常驻**图例，把四个主要编码点名。
+   *    颜色用小方块直接取自绘制用的色板，读图例就能对上画面。
+   */
+  function drawLegend(now) {
+    /* 冻结时让位给「画面已冻结」那条更紧急的提示（同一行位置） */
+    if (S.frozen) return;
+    var y = LAY.playH - 13;
+    var x = 12;
+    var items = [
+      /* 光条本身按事件类别上色，图例里用中性填充色代表「一整个类别」 */
+      { c: GC.fill, t: "光条＝账户事件（宽度∝金额，可悬停）" },
+      { c: "rgba(140,215,240,.6)", t: "右沿＝60s 事件密度" },
+      { c: GC.order, t: "圆点＝挂单" },
+      { c: "rgba(190,225,245,.75)", t: "核心＝权益" }
+    ];
+    ctx.globalAlpha = 1;
+    ctx.textAlign = "left";
+    ctx.font = "10px " + monoFont();
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      ctx.fillStyle = it.c;
+      ctx.fillRect(x, y - 5.5, 5, 5);
+      ctx.fillStyle = "rgba(130,160,185,.62)";
+      ctx.fillText(it.t, x + 8, y);
+      x += 8 + ctx.measureText(it.t).width + 14;
+    }
+  }
+
   function drawTooltip() {
     var hv = S.hover;
     if (!hv || !hv.rec) return;
@@ -2260,6 +2313,9 @@
   }
   function onMove(ev) {
     var p = canvasPos(ev);
+    /* ★ 光标位置每帧都要记：`stepSim` 用它冻结光标下的光条，
+       否则光条跑得比鼠标快，「抓不住」永远治不好。 */
+    S.mouse = { x: p.x, y: p.y };
     if (S.dragging && downPos) {
       var dx = p.x - downPos.x, dy = p.y - downPos.y;
       if (Math.abs(dx) > 3 || Math.abs(dy) > 3) movedFar = true;

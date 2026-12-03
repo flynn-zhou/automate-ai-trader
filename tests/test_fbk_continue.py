@@ -66,9 +66,22 @@ def _src(tmp_path, **kw):
 
 
 def test_关闭时一条都不出(tmp_path, monkeypatch):
+    """关闭时不出计划，但**必须留下拒绝原因**。
+
+    ★ 2026-12-03：这里原来断言 `stats == {}`。那个断言本身没错，
+      但它把一个真实事故变成了「测试保护的正确行为」：
+      生产上 `AI_FBK_CONTINUE=1` 而 `ENABLED` 常量是 False，
+      `plans()` 静默返回空 stats —— 于是日志里
+      「没启用」和「没信号」长得一模一样，48 次反包 tag 零产出、
+      界面上只显示「空转」，两天没人发现。
+      现在契约改成：**关掉也要说清楚是关掉的**。见
+      `tests/test_fbk_switch_single_source.py`。
+    """
     monkeypatch.setattr(F, "ENABLED", False)
+    monkeypatch.delenv("AI_FBK_CONTINUE", raising=False)
     plans, stats = _src(tmp_path).plans(None, cur15=CUR)
-    assert plans == [] and stats == {}
+    assert plans == []
+    assert stats.get("反包tag:未启用") == 1
 
 
 def test_时钟用前一小时那一行(tmp_path):

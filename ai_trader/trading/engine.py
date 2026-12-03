@@ -4771,6 +4771,25 @@ class DecisionEngine:
                 if stats:
                     _top = sorted(stats.items(), key=lambda kv: -kv[1])[:8]
                     _why = "；".join("%s=%d" % (k, v) for k, v in _top)
+                    # ★★ 2026-12-03：「区间反包延续」的拒绝计数**永远进不了 TOP 8**。
+                    #
+                    #   它的 `plans()` 每轮只判当前那一刻的 tag，所以每个
+                    #   `反包tag:*` 统计键的值恒为 1。而 TOP 8 是按计数排的，
+                    #   最小的一项是 18112 —— 1 永远排不进去。
+                    #
+                    #   后果：这条策略在生产上「已启用」却 0 产出，
+                    #   而日志里**看不到它的任何拒绝原因**，界面只能显示
+                    #   「空转」。「没启用 / 没信号 / 卡在某道闸」三者
+                    #   在观测面上完全同形 —— 这次就是这样漏掉两天的。
+                    #
+                    #   修法：把 `tag:` 这一族的统计**无条件附在末尾**，
+                    #   不参与 TOP 排名。它们最多几条，不会刷屏。
+                    _tagged = [(k, v) for k in stats for v in (stats[k],)
+                               if "tag:" in k]
+                    _tagged.sort(key=lambda kv: -kv[1])
+                    if _tagged:
+                        _why += "｜反包源：" + "；".join(
+                            "%s=%d" % (k, v) for k, v in _tagged[:6])
                 logger.warning(
                     "[挂单] 本轮 0 条新计划（bar_ts=%s）。拒绝原因 TOP：%s",
                     cur15, _why or "（计划源未给出任何统计）")

@@ -48,6 +48,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -65,6 +66,31 @@ KIND_FBK = "区间突破失败·反包延续"
 #: 打开它才会真的往这条链路里产计划。生产上由 `settings` / 环境变量打开，
 #: 不在代码里写死 True —— 这条策略还没有任何实盘样本。
 ENABLED: bool = False
+
+#: ★★★ 2026-12-03：总开关原来有**两个判据**，而且互相矛盾。
+#:
+#:   现场证据（生产 12-03 08:20 日志）：
+#:     计划源：区间反包延续**已启用**（品种=BTCUSDT，1R=0.50%，RR=2.0）
+#:
+#:   但 `plans()` 里判的是模块常量 `ENABLED`（上面那个 = False），
+#:   而 `main.py` 打日志用的是 `enabled_from(os.environ)`。
+#:   于是：**日志说在跑，代码从来没跑**，而且 `plans()` 在
+#:   `if not ENABLED: return [], stats` 这一步直接返回空 stats ——
+#:   连一个拒绝原因都不留，日志 TOP 里永远看不到它。
+#:
+#:   结果：`AI_FBK_CONTINUE=1` 设了两天，`tag='反包'` 发生了 48 次，
+#:   **产出 0 条计划**，界面上显示「空转」，没有任何地方能看出来
+#:   这是"没打开"而不是"没信号"。
+#:
+#:   ★ 修法：判据收成一个函数。`ENABLED` 只作为**显式覆盖**
+#:   （测试用 `monkeypatch.setattr(F, "ENABLED", True)` 仍然有效），
+#:   生产一律以环境变量为准 —— 和 `main.py` 打日志用的是同一份。
+def is_enabled(env=None) -> bool:
+    """总开关的唯一判据：显式覆盖 or 环境变量。"""
+    if ENABLED:
+        return True
+    return enabled_from(os.environ if env is None else env)
+
 
 #: 允许的品种。★ 白名单而不是黑名单：研究里只有这三个品种通过四条腿检验
 #: （BTC 760d / ETH 200d / SOL 760d）。BNB 毛 R ≈ 成本，明确排除。
@@ -150,9 +176,13 @@ class FbkSource:
            选的就是「ts ≥ tag_ts + 1h 的第一根」，同一件事。
         """
         stats: Dict[str, int] = {}
-        if not ENABLED:
+        if not is_enabled():
+            # ★ 不许静默：以前这里 `return [], stats` 什么都不留，
+            #   于是"没启用"和"没信号"在日志里长得一模一样。
+            stats["反包tag:未启用"] = 1
             return [], stats
         if not cur15:
+            stats["反包tag:no_cur15"] = 1
             return [], stats
         cur15 = int(cur15)
         if cur15 <= self._last_ts:

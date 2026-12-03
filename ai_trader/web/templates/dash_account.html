@@ -13,6 +13,7 @@
    精确值一律落在底部证据带（那层是「如实」的唯一承载）。
    令牌：登录态页面拿得到服务端现值（token 或全局 cfg_token），
    与 board.js 的 ?token= / localStorage 规则叠加使用，后端的鉴权方式不用改。 #}
+<div id="acct-wrap">
 <div id="acct-root" data-token="{{ token|default(auth_token|default(cfg_token, true), true)|e }}">
 
   <canvas id="acct-canvas" aria-label="账户数据流场：核心=权益，轨道=挂单，河流=事件"></canvas>
@@ -139,7 +140,24 @@
     <div id="acct-side-body"></div>
   </aside>
 
-  {# 层 6 · 决策流三块（2026-12-03 用户要求：信号、决策流、计算过程、结果
+  {# 层 5 · 证据带：默认 1 行（最新一条），L 或点击展开到 40% #}
+  <section id="acct-drawer" aria-label="证据带">
+    <div id="acct-drawer-head">
+      <span class="d-title">证据带</span>
+      <input id="acct-search" type="search" autocomplete="off" spellcheck="false"
+             placeholder="搜索 kind / client_id / 金额（如 ORDER_FILLED、aos_、0.02）">
+      <span id="acct-count">0 条</span>
+      <span class="d-tip">点一行复制 · L 收起</span>
+    </div>
+    <div id="acct-latest" title="点击展开证据带 (L)">
+      <span class="t">--</span><span class="k">--</span><span class="x">等待 /ws/account 数据…</span>
+    </div>
+    <div id="acct-list"></div>
+  </section>
+
+  <div id="acct-toast" class="acct-hide"></div>
+</div>
+  {# 层 6 · 决策流三块（右侧独立分栏，**不覆盖**流场动画）（2026-12-03 用户要求：信号、决策流、计算过程、结果
      都在账户流场显示）。数据只来自 /api/trade/decisions，前端不重算任何数字。
 
      ★ 为什么三块并排而不是叠在 canvas 上：
@@ -163,23 +181,6 @@
       <div id="flow-sizing"></div>
     </section>
   </div>
-
-  {# 层 5 · 证据带：默认 1 行（最新一条），L 或点击展开到 40% #}
-  <section id="acct-drawer" aria-label="证据带">
-    <div id="acct-drawer-head">
-      <span class="d-title">证据带</span>
-      <input id="acct-search" type="search" autocomplete="off" spellcheck="false"
-             placeholder="搜索 kind / client_id / 金额（如 ORDER_FILLED、aos_、0.02）">
-      <span id="acct-count">0 条</span>
-      <span class="d-tip">点一行复制 · L 收起</span>
-    </div>
-    <div id="acct-latest" title="点击展开证据带 (L)">
-      <span class="t">--</span><span class="k">--</span><span class="x">等待 /ws/account 数据…</span>
-    </div>
-    <div id="acct-list"></div>
-  </section>
-
-  <div id="acct-toast" class="acct-hide"></div>
 </div>
 <script src="/static/account.js"></script>
 <script src="/static/account_flow.js"></script>

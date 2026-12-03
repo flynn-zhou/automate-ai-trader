@@ -1,36 +1,55 @@
 /* 账户流场 · 决策流三块（2026-12-03）
  *
- * ★★ 布局纪律：`#acct-root` 是 `position:relative; overflow:hidden` 的画布容器，
- *    `#acct-hud`（EQUITY / AVAIL 那一行）是 `position:absolute; top:10px; z-index:4`。
- *    我第一次把三块写成**普通流式元素**，它以 top:0 起排，正好压住 HUD 那一行
- *    —— 这是「新块放进容器却没参与它的定位体系」造成的重叠，不是 z-index 问题。
+ * ★★ 布局定稿：**左右分栏，互不遮挡**。
  *
- *    现在的定位：贴在 HUD 之下（top:46px），z-index:3（低于 HUD 的 4），
- *    半透明 + 模糊底，画布仍然透得出来。窄屏时自动缩为单列并降高度。
+ *    ┌──────────────────────────────┬──────────────────┐
+ *    │  #acct-root（流场动画）        │  #acct-flow      │
+ *    │   · canvas 圆形数据流场        │   策略塔  8 通道   │
+ *    │   · HUD  EQUITY/AVAIL/…       │   信号总线        │
+ *    │   · 现价 / 状态 chips         │   定仓演算        │
+ *    │                              │                  │
+ *    │   证据带（底部，占满左栏）      │  （可独立滚动）    │
+ *    └──────────────────────────────┴──────────────────┘
+ *
+ *   历史教训（写在这里防复发）：
+ *     · 第 1 版：三块写成流式元素塞进 `#acct-root` → 和 absolute 的 HUD 重叠。
+ *     · 第 2 版：改成 absolute 贴在 HUD 下方 → 文字不重叠了，但**盖住了
+ *       中间的圆形流场动画**，而且 canvas 是按 `ROOT.clientWidth` 定尺寸的
+ *       （account.js:471），所以「用 CSS 把 canvas 缩窄」根本不生效 ——
+ *       必须缩它爹。所以第 3 版才改成**真正的两栏**：让 `#acct-root` 自己变窄。
  */
 
-/* ---------------- 容器 ---------------- */
+/* ---------------- 分栏容器 ---------------- */
+#acct-wrap {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  align-items: stretch;
+}
+#acct-wrap > #acct-root {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* ---------------- 右侧决策流栏 ---------------- */
 #acct-flow {
-  position: absolute;
-  left: 14px;
-  right: 14px;
-  top: 46px;
-  z-index: 3;
-  max-height: 40vh;
+  flex: 0 0 392px;
+  width: 392px;
+  min-width: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 10px 12px 14px;
   overflow-y: auto;
-  padding: 8px 10px 10px;
-  display: grid;
-  grid-template-columns: 268px minmax(0, 1fr) minmax(0, 1fr);
-  gap: 12px;
-  border-radius: 8px;
-  background: rgba(6, 11, 17, .62);
-  -webkit-backdrop-filter: blur(3px);
-  backdrop-filter: blur(3px);
-  border: 1px solid rgba(120, 160, 200, .10);
+  background: linear-gradient(180deg, #070c12 0%, #05080d 100%);
+  border-left: 1px solid rgba(120, 160, 200, .14);
   font: 12px/1.45 var(--acct-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   color: var(--acct-dim, #93a7bb);
-  box-sizing: border-box;
+  z-index: 2;
 }
+#acct-flow > section { min-width: 0; }
 #acct-flow .fl-title {
   display: flex;
   align-items: baseline;
@@ -51,7 +70,7 @@
 #flow-tower { display: flex; flex-direction: column; gap: 3px; }
 .ft-row {
   display: grid;
-  grid-template-columns: 46px minmax(0, 1fr) 54px 20px 54px;
+  grid-template-columns: 44px minmax(0, 1fr) 52px 18px 52px;
   align-items: center;
   gap: 6px;
   padding: 3px 6px;
@@ -76,24 +95,23 @@
 .ft-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ft-state { font-size: 11px; opacity: .92; white-space: nowrap; }
 .ft-cnt {
-  font-size: 11px; text-align: right; font-variant-numeric: tabular-nums;
-  opacity: .78;
+  font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; opacity: .78;
 }
-.ft-ts { font-size: 11px; opacity: .5; font-variant-numeric: tabular-nums; text-align: right; }
+.ft-ts {
+  font-size: 11px; opacity: .5; font-variant-numeric: tabular-nums; text-align: right;
+}
 
-/* 在管：绿；被拦：橙；空转：灰但**仍在呼吸** —— 空转看得见，但不冒充在干活 */
+/* 在管：绿；被拦：橙；空转：灰但**仍在呼吸**（空转看得见，不冒充在干活） */
 .ft-live .ft-bar { background: #2fbf71; box-shadow: 0 0 8px rgba(47, 191, 113, .45); }
 .ft-live .ft-state { color: #2fbf71; }
 .ft-live .ft-cnt { color: #8fe3b6; }
 .ft-blocked .ft-bar { background: #e0913a; box-shadow: 0 0 8px rgba(224, 145, 58, .4); }
 .ft-blocked .ft-state { color: #e0913a; }
 .ft-blocked .ft-cnt { color: #e8b273; }
-.ft-idle { opacity: .58; }
+.ft-idle { opacity: .58; animation: ft-breathe 3.6s ease-in-out infinite; }
 .ft-idle .ft-bar { background: #44515f; }
 .ft-idle .ft-bar::after { animation-duration: 4.4s; opacity: .45; }
-.ft-idle .ft-state { color: #7d8b9a; }
-.ft-idle .ft-cnt { color: #7d8b9a; }
-.ft-idle { animation: ft-breathe 3.6s ease-in-out infinite; }
+.ft-idle .ft-state, .ft-idle .ft-cnt { color: #7d8b9a; }
 
 @keyframes ft-sweep {
   from { transform: translateX(-100%); }
@@ -103,18 +121,15 @@
   0%, 100% { opacity: .46; }
   50%      { opacity: .72; }
 }
-@media (prefers-reduced-motion: reduce) {
-  .ft-bar::after, .ft-idle { animation: none; }
-}
 
 /* ---------------- 信号总线 ---------------- */
 #flow-bus {
   display: flex; flex-direction: column; gap: 2px;
-  max-height: 34vh; overflow-y: auto;
+  max-height: 30vh; overflow-y: auto;
 }
 .fb-item {
   display: grid;
-  grid-template-columns: 8px 56px minmax(0, 116px) minmax(0, 1fr);
+  grid-template-columns: 8px 54px minmax(0, 104px) minmax(0, 1fr);
   align-items: baseline;
   gap: 6px;
   padding: 2px 4px;
@@ -138,19 +153,13 @@
   0%, 100% { box-shadow: 0 0 0 0 rgba(90, 170, 220, 0); background: #33414f; }
   50%      { box-shadow: 0 0 7px 2px rgba(90, 170, 220, .38); background: #4c6c86; }
 }
-@media (prefers-reduced-motion: reduce) {
-  .fb-idle .fb-dot { animation: none; }
-}
 .fb-t { opacity: .55; font-variant-numeric: tabular-nums; }
 .fb-k { color: #cfdae6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fb-x { opacity: .72; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fb-blocked .fb-x { color: #e8b273; opacity: .95; }
 
 /* ---------------- 定仓演算 ---------------- */
-#flow-sizing {
-  display: flex; flex-direction: column; gap: 6px;
-  max-height: 34vh; overflow-y: auto;
-}
+#flow-sizing { display: flex; flex-direction: column; gap: 6px; }
 .fs-card {
   padding: 6px 8px;
   border-radius: 6px;
@@ -168,16 +177,30 @@
   color: var(--acct-dim, #93a7bb); opacity: .8;
 }
 
-/* 矮屏：收到屏幕下半部分之外就不再挤画布 */
-@media (max-height: 720px) {
-  #acct-flow { max-height: 34vh; top: 44px; }
-  #flow-bus, #flow-sizing { max-height: 26vh; }
+/* ---------------- 现价无源态（追加规则，不改 account.css） ---------------- */
+.acct-px.px-nosrc .px-v {
+  font-size: 15px;
+  font-weight: 600;
+  opacity: .5;
+  letter-spacing: 1.5px;
 }
-/* 窄屏：三块竖排 */
+
+/* ---------------- 响应式 ---------------- */
+@media (max-width: 1180px) {
+  #acct-flow { flex-basis: 340px; width: 340px; }
+}
+/* 窄屏：上下布局（流场在上，三块在下），仍有各自独立区域 */
 @media (max-width: 980px) {
+  #acct-wrap { flex-direction: column; }
   #acct-flow {
-    grid-template-columns: 1fr;
-    max-height: 46vh;
+    flex: 0 0 auto;
+    width: auto;
+    height: 42vh;
+    border-left: 0;
+    border-top: 1px solid rgba(120, 160, 200, .14);
   }
-  #flow-bus, #flow-sizing { max-height: 18vh; }
+  #flow-bus, #flow-sizing { max-height: 20vh; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ft-bar::after, .ft-idle, .fb-idle .fb-dot { animation: none; }
 }

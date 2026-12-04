@@ -113,7 +113,7 @@ def main():
                 pl, why = P.DETECTORS[kind](len(seq) - 1, ctx, params, d)
                 if pl is None or int(pl.effective_claim_ts) != int(cur15):
                     continue
-                if not P.WINDOW_GATE.get(kind, True):
+                if not P.window_gate_enabled(kind):
                     continue
                 bg = P.background_of(kind, pl.direction)
                 space = P.CLAIM_MS.get(str(getattr(pl, "bar_space", "15m")), M15)

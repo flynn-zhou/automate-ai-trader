@@ -1831,6 +1831,47 @@ BAR_SPACE: Dict[str, str] = {
 #:   镜像版（上涨里摸顶做空）同理，按 **kind** 豁免，不是按方向。
 WINDOW_GATE: Dict[str, bool] = {KIND_WICKS: False}
 
+
+def _build_variant_to_base() -> Dict[str, str]:
+    """变体名 → 基准 kind 的反查表（三种形态 × 基准/镜像）。"""
+    out: Dict[str, str] = {}
+    for base in BAR_SPACE:                    # 三条基准 kind 的唯一来源
+        out[str(base)] = str(base)
+        out[mirror_kind(str(base))] = str(base)
+    return out
+
+
+#: ★ 只用于「把 `Plan.kind` 归一回基准 kind」，**不是**第二份 WINDOW_GATE。
+_VARIANT_TO_BASE: Dict[str, str] = _build_variant_to_base()
+
+
+def window_gate_enabled(kind: str) -> bool:
+    """`WINDOW_GATE` 的**唯一**查询入口：先归一化到基准 kind，再查表。
+
+    ★★ ZERO-8（2026-12-04）：为什么必须有一个入口函数，而不是直接查字典。
+
+      `Plan.kind` 存的是**变体名**（`_variant_name()` 产出，例如
+      「上涨三引线假突破限价单」），而 `WINDOW_GATE` 的键是**基准 kind**
+      （`KIND_WICKS` =「下跌三引线假突破限价单」）。
+
+      于是 `WINDOW_GATE.get(plan.kind, True)` 对镜像版**取到默认值 True**：
+      同一个形态，基准版免闸、镜像版受闸 —— 与上面注释声明的
+      「按 kind 豁免，不是按方向」**正好相反**，而且**不报错**。
+
+      实测边界（ZERO-3 §5 报的「真缺陷」要收窄）：
+        · 生产检测循环（本文件 `detect_all`）查的是 `kind`（基准），
+          所以**生产闸本身是对称的**，计划数不受影响；
+        · 不对称只出现在**按 `plan.kind` 查表**的地方，
+          实测就是诊断函数 `tools/bt_zero_placebo.py: gate_report()`。
+      但那是个**随时会炸的地雷**：任何新代码照抄 `WINDOW_GATE.get(plan.kind, True)`
+      都会静默变成「按方向豁免」。所以把它收成一个入口。
+
+    语义：未登记的 kind 一律 `True`（受闸）—— 这是**保守**默认，
+    新形态不会意外绕过窗口约束。
+    """
+    k = _VARIANT_TO_BASE.get(str(kind), str(kind))
+    return bool(WINDOW_GATE.get(k, True))
+
 #: 前置条件闸判「价格在 ema 哪一侧」时用的那条线。**显式常量，唯一来源。**
 #:
 #: ★★ 2026-12-02（GLINE-1）：这里原来是一条**按数据可用性降级**的链 ——
@@ -2391,7 +2432,10 @@ def detect_all(ctx: PlanContext,
         for i in range(len(seq)):
             wkey = None
             # ★ 三引线这类「自带状态机的结构形态」不进窗口闸（见 WINDOW_GATE）。
-            if ctx.windows is not None and WINDOW_GATE.get(kind, True):
+            # ★ 必须走 `window_gate_enabled`，不许直接 `WINDOW_GATE.get(...)`：
+            #   这里传的是基准 `kind`（碰巧是对的），但下一处照抄的人很可能
+            #   传 `label` / `plan.kind`（变体名）→ 静默变成按方向豁免。ZERO-8。
+            if ctx.windows is not None and window_gate_enabled(kind):
                 ts = int(seq[i].ts) + space_ms      # 用**收盘**时刻判窗口
                 w = ctx.window_at(ts)
                 if w is None or (bg is not None and w.direction != bg):

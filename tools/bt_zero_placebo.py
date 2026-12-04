@@ -466,26 +466,32 @@ def detect(ctx, params, require_window: bool):
 def gate_report(plans: Sequence[Any]) -> Dict[str, bool]:
     """每种实际出现的 kind 在 `WINDOW_GATE` 里被判成了什么。
 
-    ★ 这个表是本轮的副产品，但它验出了一个**真实的不对称**：
+    ★★ ZERO-8（2026-12-04）更正：这里原来写的是「验出了一个真实的不对称」，
+      并把 `WINDOW_GATE.get(pl.kind, True)` 的结果当成生产行为报了出表。
+      **那是错的，本函数自己才是那个 bug。**
 
-      `WINDOW_GATE = {KIND_WICKS: False}` 的注释写「镜像版（上涨里摸顶做空）
-      同理，按 **kind** 豁免，不是按方向」。但 `include_mirror=True` 产出的
-      镜像计划，其 `kind` 是 `_variant_name()` 生成的**变体名**，
-      `WINDOW_GATE.get(变体名, True)` 取到默认值 **True**。实测：
+      生产检测循环（`pending_plan.detect_all`）查的是**基准 kind**
+      （`WINDOW_GATE.get(kind, True)`，`kind` 恒为 KIND_WICKS 等三选一），
+      所以真实的生产闸**对两个方向一视同仁** —— 三引线两个方向都免闸。
 
-          _variant_name(KIND_WICKS, up)   = 下跌三引线…  → 免闸
-          _variant_name(KIND_WICKS, down) = 上涨三引线…  → **受闸**
+      不对称只存在于「按 `pl.kind` 查表」的地方：`pl.kind` 是变体名
+      （「上涨三引线…」），查不到 → 取默认 `True` → 报「受闸」。
+      也就是说 ZERO-3 §5 那张「实测」表，测的是本函数自己的查法，
+      不是生产行为。
 
-      即「做空三引线」免闸、「做多三引线」受闸 —— 与注释声明的「两者同理」
-      相反，而且不报错。这正是本项目反复出现的形状：**判据按一种情况推导，
-      适用范围却是全部**。
+      反过来验一次就清楚：ZERO-3 的消融里「关掉窗口闸」之后
+      **三引线两个方向的 n 都逐位不变**（485 / 480）。若镜像版真的受闸，
+      关闸必然让它变多。它没变 → 生产里它本来就没被闸到。
 
-      本函数只负责把实际查表结果**照实打出来**用于对账，不在这里修它：
-      改闸会改变生产总体，必须单独一件、单独验证（见报告「处置」一节）。
+      现在改走 `P.window_gate_enabled()`（唯一入口，先归一化到基准 kind），
+      使这张表**反映生产行为**。
     """
     out: Dict[str, bool] = {}
+    fn = getattr(P, "window_gate_enabled", None)
     for pl in plans:
-        out.setdefault(str(pl.kind), P.WINDOW_GATE.get(pl.kind, True))
+        k = str(pl.kind)
+        out.setdefault(k, bool(fn(k)) if fn else
+                       P.WINDOW_GATE.get(k, True))
     return out
 
 

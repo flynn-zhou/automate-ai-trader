@@ -292,29 +292,33 @@ class TestPremises:
 # ======================================================================
 
 class TestWindowGate:
-    def test_基准版免闸且镜像版被闸(self):
-        """★ 这条测的是一个**真实存在的不对称**，不是期望行为。
+    def test_基准版与镜像版必须同时免闸(self):
+        """★ ZERO-8 修好之后，这条由「钉缺陷」改成「钉正确行为」。
 
-        `WINDOW_GATE = {KIND_WICKS: False}` 的注释写「镜像版（上涨里摸顶做空）
-        同理，按 **kind** 豁免，不是按方向」。可是 `include_mirror=True` 产出的
-        镜像计划，其 `kind` 是 `_variant_name()` 生成的**变体名**，于是
-        `WINDOW_GATE.get(变体名, True)` 取到默认值 True → 镜像**被闸住了**。
+        原版断言 `rep[镜像] is True`（镜像被闸），并在 docstring 里写明
+        「如果将来有人修好它，这条测试会红，提醒他同时更新报告里的结论」。
+        这一天到了 —— 它确实红了，也确实是同一件事。
 
-        实测（三引线，基准方向 up）：
-            _variant_name(KIND_WICKS, up)   = 下跌三引线…  → 免闸
-            _variant_name(KIND_WICKS, down) = 上涨三引线…  → **受闸**
+        ★★ 但要更正一个判断（ZERO-8 取证结论）：
+          原 docstring 说这是「真实存在的不对称」，把 `gate_report()` 的输出
+          当成了**生产行为**。**那是错的。** 生产检测循环查的是基准 `kind`
+          （`WINDOW_GATE.get(kind, True)`，`kind` 恒为三选一），所以生产闸
+          本来就对称；不对称只存在于「按 `pl.kind` 查表」的地方，也就是
+          `gate_report()` 自己。
 
-        也就是说「做空三引线」免闸、「做多三引线」受闸，而注释声明两者同理。
+          反证：ZERO-3 的消融里「关掉窗口闸」后三引线两向 n 逐位不变
+          （485/480）。若镜像版真被闸住，关闸必然让它变多 —— 它没变。
 
-        测试钉在这里是为了：如果将来有人修好它（把变体名也登记进去，或在
-        查表前归一到基准 kind），这条测试会红，提醒他同时更新报告里的结论。
+          现在 `gate_report()` 走 `P.window_gate_enabled()`，
+          这张表**反映生产行为**，两个方向必须一致。
         """
         base = _plan(kind=P._variant_name(P.KIND_WICKS, P.UP))
         mirror = _plan(kind=P._variant_name(P.KIND_WICKS, P.DOWN))
         rep = Z.gate_report([base, mirror])
         assert base.kind != mirror.kind            # 名字确实是两个
         assert rep[base.kind] is False             # 基准版（下跌三引线）：免闸
-        assert rep[mirror.kind] is True            # 镜像版（上涨三引线）：被闸
+        assert rep[mirror.kind] is False, \
+            "镜像版被闸了 —— 按方向豁免（缺陷复活）"
 
     def test_gate_report按实际出现的kind逐条列(self):
         plans = [_plan(kind=P.KIND_INVERSE_V),

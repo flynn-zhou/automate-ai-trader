@@ -80,7 +80,7 @@ def ctx_at(cur15, b15, b5, b1h, tags, vols, book):
 def why_filtered(pl, ctx):
     """复现 detect_all 里的窗口闸，说清这条计划为什么被丢。"""
     kind = pl.kind
-    if not P.WINDOW_GATE.get(kind, True):
+    if not P.window_gate_enabled(kind):  # ZERO-8: kind=pl.kind 是变体名，必须归一
         return "该形态不进窗口闸（不应该被丢）"
     bg = P.background_of(kind, pl.direction)
     space = P.CLAIM_MS.get(str(getattr(pl, "bar_space", "15m")), M15)

@@ -63,8 +63,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bt_zero_decomp as _D                        # noqa: E402
 
 #: 去极值滚动均值的默认参数。**这两个数是待评审的候选，不是定论。**
-DEFAULT_WIN = 24          # 24 × 5m = 2 小时
-DEFAULT_TRIM = 2          # 两端各去 2 根（≈8.3%）
+DEFAULT_WIN = 12          # 12 根 5m = 1 小时（用户 2026-12-04 定）
+DEFAULT_DROP_LOW = 2      # 去掉最小的 2 个
+DEFAULT_DAMP = 0.8        # 最高的那根按 80% 计入（打 8 折，不删掉）
 #: 用户口述的两个量级，用来做「有多少时间处于这个状态」的参照点。
 REF_THRESHOLDS = (0.1, 0.2, 0.3, 0.5, 1.0, 2.0)   # 单位：%（与曲线同单位）
 
@@ -91,29 +92,67 @@ def bar_vol_cc(bar, prev):
     return abs(float(bar.c) / pc - 1.0)
 
 
-def trimmed_mean(vals, win, trim):
-    """窗口内两端各去 `trim` 个极值后取均值。
+def avg_damped(vals, win=DEFAULT_WIN, drop_low=DEFAULT_DROP_LOW,
+               damp=DEFAULT_DAMP):
+    """用户的波动率算法（2026-12-04 定稿，**这是唯一口径**）。
 
-    ★ 为什么必须去极值：单根插针能在一片平静里造出一个巨大的 `hl`。
-      不去极值，一次插针会把随后 2 小时的波动率读数整体抬高，
-      于是「按波动率换周期」会被一根针触发。这正是用户提「去掉最小最大」的原因。
+    取最近 `win` 根 → **去掉最小的 `drop_low` 个** → 剩下 `win - drop_low` 个
+    → 其中**最高的那根乘 `damp`（打 8 折，但仍然在样本里）** → 取均值。
 
-    返回 `None` 的条件：样本不足 `2*trim + 1`。**不足就返回 None，
-    不许拿更短的窗口顶上** —— 那会让曲线在样本头部出现一段假的低波动。
+    默认 12 根、去 2、打 8 折 → 恰好是 **10 个样本的平均**。
+
+    ## 为什么这么设计（用户原话）
+
+    > 如果还是取最近12根，拿出最高波动率的那根，只用80%的波动率，
+    > 去掉最小的2个波动率，相当于是10根取平均值 —— 因为我们关心的还是平均波动率。
+
+    ## 两个必须记住的性质（实测，别猜）
+
+    1. **`damp=0.8` 的影响很小**：只作用在 `win-drop_low` 个样本里的 1 个。
+       实测某一根上：不去最小值 0.495% → 去最小 2 个 0.5348% → 再打 8 折
+       **0.5192%**。即「去最小 2 个」抬高 **+8.0%**，「最高打 8 折」只压回
+       **−2.9%**，净 **+4.9%**。
+       → 这个组合的真实效果是**抬高读数**，不是压制尖峰。
+         要真压尖峰，`damp` 得显著小于 0.8，或者对最高的 2~3 根一起打折。
+    2. **样本不足返回 `None`**，不许拿更短的窗口顶上 —— 那会在曲线头部
+       造出一段假的读数。
+
+    与旧实现的区别（重要）：旧版是「砍掉最高 20%」（12 根只留 7 个，
+    58%）。用户要的是「留 10 个、最高那根打折」，不是砍掉。
     """
-    xs = [float(v) for v in vals if v is not None]
-    if len(xs) < int(win):
+    seg = vals[-int(win):]
+    if len(seg) < int(win):
         return None
-    seg = xs[-int(win):]
-    t = int(trim)
-    if t > 0:
-        seg = sorted(seg)[t:len(seg) - t]
-    if not seg:
+    xs = [float(v) for v in seg if v is not None]
+    if len(xs) < int(win):
+        # 有 None（例如首根没有 prev）→ 样本不足，如实返回 None
+        return None
+    s = sorted(xs)[int(drop_low):]
+    if len(s) < 2:
+        return None
+    s[-1] = s[-1] * float(damp)
+    return sum(s) / len(s)
+
+
+def median_of(vals, win):
+    """中位数（**对照用，不是发布口径**）。"""
+    seg = [float(v) for v in vals[-int(win):] if v is not None]
+    if len(seg) < int(win):
+        return None
+    seg.sort()
+    return seg[len(seg) // 2]
+
+
+def mean_of(vals, win):
+    """朴素均值（**对照用，不是发布口径**）。"""
+    seg = [float(v) for v in vals[-int(win):] if v is not None]
+    if len(seg) < int(win):
         return None
     return sum(seg) / len(seg)
 
 
-def curve(bars, win=DEFAULT_WIN, trim=DEFAULT_TRIM, scale=100.0):
+def curve(bars, win=DEFAULT_WIN, drop_low=DEFAULT_DROP_LOW,
+          damp=DEFAULT_DAMP, scale=100.0):
     """逐根推进的波动率曲线。返回 [{ts, n, v_hl, v_cc}]。
 
     ★ 「逐根推进」的定义：第 i 根收盘时，只用 **i 及之前** 的 `win` 根。
@@ -128,8 +167,8 @@ def curve(bars, win=DEFAULT_WIN, trim=DEFAULT_TRIM, scale=100.0):
         raw_hl.append(h)
         raw_cc.append(c)
         prev = b
-        v_hl = trimmed_mean(raw_hl[-int(win):], win, trim)
-        v_cc = trimmed_mean(raw_cc[-int(win):], win, trim)
+        v_hl = avg_damped(raw_hl[-int(win):], win, drop_low, damp)
+        v_cc = avg_damped(raw_cc[-int(win):], win, drop_low, damp)
         out.append(dict(ts=int(b.ts),
                         n=min(len(raw_hl), int(win)),
                         v_hl=None if v_hl is None else v_hl * scale,
@@ -203,12 +242,13 @@ def run(args):
     if args.days:
         cut = bars[-1].ts - int(args.days) * 86400_000
         bars = [b for b in bars if b.ts >= cut]
-    cv = curve(bars, args.win, args.trim)
+    cv = curve(bars, args.win, args.drop_low, args.damp)
     valid = [p for p in cv if p["v_hl"] is not None]
 
     print("=" * 92)
-    print("5m 波动率曲线 —— %.1f 天 / %d 根 / 窗口 %d 根 / 去极值 %d 根"
-          % (len(bars) * 300_000 / 86400_000, len(bars), args.win, args.trim))
+    print("5m 波动率曲线 —— %.1f 天 / %d 根 / 窗口 %d 根 / 去最小 %d 个 / 最高打 %.0f%% 折"
+          % (len(bars) * 300_000 / 86400_000, len(bars), args.win,
+             args.drop_low, args.damp * 100.0))
     print("=" * 92)
     print()
     if not valid:
@@ -283,9 +323,9 @@ def run(args):
         print("| 窗口 | 时长 | 中位 | p90 | p99 | 最大 | >1% 占时 | >2% 占时 |")
         print("|---|---|---|---|---|---|---|---|")
         for w in (6, 12, 24, 48, 96):
-            if w < 2 * args.trim + 1:
+            if w <= args.drop_low + 1:
                 continue
-            c2 = curve(bars, w, args.trim)
+            c2 = curve(bars, w, args.drop_low, args.damp)
             v2 = [p["v_hl"] for p in c2 if p["v_hl"] is not None]
             if not v2:
                 continue
@@ -371,7 +411,7 @@ def run(args):
         print()
         print(json.dumps(dict(
             days=len(bars) * 300_000 / 86400_000, n_bars=len(bars),
-            win=args.win, trim=args.trim,
+            win=args.win, drop_low=args.drop_low, damp=args.damp,
             dist={k: {q: pct([p[k] for p in valid if p[k] is not None], q)
                       for q in (.1, .5, .9, .99)}
                   for k in ("v_hl", "v_cc")},
@@ -390,9 +430,11 @@ def main(argv=None) -> int:
                     default=os.path.join(_root, "data/market_range.db"))
     ap.add_argument("--days", type=int, default=117)
     ap.add_argument("--win", type=int, default=DEFAULT_WIN,
-                    help="滚动窗口（根 5m K），默认 24 = 2 小时")
-    ap.add_argument("--trim", type=int, default=DEFAULT_TRIM,
-                    help="两端各去掉多少根极值，默认 2")
+                    help="滚动窗口（根 5m K），默认 12 = 1 小时")
+    ap.add_argument("--drop-low", type=int, default=DEFAULT_DROP_LOW,
+                    help="去掉最小的几个波动率，默认 2")
+    ap.add_argument("--damp", type=float, default=DEFAULT_DAMP,
+                    help="最高那根乘多少，默认 0.8（打 8 折，不删掉）")
     ap.add_argument("--windows", choices=("off", "on"), default="off")
     ap.add_argument("--vol-mult", type=float, default=None)
     ap.add_argument("--sweep", action="store_true",
@@ -405,8 +447,9 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.export and not args.out:
         raise SystemExit("--export 需要同时给 --out")
-    if args.win < 2 * args.trim + 1:
-        raise SystemExit("--win 必须 >= 2*--trim + 1")
+    if args.win <= args.drop_low + 1:
+        raise SystemExit("--win 必须 > --drop-low + 1")
+
     if args.vol_mult is None:
         import ai_trader.trading.pending_plan as P
         args.vol_mult = float(P.WINDOW_VOL_MULT)

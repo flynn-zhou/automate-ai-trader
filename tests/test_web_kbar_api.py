@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+import io
 import sqlite3
 import sys
 
@@ -385,3 +386,101 @@ def test_vol_limit_is_clamped(c):
 def test_vol_rejects_bad_limit(c):
     r = c.get("/admin/api/kbar/vol?limit=abc")
     assert r.status_code == 400
+
+
+# -------------------------------------------- 七、面板脚本（静态检查）
+_VOL_TPL = None
+
+
+def _vol_tpl():
+    global _VOL_TPL
+    if _VOL_TPL is None:
+        import os
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        p = os.path.join(root, "ai_trader", "web", "templates", "_vol_curve.html")
+        _VOL_TPL = io.open(p, encoding="utf-8").read()
+    return _VOL_TPL
+
+
+def _vol_js():
+    """取出模板里的内联脚本（先剥 Jinja 注释，注释里也有 <script src=...>）。"""
+    import re
+    body = re.sub(r"\{#.*?#\}", "", _vol_tpl(), flags=re.S)
+    blocks = re.findall(r"<script>(.*?)</script>", body, re.S)
+    assert blocks, "面板模板里没有内联脚本"
+    return blocks[-1]
+
+
+def test_vol_panel_waits_for_echarts():
+    """★ 本页面 echarts 的内联脚本**在面板之后**才出现，所以必须「等」不能「判死」。
+
+    实测（生产 /admin/ 渲染后的行号）：面板脚本在第 848 行，
+    `<script src=".../echarts.min.js">` 在第 991 行。
+    第一版写成「`if (!window.echarts)` 就报错」，用户看到的是
+    「图表库 echarts 未加载，无法绘制」—— 而它几毫秒后就到了。
+
+    这条测试钉住：脚本里必须有轮询等待，且必须有超时上限。
+    """
+    js = _vol_js()
+    assert "setTimeout(boot" in js, "没有等待 echarts 的重试，会误报「未加载」"
+    assert "window.echarts" in js
+    # 必须有超时兜底，否则 echarts 真坏了就无限空转
+    assert "waited" in js and ">" in js
+    # 反例：不许「一上来没有就直接报错」
+    assert "if (!window.echarts || !el)" not in js
+
+
+def test_vol_panel_does_not_reload_echarts():
+    """页面别处已经引了 echarts，面板不许再引一次（多下 1MB）。
+
+    断言前必须先剥掉 Jinja 注释 {# ... #} —— 注释里**故意**写了
+    echarts.min.js 这个名字做解释，不剥会误判成「又引了一次」。
+    """
+    import re
+    body = re.sub(r'\{#.*?#\}', '', _vol_tpl(), flags=re.S)
+    # 只查 <script src=...> 标签，不查文案：错误提示里**故意**写了
+    # /static/vendor/echarts.min.js，那不是「又引了一次」。
+    tags = re.findall(r'<script[^>]*src=[^>]*>', body)
+    assert not [t for t in tags if 'echarts' in t], tags
+
+
+def test_vol_panel_uses_utc8_not_browser_tz():
+    """时间轴必须显式按 UTC+8 算。
+
+    服务器与用户都在北京时区，但看页面的人可能在世界任何地方；
+    用 `getHours()` 会按浏览器本地时区偏移，同一份数据两个人看到不同时间。
+    """
+    js = _vol_js()
+    assert "getUTCHours" in js
+    assert "3600 * 1000" in js or "3600000" in js
+
+
+def test_vol_panel_does_not_aggregate():
+    """前端不许自己聚合 —— 后端已经逐根 5m 给点，聚合是后端的责任。"""
+    js = _vol_js()
+    for bad in ("Math.floor(ts / 3600000", "reduce(", "groupBy"):
+        assert bad not in js, "前端出现了聚合迹象：%s" % bad
+
+
+def test_vol_panel_behavior_harness_passes():
+    """★ 把这个面板**真跑一遍**（node + 最小 DOM 桩），不只查语法。
+
+    生产上已经因为这个面板挂过一次：echarts 在脚本之后才加载，而第一版
+    「一上来没有就报错」→ 用户看到「图表库 echarts 未加载，无法绘制」。
+    静态检查（assert 字符串存在）挡不住这种时序 bug，必须跑。
+    """
+    import os
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("本机没有 node，跳过面板行为检查")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = os.path.join(root, "tools", "check_vol_panel.js")
+    # 必须显式指定 utf-8：Windows 上默认按 GBK 解码，
+    # 输出里的 ✅ 会直接抛 UnicodeDecodeError。
+    r = subprocess.run([node, script], capture_output=True, timeout=120,
+                       encoding="utf-8", errors="replace")
+    assert r.returncode == 0, (r.stdout or "") + (r.stderr or "")
+    assert "✅" in r.stdout

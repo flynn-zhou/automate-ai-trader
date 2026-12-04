@@ -9,6 +9,17 @@
      最近 12 根 → 去掉最小的 2 个 → 剩 10 个 → 最高那根 ×0.8 → 取均值
 
    ⚠ 这条线**目前只是记录，不参与任何判断**：没有阈值、不过滤信号。
+
+   ★ 关于 echarts 的加载顺序（踩过，必须记住）：
+     本页面把各面板的 <script> 内联在 body 里，而 echarts 的
+     `<script src="/static/vendor/echarts.min.js">` 在**页面更靠后**的位置
+     （实测第 991 行 vs 本段第 848 行）。所以本段执行时 `window.echarts`
+     **一定还没有**。第一版直接判定「未加载 → 报错」，用户看到的是
+     「图表库 echarts 未加载，无法绘制」，而它几毫秒后就到了。
+
+     正确做法是**等**：轮询直到 echarts 出现再初始化；等满超时仍然没有才报错。
+     等待期间显示「等待图表库…」，不许显示成失败 ——
+     「还没到」和「坏了」是两个意思，混在一起就是谎报。
 #}
 <div class="card" id="vol-card" style="margin-top:14px">
   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -28,27 +39,23 @@
     </span>
   </div>
   <div id="vol-chart" style="width:100%;height:220px;margin-top:8px"></div>
-  <div id="vol-msg" class="k" style="margin-top:4px">读取中…</div>
+  <div id="vol-msg" class="k" style="margin-top:4px">等待图表库…</div>
 </div>
 
 <script>
 (function () {
   var el = document.getElementById("vol-chart");
   var msg = document.getElementById("vol-msg");
-  if (!el) { return; }
-  if (!window.echarts) {
-    // 依赖没进来时**必须说出来**。静默 return 会留下一块空白，
-    // 看起来像「波动率一直是 0」，那是两个完全不同的意思。
-    if (msg) { msg.textContent = "图表库 echarts 未加载，无法绘制"; }
-    return;
-  }
-  var chart = echarts.init(el, null, { renderer: "canvas" });
   var last = document.getElementById("vol-last");
   var sel = document.getElementById("vol-limit");
+  if (!el) { return; }
 
-  // 时间轴按 UTC+8 显示（服务器与用户都在北京时区），
-  // 用 toISOString 之外的办法算，避免被浏览器本地时区带偏。
+  var chart = null;
+  var cache = null;          // echarts 还没到时先把数据取回来，不用等两轮
+
   function fmt(ts) {
+    // 时间轴按 UTC+8 显示（服务器与用户都在北京时区）。
+    // 用 getUTC* 而不是 getHours()，避免被浏览器本地时区带偏。
     var d = new Date(ts + 8 * 3600 * 1000);
     var p = function (n) { return (n < 10 ? "0" : "") + n; };
     return p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) + " "
@@ -56,10 +63,12 @@
   }
 
   function draw(data) {
+    if (!chart) { return; }
     var pts = data.points || [];
     if (!pts.length) {
       msg.textContent = data.hint || "暂无数据";
       chart.clear();
+      if (last) { last.textContent = "--"; }
       return;
     }
     var xs = [], vs = [], raw = [];
@@ -68,14 +77,16 @@
       vs.push(pts[i].v);
       raw.push(pts[i].raw);
     }
-    last.textContent = "末根 " + xs[xs.length - 1] + " · " + vs[vs.length - 1] + "%";
-    // 数据只到哪一天必须看得见 —— 回看模式下「图停了」不能显示成「行情安静」
-    if (data.last_ts && pts[pts.length - 1].ts < data.last_ts) {
-      last.textContent += "（落后 %s 根）"
-        .replace("%s", Math.round((data.last_ts - pts[pts.length - 1].ts) / 300000));
+    if (last) {
+      last.textContent = "末根 " + xs[xs.length - 1] + " · " + vs[vs.length - 1] + "%";
+      // 数据只到哪一天必须看得见 —— 回看模式下「图停了」不能显示成「行情安静」
+      if (data.last_ts && pts[pts.length - 1].ts < data.last_ts) {
+        var lag = Math.round((data.last_ts - pts[pts.length - 1].ts) / 300000);
+        last.textContent += "（落后 " + lag + " 根）";
+      }
     }
-    msg.textContent = pts.length + " 个点 · 每根 5m 一个点 · 参数 "
-      + "win=" + data.win + " drop_low=" + data.drop_low + " damp=" + data.damp;
+    msg.textContent = pts.length + " 个点 · 每根 5m 一个点 · 参数 win="
+      + data.win + " drop_low=" + data.drop_low + " damp=" + data.damp;
 
     chart.setOption({
       animation: false,
@@ -111,6 +122,7 @@
 
   function load() {
     var n = sel ? sel.value : 2016;
+    msg.textContent = "读取中…";
     fetch("/admin/api/kbar/vol?limit=" + n, { credentials: "same-origin" })
       .then(function (r) {
         if (!r.ok) { throw new Error("HTTP " + r.status); }
@@ -118,7 +130,8 @@
       })
       .then(function (d) {
         if (!d.ok) { throw new Error(d.error || "接口返回失败"); }
-        draw(d);
+        cache = d;
+        draw(cache);
       })
       .catch(function (e) {
         // 失败必须显式说出来。静默留白会让人以为「行情安静」，那是两个意思。
@@ -126,8 +139,26 @@
       });
   }
 
+  // 等 echarts 到位再建图。最长等 15 秒（150 × 100ms）。
+  var waited = 0;
+  function boot() {
+    if (!window.echarts) {
+      waited += 1;
+      if (waited > 150) {
+        msg.textContent = "图表库 echarts 迟迟未加载（已等 15 秒），"
+                        + "请检查 /static/vendor/echarts.min.js 是否返回 200";
+        return;
+      }
+      setTimeout(boot, 100);
+      return;
+    }
+    chart = window.echarts.init(el, null, { renderer: "canvas" });
+    window.addEventListener("resize", function () { chart.resize(); });
+    if (cache) { draw(cache); } else { load(); }
+  }
+
   if (sel) { sel.addEventListener("change", load); }
-  window.addEventListener("resize", function () { chart.resize(); });
-  load();
+  load();      // 数据先取，与等 echarts 并行
+  boot();
 })();
 </script>

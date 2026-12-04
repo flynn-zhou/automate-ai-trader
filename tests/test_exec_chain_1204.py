@@ -161,8 +161,15 @@ def test_filled_floor_order_forces_reconcile():
     st._system_stop_state = lambda: st._system_stop
     st.db = SimpleNamespace(log_risk=lambda k, d="": None)
     st.ex = SimpleNamespace(cancel_order_report=lambda **kw: _coro(rep))
+    st.pushed = []
+    st._push = lambda title, body, key="", min_gap_s=0: st.pushed.append(
+        (title, body))
     _run(E.DecisionEngine._cancel_system_stop_order(st, "test"))
     assert getattr(st, "_force_reconcile_now", False) is True
+    # ★ 必须推到手机：这正是「账与交易所刚开始分叉」的那一刻。
+    #   12-04 当时没有任何通知，等对账发现已过 3 分钟，系统直接硬停。
+    assert st.pushed, "地板单已成交却没人被通知"
+    assert "成交" in st.pushed[0][0]
 
 
 async def _coro(v):

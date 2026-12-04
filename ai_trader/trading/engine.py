@@ -10548,6 +10548,16 @@ class DecisionEngine:
                     % (oid, fq, fp, why or "-"))
             except Exception:                                # noqa: BLE001
                 logger.error("[地板] 已成交事件落库失败（继续）", exc_info=True)
+            # ★ 必须推到手机：这是「账与交易所刚开始分叉」的那一刻，
+            #   也正是 12-04 那条链的第一步。当时没有任何通知，
+            #   等对账发现时已经过了 3 分钟，系统直接硬停。
+            #   按 key 节流：同一张单只报一次，避免 3 秒循环刷屏。
+            self._push(
+                "⚠ 地板单已成交但账未记（立即对账）",
+                "单 %s 已成交 量=%s 均价=%s\n触发场景：%s\n"
+                "仓位已变动而本地账还没记 —— 已立「立刻对账」旗子，"
+                "不等 5 分钟周期。" % (oid, fq, fp, why or "-"),
+                key="floor_filled:%s" % oid, min_gap_s=600)
             # ★ 不许等下一个 3 分钟对账周期：把「立刻对账」的旗子立起来。
             self._force_reconcile_now = True
             # 单子已经成交，本地 oid 必然失效，清掉免得下一轮又去撤它
@@ -10588,6 +10598,14 @@ class DecisionEngine:
         logger.error(
             "[地板] 止损 %.2f 已被现价 %.2f 穿过 → **立即市价平仓**"
             "（不再等下一根 5m 收盘）", stop, price)
+        # 钱真的动了，人必须在手机上看到（与开仓/平仓同一类事件）。
+        # 不节流：这是每次都应该看见的动作，而且它天然低频。
+        self._push(
+            "止损穿过 · 立即市价平仓",
+            "止损 %s / 现价 %s\n仓位：%s %s\n"
+            "不等下一根 5m 收盘，已直接市价平。"
+            % (stop, price,
+               (p or {}).get("side") or "?", (p or {}).get("qty") or "?"))
         try:
             self.db.log_risk(
                 "system_stop_close_now",
@@ -10615,6 +10633,17 @@ class DecisionEngine:
                     % (stop, price))
             except Exception:                                # noqa: BLE001
                 pass
+            # ★ 这是**仓位正在裸奔**，比任何一条通知都急。
+            #   按 key 节流 60 秒：3 秒循环里平不掉会连续重试，
+            #   但人需要知道"它一直在失败"，而不是收到 20 条一样的。
+            self._push(
+                "🚨 止损穿过但平仓失败 —— 仓位仍暴露",
+                "止损 %s / 现价 %s\n仓位：%s %s\n"
+                "引擎仍会每轮重试，但请立刻人工确认交易所侧持仓。"
+                % (stop, price,
+                   (self.pos or {}).get("side") or "?",
+                   (self.pos or {}).get("qty") or "?"),
+                key="close_now_failed", min_gap_s=60)
 
     async def _maintain_system_protection(self, price: float) -> None:
         """确保**策略仓**在交易所侧有一张地板单。幂等，失败只记事件不抛。

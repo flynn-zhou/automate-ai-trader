@@ -326,6 +326,41 @@ class PendingParams:
     support_key: str = "range_soft_dn@1h"         # 做多：下方支撑
     tick_size: float = 0.1          # 一个 tick（BTCUSDT 价格 1 位小数）
 
+    # ---- 结构位 = 波动率（2026-12-04 用户裁决：甲方案）----
+    #
+    # ★★ 为什么要有这几个字段：在这之前，止损是从**杠杆**倒推出来的
+    #
+    #       max_stop_pct = sizing.derive(leverage).max_stop_distance_pct
+    #       stop = px × (max_stop_pct − 成本) / 100
+    #
+    #   于是杠杆 → 止损 → 杠杆（`resolve_leverage` 再反推）形成恒等式：
+    #   `1/(2.5×d + mmr)` 代入 `d = (1/L − mmr)/2.5` 恰好等于 L。
+    #   生产实测：44 条三引线计划的止损是 1.5464%~1.5466%（22x 那一档的
+    #   d_max 减成本），换成 83x 后变成 0.2100%。**它永远等于上限允许值，
+    #   所以行情怎么变它都不变。**
+    #
+    #   用户原话：「我明确要求止损杠杆是R算出来的……用这种算杠杆怎么着
+    #   也不可能是固定的」；「我不需要真的有上限83，计算出来该多少就多少」。
+    #
+    #   新口径（三种 R 收敛成一条）：
+    #
+    #       R      = max(15m 左侧结构位距离, k_stop × 12根5m振幅中位)
+    #       目标   = max(k_target × 12根5m振幅中位, struct_tp_discount × 对侧结构位距离)
+    #       杠杆   = 1/(safety_multiple × R% + mmr)     ← 无策略上限
+    #
+    #   ★ 两侧都用 max 不是随便对称：风险侧用 max（取更宽）而收益侧用 min
+    #     （取更窄）会把 R:R 主动压成负期望。生产实测（40398 个方向点）：
+    #     min 口径 R:R 中位 0.74、57.8% 的单子目标比止损还近；max 口径中位 1.88。
+    #
+    # ★ 为什么 k_stop=3：反包K 自己的结构止损（最低点−1tick）在 10 条实盘
+    #   计划上的中位是 0.34%，而独立算出的「3 × 5m 振幅中位」是 0.3532% ——
+    #   两条完全不同的推导路径差 4%，说明 3 正好复现了形态自己的尺度。
+    k_stop: float = 3.0             # 止损波动率乘数
+    k_target: float = 6.0           # 止盈波动率乘数
+    struct_tp_discount: float = 0.8  # 对侧结构位的折扣（不贪到顶）
+    structure_pivot: int = 3        # 15m 摆动点确认窗口（左右各几根）
+    vol5_window: int = 12           # 波动率取最近几根 5m 的振幅中位（12 = 1 小时）
+
     # ---- 交易成本（2026-11-17 新增，见 §24）
     #:
     #: ★ 为什么必须有：以前成本恒为 0，于是「R:R = 4」被当成好消息 ——
@@ -543,7 +578,10 @@ def plan_prices(order_price: float, direction: str,
                 params: Optional[PendingParams] = None,
                 *, wide: bool = False,
                 order_type: str = T.ORDER_LIMIT,
-                target_cap: Optional[float] = None) -> PricePlan:
+                target_cap: Optional[float] = None,
+                struct_stop_dist: Optional[float] = None,
+                struct_target_dist: Optional[float] = None,
+                vol5_med: Optional[float] = None) -> PricePlan:
     """算止损、止盈，**以及成本**。口径最确定的一块（用户逐条拍过）。
 
     止损宽度 = max(1h振幅 × stop_frac, 入场5m振幅 × stop_floor_mult)
@@ -579,16 +617,57 @@ def plan_prices(order_price: float, direction: str,
     amp_dist = amp_stop_distance(h1_amp, amp5, params, wide=wide)
 
     max_stop_pct = float(getattr(params, "max_stop_pct", 0.0) or 0.0)
-    dist = _stop_distance(order_price, amp_dist, params,
-                          order_type=order_type)
 
-    # 止盈：4R。按**最远止损**的 4 倍 —— 与止损同一个基准，
-    # 否则两条线各自算，R:R 又会变成算术恒等式。
-    if max_stop_pct > 0:
-        target_dist = float(order_price) * max_stop_pct / 100.0 * \
-            float(params.target_r_multiple)
+    # ★★ 甲方案（2026-12-04 用户裁决）：R 由结构位与波动率共同定，杠杆是结果。
+    #
+    #   传了 struct_* / vol5_med 就走新口径；全都没传（单元测试、engulf 等
+    #   自己的定价路径）就逐字保持老口径 —— 新口径不许"顺带改变"别的形态。
+    #
+    #   ★ 止损**不扣成本**。为什么：止损价必须落在结构位外侧（用户口径
+    #     「止损在左侧低点之外」），扣成本会把止损拉进结构内，那就不是在赌
+    #     那个结构了。成本改由「含成本的风险距离」进杠杆/定仓
+    #     （engine `_pending_size` 传的就是含成本的量），净 R 记账照旧。
+    structural = (struct_stop_dist is not None or vol5_med is not None)
+    if structural:
+        vol_stop = (float(params.k_stop) * float(vol5_med)) if vol5_med else 0.0
+        base = max(float(struct_stop_dist or 0.0), vol_stop)
+        if base <= 0:
+            # 两边都取不到（没有结构位且没有 5m 序列）→ 退回振幅口径，
+            # 而不是给 0（0 会让下游除零，且看起来像"合法计划"）。
+            base = float(amp_dist)
+        dist = base
+        vol_tgt = (float(params.k_target) * float(vol5_med)) if vol5_med else 0.0
+        struct_tgt = (float(params.struct_tp_discount) * float(struct_target_dist)
+                      if struct_target_dist else 0.0)
+        target_dist = (max(vol_tgt, struct_tgt)
+                       or float(h1_amp) * float(params.target_mult))
+        stop_rule = ("structural: max(15m_left_structure, k_stop×vol5_median)"
+                     if struct_stop_dist and vol_stop
+                     else ("structural: 15m_left_structure"
+                           if struct_stop_dist else "structural: k_stop×vol5_median"))
+        # ★ 「最终用的是哪一个」必须显式算出来，不许在 evidence 里现拼表达式：
+        #   那种三元表达式一旦优先级理解错，日志会平静地写反，而它正是排查
+        #   时第一个被读的东西。
+        stop_from = ("structure"
+                     if (struct_stop_dist or 0.0) >= vol_stop and struct_stop_dist
+                     else "vol5")
+        target_from = ("vol5" if vol_tgt >= struct_tgt and vol_tgt
+                       else ("structure" if struct_tgt else "amplitude"))
     else:
-        target_dist = float(h1_amp) * float(params.target_mult)
+        dist = _stop_distance(order_price, amp_dist, params,
+                              order_type=order_type)
+        stop_rule = ("formula: d_max - cost" if max_stop_pct > 0
+                     else "amplitude: max(1h_amp x frac, amp5 x floor)")
+        stop_from = "legacy"
+        target_from = "legacy"
+
+        # 止盈：4R。按**最远止损**的 4 倍 —— 与止损同一个基准，
+        # 否则两条线各自算，R:R 又会变成算术恒等式。
+        if max_stop_pct > 0:
+            target_dist = float(order_price) * max_stop_pct / 100.0 * \
+                float(params.target_r_multiple)
+        else:
+            target_dist = float(h1_amp) * float(params.target_mult)
 
     # ★★ 止盈上限（2026-11-20，用户口径）：
     #   「ema20 和 ema50 倾斜向下，说明预期不要太高……止盈目标不要太远」
@@ -662,8 +741,18 @@ def plan_prices(order_price: float, direction: str,
             "max_stop_pct": max_stop_pct,
             "cost_loss_pct": round(float(cost_loss) / float(order_price) * 100.0, 4)
             if order_price else 0.0,
-            "stop_rule": ("formula: d_max - cost" if max_stop_pct > 0
-                          else "amplitude: max(1h_amp x frac, amp5 x floor)"),
+            "stop_rule": stop_rule,
+            # ★ 结构位/波动率口径的原始输入必须全留痕：事后要能回答
+            #   「这笔的 R 是结构位给的还是波动率给的、各自多少」。
+            #   只记结论不记输入，就是「设了门槛但没人能看」。
+            "struct_stop_dist": (round(float(struct_stop_dist), 2)
+                                 if struct_stop_dist is not None else None),
+            "struct_target_dist": (round(float(struct_target_dist), 2)
+                                   if struct_target_dist is not None else None),
+            "vol5_median": (round(float(vol5_med), 2)
+                            if vol5_med is not None else None),
+            "stop_from": stop_from,
+            "target_from": target_from,
             "gross_rr": round((target_dist / denom) if denom else 0.0, 4),
             "breakeven_win_rate": round(be, 4),
             "fee_share_of_stop": round(float(cost_loss) / denom, 4)
@@ -1018,6 +1107,10 @@ class PlanContext:
 
     H1_MS = 3_600_000
     M5_MS = 300_000
+    # ★ 15m 一根的毫秒数。结构位只用 15m（用户 2026-12-04：入场可能是 5m 或
+    #   别的周期，但「结构位」一律按 15m 算）。缺这个常量就只能靠 magic number，
+    #   而 magic number 在这里的含义是「未来数据」与「已收盘」的边界。
+    B15_MS = 900_000
 
     #: 5m 数据允许的最大陈旧度。超过就认为「这根 5m 不存在」，
     #: 于是算不出止损下限，于是**不出计划** —— 而不是拿一根几天前的 5m 顶数。
@@ -1180,6 +1273,62 @@ class PlanContext:
         """
         b = self.m5_at(close_ms)
         return (float(b.h) - float(b.l)) if b else None
+
+    def vol5_median_at(self, close_ms: int, n: int = 12) -> Optional[float]:
+        """最近 ``n`` 根**已收盘** 5m 的振幅中位数 —— 波动率口径的稳定估计。
+
+        ★★ 为什么不用单根：单根 5m 振幅本身就是噪声。拿它对标止损，等于
+           「用一次抽样的抖动来决定仓位」—— 同在 12 月 4 日 17:40 附近，
+           单根振幅在 106.9 ~ 347.1 之间跳（3 倍以上）。中位数把这个抖动
+           压掉，同一小时内的止损距离不会因为某根 K 线特别大而突变。
+
+        ★ 为什么是振幅（h−l）而不是波动率的其它定义：本策略的止损单位
+          本来就是「点」，而 h−l 直接是「这根 K 线走过多远」。用 ATR 或
+          收盘价标准差都要再引入一个系数，那个系数没有独立依据。
+
+        ★ 窗口默认 12（= 1 小时）：再长就对「现在」不敏感（波段切换时跟不上），
+          再短就开始跟着单根抖动跑。这是可被回测扫的参数，不是拍出来的。
+        """
+        win = int(n)
+        if win < 3:
+            raise ValueError("波动率窗口必须 >= 3 根（否则等于用单根）: %r" % n)
+        last = bisect.bisect_right(self._m5_ts, int(close_ms) - self.M5_MS) - 1
+        if last < 0 or last - win + 1 < 0:
+            return None
+        amps = sorted(float(self.bars5[i].h) - float(self.bars5[i].l)
+                      for i in range(last - win + 1, last + 1))
+        mid = win // 2
+        if win % 2:
+            return amps[mid]
+        return 0.5 * (amps[mid - 1] + amps[mid])
+
+    def structure_at(self, close_ms: int, price: float,
+                     pivot: Optional[int] = None):
+        """15m 左侧结构位。返回 ``(下方最近摆动低点, 上方最近摆动高点)``。
+
+        ★★ 这里最容易写错、也最容易冒充正确的一条：**cutoff 必须是已收盘的 15m**。
+
+            15m 的 ts 是**起点**，所以「已收盘」= ``ts + B15_MS <= close_ms``。
+            写成 ``ts <= close_ms`` 会把一根**当时还没走完**的 15m 当成已知，
+            于是它的高低点里含了决策之后的价格 —— 典型未来数据，而且回测
+            会因此变好看、实盘不会有任何报错。
+
+            （本次开发就踩了：原型用 `ts <= cm` 选到 17:30 那根（17:45 才收），
+              虽然这一笔的结构值恰好没变，但那是运气，不是正确。）
+
+        ★ 返回 ``(None, None)`` 而不是 ``(0, 0)``：0 会被下游当成
+          「止损距离 0」直接除零，而 None 会让调用方明确退回波动率口径。
+        """
+        from . import structure as _S
+        pv = int(pivot if pivot is not None else _S.PIVOT_DEFAULT)
+        last = bisect.bisect_right(self._b15_ts,
+                                  int(close_ms) - self.B15_MS) - 1
+        if last < 0:
+            return None, None
+        cutoff = int(self._b15_ts[last])
+        px = float(price)
+        return (_S.left_structure_low(self.bars15, cutoff, px, pivot=pv),
+                _S.left_structure_high(self.bars15, cutoff, px, pivot=pv))
 
     # ---- 15m
 
@@ -2309,8 +2458,39 @@ def _build(kind: str, direction: str, order_type: str, i: int,
             if cap is not None:
                 target_cap = cap["line"]
 
+    # ---- 结构位 / 波动率（甲方案的唯一输入，2026-12-04）----
+    #
+    # ★ 只在这里算一次，然后**同一份**喂给 plan_prices 和 evidence。
+    #   如果 plan_prices 内部自己再去 ctx 取一遍，就会出现「定价用的结构位」
+    #   和「日志里写的结构位」不是同一个东西 —— 本仓库最老那类 bug。
+    vol5_med = ctx.vol5_median_at(int(close_ms), params.vol5_window)
+    st_low, st_high = ctx.structure_at(int(close_ms), order_price,
+                                       pivot=params.structure_pivot)
+    if direction == DOWN:
+        struct_stop_dist = (st_high - order_price) if st_high else None
+        struct_target_dist = (order_price - st_low) if st_low else None
+    else:
+        struct_stop_dist = (order_price - st_low) if st_low else None
+        struct_target_dist = (st_high - order_price) if st_high else None
+    # ★ 距离必须为正：结构位若落在入场价的**错**侧（价格已破结构），
+    #   那个「结构」不成立。负距离传下去会让 max() 静默挑到波动率，
+    #   表面看没问题，但 evidence 里会记一个负的结构距离。
+    if struct_stop_dist is not None and struct_stop_dist <= 0:
+        struct_stop_dist = None
+    if struct_target_dist is not None and struct_target_dist <= 0:
+        struct_target_dist = None
+    evidence = dict(evidence or {})
+    evidence.update({"struct_15m_low": round(float(st_low), 2) if st_low else None,
+                     "struct_15m_high": round(float(st_high), 2) if st_high else None,
+                     "vol5_median": round(float(vol5_med), 2) if vol5_med else None,
+                     "vol5_window": int(params.vol5_window),
+                     "structure_pivot": int(params.structure_pivot)})
+
     pp = plan_prices(order_price, direction, h1, amp5, params,
-                     order_type=order_type, target_cap=target_cap)
+                     order_type=order_type, target_cap=target_cap,
+                     struct_stop_dist=struct_stop_dist,
+                     struct_target_dist=struct_target_dist,
+                     vol5_med=vol5_med)
     ev = dict(evidence)
     if trend is not None:
         ev["trend_ctx"] = trend

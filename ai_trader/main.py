@@ -592,7 +592,22 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
     #   杠杆变更）**和**生产边界（改杠杆同样会改变风险）。而引擎其它地方
     #   都走 `self.ex`。同一个东西两个变量名，只有一处会被包进去。
     #   现在只认 `engine.ex`：它才是「系统对账户的唯一出口」。
-    if cfg.trading.mode == "live" and hasattr(engine.ex, "set_leverage"):
+    # ★★ 2026-12-04（去掉硬杠杆上限的配套改动，否则会引入一个**新的**爆仓风险）：
+    #
+    #   挂单路径的杠杆现在**逐笔推导**（`1/(2.5×R% + mmr)`，R 由结构位与
+    #   波动率定），下单前由 `engine.py` 那处 `set_leverage(lev)` 推到交易所。
+    #   而 `_plan_leverage()` 在挂单模式下返回的是配置里的固定值 ——
+    #   两者从此不相等（典型：配置 83、实际 19.8）。
+    #
+    #   如果启动时仍然拿配置值去改杠杆，那么**重启时若有持仓**，交易所的
+    #   杠杆会被改成 83 —— 爆仓距离从 4.55% 缩到 0.70%，而止损在 1.75%。
+    #   于是「爆仓早于止损」：止损单永远不触发，仓位先被强平。
+    #   这是本次改动**唯一**能凭空造出来的亏损路径，所以必须挡在这里。
+    #
+    #   挂单模式下启动不改杠杆：持仓已经是按它自己的 R 开出来的；
+    #   下一笔新单在报单前会自己设到正确值。
+    if (cfg.trading.mode == "live" and hasattr(engine.ex, "set_leverage")
+            and not engine._is_pending()):
         try:
             await engine.ex.set_leverage(engine._plan_leverage())
         except Exception as e:

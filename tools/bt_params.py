@@ -140,6 +140,14 @@ def prod_pending_params(leverage=None):
     ★ 2026-12-04：加了 `leverage` 透传。历史回测一直用的是 config 默认
       22x，而实盘是 83x —— d_max 差 5.7 倍。要跟实盘比较就必须
       `prod_pending_params(leverage=83)`，或者把生产设置库放到位。
+
+    ★★ 2026-12-04 之后（用户裁决「去掉 22X 和 83X 之类的硬杠杆倍数」）：
+      **`max_stop_pct` 已不再决定挂单止损。** 甲方案下 R 由结构位与波动率定，
+      `plan_prices` 只要收到 `struct_*` / `vol5_med` 就完全无视 `max_stop_pct`。
+
+      所以新回测**不要**用这个函数去"对齐口径"，改用
+      `prod_r_caliber()` —— 它直接调生产同一份 `plan_prices`。
+      这个函数保留只为：① 让老回测脚本还能跑；② 在老口径下做 A/B 对比。
     """
     from ai_trader.trading.pending_plan import PendingParams
 
@@ -151,6 +159,148 @@ def prod_pending_params(leverage=None):
               "回测将使用裸 PendingParams()（止损按振幅规则，样本会偏乐观）")
         return PendingParams()  # caliber-allow: C3 算不出生产 max_stop_pct 时的显式降级，调用方已打印警告
     return PendingParams(max_stop_pct=pct)
+
+
+# ------------------------------------------------- 甲方案：结构位 + 波动率
+
+def structural_prod_params():
+    """甲方案的生产口径参数 —— 就是 `PendingParams()` 的出厂默认值。
+
+    ★★ 为什么这里写 `PendingParams()` 不算「回测偷懒」（口径闸 C3 的例外）：
+
+        C3 的原意是「回测不许自己拍 `max_stop_pct`，必须读生产库」。那条
+        规则成立的前提是**止损由杠杆倒推**，于是 `max_stop_pct` 决定了
+        每一笔的止损宽度。
+
+        甲方案下止损由「15m 左侧结构位 / 3×5m振幅中位」定，
+        `max_stop_pct` 被 `plan_prices` **完全忽略**（有测试钉住：
+        `test_新口径不再依赖_max_stop_pct`）。真正决定止损的五个数
+        （k_stop / k_target / struct_tp_discount / structure_pivot /
+        vol5_window）在 `PendingParams` 的默认值里，且与生产同源 ——
+        生产也是构造一个 `PendingParams()` 走进 `_build`。
+
+        所以这里的默认值**就是**生产口径，不是「拿默认值凑合」。
+    """
+    from ai_trader.trading.pending_plan import PendingParams
+
+    return PendingParams()  # caliber-allow: C3 甲方案的生产口径即出厂默认值，max_stop_pct 已被 plan_prices 忽略（test_新口径不再依赖_max_stop_pct 钉住）
+
+
+def prod_r_caliber(bars15, bars5, entry, direction, close_ms, params=None):
+    """按**生产同一份代码**算 R / 目标 / 杠杆。回测的唯一入口。
+
+    ★★ 为什么必须有这个函数（T4 的全部意义）：
+
+        2026-12-04 之前的回测是自己实现止损的：
+
+            d_max = (1/L − mmr) / 2.5
+            stop  = px × (d_max − 成本) / 100
+
+        而生产也是同一条公式 —— 所以两边「对得上」，对得上的原因是
+        **两边都错**：那个 stop 是从杠杆倒推的，`resolve_leverage` 再反推
+        回去恰好还原成 L（恒等式），于是止损恒等于上限允许值、永远不看行情。
+        回测和实盘一致地不自适应，一致性掩盖了错误。
+
+        现在口径换成「R = max(15m 左侧结构位, 3×5m振幅中位)」。如果回测
+        再自己实现一遍，就会重演「同一事实两个来源」—— 而且这次两边
+        **不会**一致，因为结构位涉及摆动点确认、已收盘边界这些细节。
+
+        所以：回测只许调这个函数，它内部直接调
+        `pending_plan.plan_prices` + `structure`，一行公式都不重写。
+
+    Args:
+        bars15: 15m K 线序列（对象需有 ts/h/l，`_norm` 能吃 tuple）。
+        bars5: 5m K 线序列。
+        entry: 入场价。
+        direction: `pending_plan.UP` / `DOWN`。
+        close_ms: 决策时刻（该 5m 的收盘毫秒时间戳）。
+        params: 可传自定义 `PendingParams`（扫参用）；默认生产口径。
+
+    Returns:
+        dict：stop_price / target_price / stop_distance / r_pct /
+        leverage / rr / stop_from / target_from / struct_* / vol5_median。
+        取不到结构位时 `struct_*` 为 None（此时 R 全由波动率给）。
+    """
+    from ai_trader.trading import pending_plan as P
+    from ai_trader.trading import policy
+
+    pr = params or structural_prod_params()
+    ctx = P.PlanContext(bars15=bars15, book=None, bars_1h=[], bars_5m=bars5)
+    vol5 = ctx.vol5_median_at(int(close_ms), pr.vol5_window)
+    lo, hi = ctx.structure_at(int(close_ms), float(entry),
+                             pivot=pr.structure_pivot)
+    if direction == P.DOWN:
+        s_stop = (hi - entry) if hi else None
+        s_tgt = (entry - lo) if lo else None
+    else:
+        s_stop = (entry - lo) if lo else None
+        s_tgt = (hi - entry) if hi else None
+    if s_stop is not None and s_stop <= 0:
+        s_stop = None
+    if s_tgt is not None and s_tgt <= 0:
+        s_tgt = None
+
+    # `h1_amp`/`amp5` 只是兜底与记账；甲方案下不用它们定价。
+    h1 = float(getattr(pr, "_bt_h1_amp", 0.0) or 0.0) or max(vol5 or 0.0, 1.0)
+    a5 = float(vol5 or 0.0) or 1.0
+    pp = P.plan_prices(float(entry), direction, h1, a5, pr,
+                       struct_stop_dist=s_stop, struct_target_dist=s_tgt,
+                       vol5_med=vol5)
+    r_pct = (pp.stop_distance / float(entry) * 100.0) if entry else 0.0
+    from ai_trader.trading.sizing import resolve_leverage
+    lev = 0.0
+    try:
+        lp = resolve_leverage(1.0, r_pct, 1e9, policy.EXCHANGE_MAX_LEVERAGE)
+        lev = float(lp.safe_max)
+    except Exception:
+        lev = 0.0
+    return {
+        "stop_price": pp.stop_price, "target_price": pp.target_price,
+        "stop_distance": pp.stop_distance, "target_distance": round(
+            abs(pp.target_price - pp.order_price), 2),
+        "r_pct": round(r_pct, 6),
+        "leverage": round(lev, 2),
+        "rr": pp.evidence.get("gross_rr", 0.0),
+        "stop_from": pp.evidence.get("stop_from"),
+        "target_from": pp.evidence.get("target_from"),
+        "struct_low": round(lo, 2) if lo else None,
+        "struct_high": round(hi, 2) if hi else None,
+        "struct_stop_dist": s_stop, "struct_target_dist": s_tgt,
+        "vol5_median": vol5,
+        "net_win_r": pp.net_win_r, "net_loss_r": pp.net_loss_r,
+        "breakeven_win_rate": pp.breakeven_win_rate,
+    }
+
+
+def describe_struct_caliber(verbose=True):
+    """打印当前生效的结构位/波动率口径 —— 让回测报告能自证用的是哪一版。"""
+    from ai_trader.trading import pending_plan as P
+    from ai_trader.trading import policy
+
+    pr = structural_prod_params()
+    d = {
+        "k_stop": pr.k_stop, "k_target": pr.k_target,
+        "struct_tp_discount": pr.struct_tp_discount,
+        "structure_pivot": pr.structure_pivot,
+        "vol5_window": pr.vol5_window,
+        "safety_multiple": policy.SAFETY_MULTIPLE,
+        "exchange_max_leverage": policy.EXCHANGE_MAX_LEVERAGE,
+        "stop_rule": "R = max(15m 左侧结构位距离, k_stop × %d根5m振幅中位)"
+                     % pr.vol5_window,
+        "target_rule": "目标 = max(k_target × 振幅中位, "
+                       "struct_tp_discount × 对侧15m结构位距离)",
+        "leverage_rule": "L = 1/(safety_multiple × R%% + mmr)，"
+                         "只夹交易所物理上限 %.0f" % policy.EXCHANGE_MAX_LEVERAGE,
+    }
+    if verbose:
+        print("[bt_params] 甲方案口径（2026-12-04）:")
+        for k in ("stop_rule", "target_rule", "leverage_rule"):
+            print("  · %s" % d[k])
+        print("  · k_stop=%.1f k_target=%.1f 结构位折扣=%.2f "
+              "摆动窗口=%d 波动率窗口=%d根"
+              % (pr.k_stop, pr.k_target, pr.struct_tp_discount,
+                 pr.structure_pivot, pr.vol5_window))
+    return d
 
 
 # --------------------------------------------------------------- 手续费

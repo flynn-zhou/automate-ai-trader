@@ -177,3 +177,92 @@ def test_83倍杠杆下_min_stop_与_max_stop_已经交叉():
     # 22x 下是不矛盾的，说明 22x 才是设计包线内的值
     max_stop22 = bt.prod_max_stop_pct(leverage=22, verbose=False)
     assert min_stop < max_stop22
+
+
+# ============================================================ 甲方案（T4）
+
+class _Bar(object):
+    __slots__ = ("ts", "o", "h", "l", "c")
+
+    def __init__(self, ts, o, h, l, c):
+        self.ts, self.o, self.h, self.l, self.c = (
+            int(ts), float(o), float(h), float(l), float(c))
+
+
+def _bars5(n=14, amp=296.30, t0=1000000):
+    return [_Bar(t0 + i * 300000, 100.0, 100.0 + amp, 100.0, 105.0)
+            for i in range(n)]
+
+
+def _bars15_from(lows, highs, step=900000, t0=1000000):
+    return [_Bar(t0 + i * step, lo, hi, lo, hi)
+            for i, (lo, hi) in enumerate(zip(lows, highs))]
+
+
+def test_新口径不再依赖_max_stop_pct():
+    """甲方案下 R 由结构位/波动率定，`max_stop_pct` 换多少都不影响结果。"""
+    bt = _bt()
+    from ai_trader.trading.pending_plan import PendingParams
+
+    b5 = _bars5()
+    b15 = _bars15_from([80.0] * 6 + [90.0] * 6, [120.0] * 12)
+    entry, close_ms = 100.0, 1000000 + 13 * 300000
+    a = bt.prod_r_caliber(b15, b5, entry, "up", close_ms,
+                          params=PendingParams(max_stop_pct=0.2819))
+    b = bt.prod_r_caliber(b15, b5, entry, "up", close_ms,
+                          params=PendingParams(max_stop_pct=1.6182))
+    assert a["stop_distance"] == pytest.approx(b["stop_distance"], abs=1e-9)
+    assert a["target_distance"] == pytest.approx(b["target_distance"], abs=1e-9)
+
+
+def test_prod_r_caliber_的止损就是两条候选的最大值():
+    """不变式：stop_distance == max(结构位距离, k_stop × 振幅中位)。"""
+    bt = _bt()
+    b5 = _bars5()
+    b15 = _bars15_from([80.0] * 6 + [90.0] * 6, [120.0] * 12)
+    d = bt.prod_r_caliber(b15, b5, 100.0, "up", 1000000 + 13 * 300000)
+    cand = [3.0 * d["vol5_median"]]
+    if d["struct_stop_dist"]:
+        cand.append(d["struct_stop_dist"])
+    assert d["stop_distance"] == pytest.approx(max(cand), abs=0.02)
+
+
+def test_prod_r_caliber_的止盈就是两条候选的最大值():
+    bt = _bt()
+    b5 = _bars5()
+    b15 = _bars15_from([80.0] * 6 + [90.0] * 6, [120.0] * 12)
+    d = bt.prod_r_caliber(b15, b5, 100.0, "up", 1000000 + 13 * 300000)
+    cand = [6.0 * d["vol5_median"]]
+    if d["struct_target_dist"]:
+        cand.append(0.8 * d["struct_target_dist"])
+    assert d["target_distance"] == pytest.approx(max(cand), abs=0.02)
+
+
+def test_prod_r_caliber_杠杆随止损单调且只夹物理上限():
+    bt = _bt()
+    from ai_trader.trading import policy
+
+    # 15m 高低点都单调下降 → 没有任何摆动点 → 结构位为 None，
+    # R 完全由波动率给。这样杠杆的单调性只反映「止损变宽」这一件事。
+    flat15 = _bars15_from([120.0 - i for i in range(12)],
+                          [130.0 - i for i in range(12)])
+    prev = None
+    for amp in (0.3, 0.8, 1.5, 2.5):
+        d = bt.prod_r_caliber(flat15, _bars5(amp=amp), 100.0, "up",
+                              1000000 + 13 * 300000)
+        assert d["struct_stop_dist"] is None, "构造失败：本来该没有结构位"
+        assert 0.0 < d["leverage"] <= policy.EXCHANGE_MAX_LEVERAGE
+        if prev is not None:
+            assert d["leverage"] < prev, (
+                "止损变宽时杠杆必须下降：%.3f → %.3f" % (prev, d["leverage"]))
+        prev = d["leverage"]
+
+
+def test_describe_struct_caliber_字段齐全():
+    bt = _bt()
+    d = bt.describe_struct_caliber(verbose=False)
+    for k in ("k_stop", "k_target", "struct_tp_discount", "structure_pivot",
+              "vol5_window", "safety_multiple", "exchange_max_leverage",
+              "stop_rule", "target_rule", "leverage_rule"):
+        assert k in d, "口径描述缺少 %r —— 回测报告就无法自证用的哪一版" % k
+    assert d["exchange_max_leverage"] == pytest.approx(125.0)

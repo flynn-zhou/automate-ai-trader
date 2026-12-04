@@ -409,8 +409,17 @@ def test_pending_size_agrees_with_plan_position(tmp_path, stop_pct):
     #    去比新实现，红得没有意义。
     capital = float(p0["sizing.capital"])
     risk_budget = capital * float(p0["sizing.risk_pct"]) / 100.0
+    # ★★ 2026-12-04（用户裁决「去掉 22X 和 83X 之类的硬杠杆倍数」）：
+    #    杠杆上限不再是 `sizing.leverage`，而是**交易所物理上限**
+    #    （`policy.EXCHANGE_MAX_LEVERAGE` = 125）。这里必须读同一个常量，
+    #    否则这条测试会拿旧上限去比新实现 —— 红得没有意义，而改成
+    #    写死 125 又会在下一次调上限时静默失配。
+    #    ★ 它测的是「两个独立实现（plan_position vs _pending_size）对同一
+    #      输入给同一答案」，不是「上限等于几」；上限值本身由
+    #      `tests/test_no_hard_leverage_cap.py` 单独钉住。
+    from ai_trader.trading.policy import EXCHANGE_MAX_LEVERAGE
     lp = resolve_leverage(risk_budget, d_pct, capital,
-                          float(p0["sizing.leverage"]),
+                          EXCHANGE_MAX_LEVERAGE,
                           allow_shrink=True)
     qty, why = eng._pending_size(base, stop)
     if not lp.ok:

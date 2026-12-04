@@ -107,11 +107,23 @@ class TestEngulfOwnRiskKey:
             "三引线拿到了反包的风险预算：%r" % (ctx.get("risk_usd"),))
 
     def test_专属键存在时反包仍可压风险(self):
-        """专属键 + 窄止损 → 装不下时压风险而不是拒单（方案甲-2）。"""
-        st = _engine(risk_pct=8.0, engulf_pct=20.0, lev=55.0, capital=114.0)
+        """专属键 + 窄止损 → 装不下时压风险而不是拒单（方案甲-2）。
+
+        ★★ 2026-12-04 修口径：原来这条靠 `lev=55.0` 制造「装不下」。
+           杠杆上限已被用户裁决去掉（改为交易所物理上限 125），
+           所以「装不下」现在**只能**由保证金本身造成 —— 于是判据改成
+           「实际承担的风险严格小于风险预算」，而不是写死一个 20.0
+           （那个数是旧上限 55 的副产品，上限一变它就变成假断言）。
+        """
+        capital, pct = 114.0, 20.0
+        budget = capital * pct / 100.0
+        st = _engine(risk_pct=8.0, engulf_pct=pct, capital=capital)
         qty, why, ctx = _size(st, 0.20, E.KIND_ENGULF)
         assert qty > 0, why
-        assert ctx.get("risk_usd", 0.0) < 20.0 + 1e-6
+        risk = float(ctx.get("risk_usd", 0.0))
+        assert 0.0 < risk < budget - 1e-6, (
+            "保证金装不下 20%% 预算时应当**压风险**：实测承担 %.2fU，"
+            "预算 %.2fU（相等或超额都说明压风险失效）" % (risk, budget))
 
 
 class TestSettingsKey:

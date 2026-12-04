@@ -98,6 +98,9 @@ from .policy import (  # noqa: E402  （放在常量区，与上面的说明成�
     #   就付不起手续费、保证金也不可行」，是全项目唯一的可行性下限。
     #   在这里写一份字面量，就等于让「能不能安全开仓」有了两个答案。
     MIN_STOP_PCT_ENGULF as POLICY_MIN_STOP_PCT_ENGULF,
+    # ★ 2026-12-04：挂单路径的杠杆上限只夹**交易所物理上限**，不再用
+    #   `sizing.leverage`（那个数会让「止损 = 上限允许值」变成恒等式）。
+    EXCHANGE_MAX_LEVERAGE as _EXCHANGE_MAX_LEVERAGE,
 )
 
 #: `policy` 模块本身（用于启动时打一行当前口径）。
@@ -8260,7 +8263,22 @@ class DecisionEngine:
             capital = float(params["sizing.capital"])
             _margin_cap_pct = float(
                 params.get("sizing.margin_cap_pct", DEFAULT_MARGIN_CAP_PCT))
-            lev_cap = float(params["sizing.leverage"])
+            # ★★ 2026-12-04（用户裁决「去掉 22X 和 83X 之类的硬杠杆倍数」）：
+            #
+            #   这里原来是 `float(params["sizing.leverage"])` —— 也就是页面
+            #   保存的那个数（生产是 83）。而止损它是**倒推**的：
+            #   `d_max = (1/L − mmr)/2.5`、`stop = px×(d_max − 成本)/100`。
+            #   再拿 stop 去调 `resolve_leverage()` 反推杠杆，
+            #   `safe = 1/(2.5×stop% + mmr)` 恰好还原成 L —— 恒等式。
+            #
+            #   结果就是「杠杆永远等于上限、止损永远等于上限允许值」，
+            #   行情怎么变都不动。生产实证：44 条三引线的止损是
+            #   1.5464%~1.5466%（22x 档），83x 时变 0.2100%（106.73 点）。
+            #
+            #   现在 R 由结构位与波动率定（`plan_prices` 甲方案），杠杆是
+            #   `min(物理上限, 1/(2.5×R% + mmr))` 的**结果**。所以这里只夹
+            #   交易所物理上限 —— 那不是策略参数，是「报单能不能成功」。
+            lev_cap = _EXCHANGE_MAX_LEVERAGE
             # ★★ 只有反包K 允许「装不下就压风险」（用户 2026-11-26 裁决，
             #    方案甲-2）。原有三条形态必须保持老契约「风险恰好用满 R，
             #    装不下就拒单」—— 否则 `qty × (止损+成本) = R` 这条被测试
@@ -9552,6 +9570,19 @@ class DecisionEngine:
 
         保留原引擎对 trend/scalp 的口径（它们是满仓思路，
         与风险定仓不同）—— 所以按策略分流，不是一刀切改。
+
+        ★★ 2026-12-04：挂单模式的返回值**不再是「实际会用的杠杆」**。
+
+        挂单杠杆现在逐笔推导（`1/(SAFETY_MULTIPLE × R% + mmr)`，R 由结构位
+        与波动率定），在下单前由本文件 `set_leverage(lev)` 那一处应用。
+        所以这里的 `tcfg.max_leverage` 只是一个**历史基线**：
+
+          · `main.py` 启动时**禁止**在挂单模式调用它去改交易所杠杆
+            （否则重启时有持仓就会被改成配置值，爆仓早于止损）；
+          · 它的唯一作用是非挂单路径的默认值。
+
+        保留返回值而不是改成抛异常：`test_pending_wiring` 用它做
+        「配置键 → cfg」的连通性检查，那条检查仍然有意义。
         """
         if self._is_pending():
             lev = float(self.tcfg.max_leverage)

@@ -577,9 +577,24 @@ _RESTORE_OPEN_LIMIT = 200
 
 
 def _fmt_ms(ms) -> str:
-    """毫秒时间戳 → ``MM-DD HH:MM``（UTC）。只是日志/通知里的人读格式。"""
+    """毫秒时间戳 → ``MM-DD HH:MM UTC``。只是日志/通知里的人读格式。
+
+    ★ 2026-12-04 事故分析时被这一行坑过：本函数输出的是 **UTC**，
+      而日志文件每行的前缀（logging 的 asctime）是 **服务器本地时间
+      （UTC+8）**。于是同一行日志里并列着两个时钟：
+
+          2026-12-04 14:57:12 ... 系统外成交（12-04 14:56~12-04 14:56）
+
+      前者 14:57 本地，后者 06:56 被写成 14:56？不 —— 旧输出是
+      ``06:56``，看上去像「8 小时前就存在的仓，现在才被接管」，
+      于是排查时一度判断成「硬停期间交易所侧还有活单在成交」。
+      真实情况是 1 分钟前刚开的仓，两个数是**同一个时刻的两种时区**。
+
+      一个看不懂的时间戳等于一个错误的时间戳。所以在格式串里
+      显式写上 UTC —— 读到的人不需要先去查这个函数。
+    """
     try:
-        return time.strftime("%m-%d %H:%M", time.gmtime(int(ms) / 1000))
+        return time.strftime("%m-%d %H:%M UTC", time.gmtime(int(ms) / 1000))
     except (TypeError, ValueError):
         return "?"
 
@@ -1831,7 +1846,8 @@ class DecisionEngine:
             l, q = item["lot"], item["q"]
             if q > 1e-12:
                 # ★ 平仓价未知（0/None）：按这一腿自己的入场价占位，盈亏 0。
-                _px = float(exit_price) if exit_price else float(l["entry"])
+                _known = bool(exit_price)
+                _px = float(exit_price) if _known else float(l["entry"])
                 # 开仓费按这一腿自己承担的部分摊（部分平仓时按比例）
                 _of = float(l["fee"]) * (q / float(l["qty"])) \
                     if float(l["qty"]) > 0 else 0.0
@@ -1865,6 +1881,11 @@ class DecisionEngine:
                         #   剩下那行还是 open → 重启后又被接管一次，账越滚越多。
                         "id": l.get("id"),
                         "exit_ts": exit_ts, "exit_price": _px,
+                        # ★ 这个价是**真的成交价**，还是「价未知按入场价占位」？
+                        #   以前只写在 close_reason 的自由文本里，
+                        #   于是 #76 那种行（盈亏被强行记成 0）在统计里
+                        #   和真打平长得一模一样。结构化一列才筛得出来。
+                        "exit_price_known": 1 if _known else 0,
                         "stop_price": pos.get("stop"),
                         "target_price": pos.get("target"),
                         "pnl_gross": round(g, 6), "fee": round(f, 6),
@@ -3770,7 +3791,15 @@ class DecisionEngine:
         # 成本：每 5 分钟一次 /api/v3/account，一天 288 次，远低于限频。
         if self.ex.name in ("live", "spot"):
             last = getattr(self, "_last_reconcile_ms", 0)
-            if now_ms - last >= 300000:
+            # ★ 2026-12-04：撤地板单时发现「它其实已经成交」，仓位已经变了
+            #   而本地账还没记。那种情况不许等下一个 5 分钟周期 ——
+            #   每多等一秒，账面就多假装持有一个已经不存在的仓，
+            #   而且期间任何「止损/止盈」判断都是在对着幽灵仓做。
+            forced = bool(getattr(self, "_force_reconcile_now", False))
+            if forced:
+                self._force_reconcile_now = False
+                logger.warning("地板单已成交被提前发现 → 立即对账（不等 5 分钟周期）")
+            if forced or now_ms - last >= 300000:
                 # 先写时间戳再对账：对账本身抛异常时，也避免每根 K 线都重试
                 self._last_reconcile_ms = now_ms
                 try:
@@ -10469,26 +10498,123 @@ class DecisionEngine:
         return st if isinstance(st, dict) else {}
 
     async def _cancel_system_stop_order(self, why: str = "") -> None:
-        """撤掉策略仓的地板单。失败只记日志，不抛（reduceOnly 开不出反向仓）。"""
+        """撤掉策略仓的地板单。不抛（reduceOnly 开不出反向仓）。
+
+        ★ 2026-12-04 事故后重写：必须分辨「撤掉了」和「已经成交了」。
+
+          旧版只看 `cancel_order` 的 bool。地板单其实已经成交、仓已经平了，
+          bool 却是 True（旧实现把 FILLED 也算成功）→ 这里记一句
+          「已撤掉」然后清掉本地 oid → 上面那层以为「单没了、仓还在」
+          → 走「止损已穿过」分支空跑 → 3 分钟后对账硬停 3h58m。
+
+          现在按 `CancelReport.state` 分流：
+            · ok（撤掉/本来就不在）→ 仓位没动，清记录即可
+            · FILLED              → ★ 仓位已经变了，必须立刻记账并通知对账
+            · FAILED              → 清记录让下一轮重挂（不卡在旧 id）
+        """
         oid = str(self._system_stop_state().get("oid") or "")
         if not oid:
             self._system_stop = {}
             return
-        fn = getattr(self.ex, "cancel_order", None)
-        ok, err = False, ""
-        if fn is None:
-            err = "执行器不支持撤单"
-        else:
+
+        rep = None
+        err = ""
+        fn_rep = getattr(self.ex, "cancel_order_report", None)
+        try:
+            if fn_rep is not None:
+                rep = await fn_rep(order_id=oid)
+            else:
+                # 执行器没有三态接口（纸面/替身）：退回 bool，
+                # 但**不许**假装知道它有没有成交。
+                fn = getattr(self.ex, "cancel_order", None)
+                if fn is None:
+                    err = "执行器不支持撤单"
+                elif not bool(await fn(order_id=oid)):
+                    err = "撤单返回失败"
+        except Exception as e:                               # noqa: BLE001
+            err = str(e)[:180]
+
+        if rep is not None and getattr(rep, "filled", False):
+            fq = float(getattr(rep, "filled_qty", 0.0) or 0.0)
+            fp = float(getattr(rep, "avg_price", 0.0) or 0.0)
+            logger.critical(
+                "[地板] ★ 地板单 %s **已经成交**（量=%s 均价=%s，%s）"
+                "—— 仓位已变动而本地账还没记，立刻标记待对账",
+                oid, fq, fp, why or "-")
             try:
-                ok = bool(await fn(order_id=oid))
-            except Exception as e:                           # noqa: BLE001
-                err = str(e)[:180]
+                self.db.log_risk(
+                    "system_stop_filled_unrecorded",
+                    "oid=%s qty=%s avg=%s why=%s（撤单时才发现已成交）"
+                    % (oid, fq, fp, why or "-"))
+            except Exception:                                # noqa: BLE001
+                logger.error("[地板] 已成交事件落库失败（继续）", exc_info=True)
+            # ★ 不许等下一个 3 分钟对账周期：把「立刻对账」的旗子立起来。
+            self._force_reconcile_now = True
+            # 单子已经成交，本地 oid 必然失效，清掉免得下一轮又去撤它
+            self._system_stop = {}
+            return
+
+        ok = bool(getattr(rep, "ok", False)) if rep is not None else (err == "")
         if ok:
             logger.info("[地板] 已撤掉交易所侧地板单 %s（%s）", oid, why or "-")
         else:
-            logger.warning("[地板] 撤地板单失败 %s（%s）：%s", oid, why, err)
+            logger.warning("[地板] 撤地板单失败 %s（%s）：%s", oid, why,
+                           err or getattr(rep, "detail", "") or "未知")
         # 无论成败都清本地记录：下一轮按现状收敛（失败 → 重挂，而不是卡在旧 id）
         self._system_stop = {}
+
+    async def _close_stopped_now(self, stop: float, price: float) -> None:
+        """止损已被现价穿过 → **立刻**平掉策略仓（不等 5m 收盘）。
+
+        为什么需要这个函数（2026-12-04 事故）：
+          `_manage()` 只在 5m 收盘时判止损，而 `_maintain_system_protection()`
+          跑在 3 秒循环里。旧代码在后者里发现「止损已穿过」时只打一句
+          「交给进程内立即平仓」就 return —— 实测那 2.5 分钟里一笔单没下，
+          仓位裸奔，最后靠对账硬停。
+
+        设计约束：
+          · 只调 `_close()`，不自己拼下单+记账（那是第二条平仓路径，
+            正是本项目病历里的「同一事实两个来源」）。
+          · 冷却与重复保护：`_close()` 自带退避闸（`_close_retry_ts`），
+            且平完 `self.pos` 变空，本函数下一轮自然不再进。
+          · 失败必须留痕：平不掉要记 ERROR + 风险事件，不许静默。
+        """
+        p = self.pos
+        if not p:
+            return
+        # 只在第一次提醒，否则每 3 秒一条风险事件（与旧行为一致）
+        if not getattr(self, "_system_stop_immediate_logged", False):
+            self._system_stop_immediate_logged = True
+        logger.error(
+            "[地板] 止损 %.2f 已被现价 %.2f 穿过 → **立即市价平仓**"
+            "（不再等下一根 5m 收盘）", stop, price)
+        try:
+            self.db.log_risk(
+                "system_stop_close_now",
+                "stop=%.2f price=%.2f（不等 5m，立即市价平）" % (stop, price))
+        except Exception:                                    # noqa: BLE001
+            logger.error("[地板] 立即平仓事件落库失败（继续）", exc_info=True)
+        # 决策日志需要一个 bars_by_iv：`_manage()` 每次都会把当根传进来，
+        # 这里复用上一次的（只是日志上下文，不参与平仓计算）。
+        bars = getattr(self, "_last_bars_by_iv", None) or {}
+        try:
+            done = await self._close(
+                "止损穿过 %.1f（立即平仓）" % stop, stop, price, bars)
+        except Exception as e:                               # noqa: BLE001
+            done = False
+            logger.error("[地板] 立即平仓抛异常：%s", e)
+        if not done:
+            # ★ 不静默：这笔仓位此刻**没有**被平掉，必须让人看见。
+            logger.error(
+                "[地板] 立即平仓未成功（stop=%.2f price=%.2f）"
+                "—— 仓位仍暴露，下一轮继续尝试", stop, price)
+            try:
+                self.db.log_risk(
+                    "system_stop_close_now_failed",
+                    "stop=%.2f price=%.2f（平仓未成功，仓位仍暴露）"
+                    % (stop, price))
+            except Exception:                                # noqa: BLE001
+                pass
 
     async def _maintain_system_protection(self, price: float) -> None:
         """确保**策略仓**在交易所侧有一张地板单。幂等，失败只记事件不抛。
@@ -10527,24 +10653,30 @@ class DecisionEngine:
         is_long = self._norm_side(pos.get("side")) == "long"
         close_side = "SELL" if is_long else "BUY"
         # 止损已经被穿过：币安会以 -2021「would immediately trigger」直接拒单。
-        # 这时不该挂，进程内这一 tick 就会平；挂了也只是白一次请求 + 一条 ERROR。
+        # 所以不挂地板单 —— 但**必须自己平**，见下。
         if price > 0 and ((is_long and price <= stop)
                           or ((not is_long) and price >= stop)):
             if self._system_stop_state().get("oid"):
                 await self._cancel_system_stop_order("止损已被穿过")
-            else:
-                # ★ 只在第一次提醒（状态为空时），否则每 3 秒一条风险事件
-                if not getattr(self, "_system_stop_immediate_logged", False):
-                    self._system_stop_immediate_logged = True
-                    logger.warning(
-                        "[地板] 止损 %.2f 已被现价 %.2f 穿过 → 不挂地板单，"
-                        "交给进程内立即平仓", stop, price)
-                    try:
-                        self.db.log_risk("system_stop_immediate",
-                                         "stop=%.2f price=%.2f（不挂，进程内平）"
-                                         % (stop, price))
-                    except Exception:                        # noqa: BLE001
-                        pass
+                # 撤单可能发现「单子其实早已成交」并立了待对账旗子。
+                # 那种情况下仓位已经变了，不能再走下面的「立即平仓」。
+                if getattr(self, "_force_reconcile_now", False):
+                    return
+            # ★★ 2026-12-04 生产事故：这里原来只打一句日志就 return，
+            #    「交给进程内立即平仓」是一句**空话** —— 实测
+            #    04:10:39 到 04:13:12 之间**一笔平仓单都没下**，
+            #    仓位对着 52339 的现价裸奔了 2.5 分钟，
+            #    最后靠对账兜底硬停 3 小时 58 分。
+            #
+            #    为什么当时会空：进程内止损在 `_manage()` 里判，而
+            #    `_manage()` 由 **5m 收盘**驱动（`bars_by_iv[3000]`）。
+            #    止损刚被穿过时离下一根 5m 收盘最多还有 5 分钟。
+            #    本函数跑在 3 秒循环里，看见了，却只把责任"托付"出去。
+            #
+            #    现在真的平：`_close_stopped_now()` 内部走
+            #    `_close()`（策略平仓的唯一入口），仍是 reduceOnly 市价，
+            #    不新增第二条记账路径。
+            await self._close_stopped_now(stop, price)
             return
         self._system_stop_immediate_logged = False
 
@@ -11097,6 +11229,9 @@ class DecisionEngine:
 
     async def _manage(self, price, bars_by_iv) -> bool:
         p = self.pos
+        # 缓存一份，供 `_maintain_system_protection()` 里「止损被穿过 →
+        # 立即平仓」那条路径构造决策日志用（它跑在 3 秒循环里，自己没有 bar）。
+        self._last_bars_by_iv = bars_by_iv
         bar = bars_by_iv[3000][-1] if bars_by_iv.get(3000) else None
         if not bar:
             return False

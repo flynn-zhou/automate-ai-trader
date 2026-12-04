@@ -21,7 +21,8 @@ from urllib.parse import urlencode
 
 import aiohttp
 
-from .base import Executor, FillResult, PendingOrder
+from .base import (CANCELED, FAILED, FILLED, GONE, CancelReport, Executor,
+                     FillResult, PendingOrder)
 
 logger = logging.getLogger(__name__)
 
@@ -1335,16 +1336,46 @@ class LiveExecutor(Executor):
 
     async def cancel_order(self, order_id: str = "", client_id: str = "",
                            symbol: Optional[str] = None) -> bool:
-        """撤单。true = 撤掉了（或本来就不在了），false = 明确失败。
+        """撤单。**只把「撤掉/本来就不在」算成功，已成交一律返回 False。**
 
-        「已经不在了」按成功处理：撤单的目的状态是「这张单不再挂着」，
-        而已成交/已撤都满足它。为此要先查一次状态，否则分不清
-        「本来就没成交在挂着」和「已经成交了」—— 后者绝不能当撤单成功。
+        ★ 2026-12-04 生产事故把这里改对了（原来写错了）：
+          旧实现 `if cur is None or not cur.working: return True` 把
+          「已成交」和「已撤销」合并成同一条 return True —— 而本函数的
+          docstring 早就写明「后者绝不能当撤单成功」，注释对、实现错。
+
+          实际后果：地板单 3000002488341828 已经成交、仓位已经平了，
+          这里返回 True → 上层以为「单撤了、仓还在」→ 清掉本地 oid →
+          「止损已穿过」分支只打了一句「交给进程内立即平仓」的空日志 →
+          3 分钟后对账才发现漏成交回报 → guard_halt 硬停 3 小时 58 分。
+
+          要判断「成交了没有」必须看 `status`，不能只看 `working` ——
+          FILLED 和 CANCELED 的 `working` 都是 False。
+        """
+        rep = await self.cancel_order_report(
+            order_id=order_id, client_id=client_id, symbol=symbol)
+        return rep.ok
+
+    async def cancel_order_report(self, order_id: str = "",
+                                  client_id: str = "",
+                                  symbol: Optional[str] = None) -> CancelReport:
+        """撤单并返回三态报告（CANCELED / GONE / FILLED / FAILED）。
+
+        判别依据是交易所原生的 `status`：
+            NEW / PARTIALLY_FILLED  → 还挂着 → 继续撤
+            FILLED                  → ★ 已成交 → FILLED（不是撤单成功）
+            CANCELED / EXPIRED / REJECTED → 不会再成交 → CANCELED / GONE
+        查不到（None）→ GONE（本来就不在）。
+
+        ★ 「查不到」为什么算 GONE 而不是 FILLED：查不到只证明单子不在
+          挂单簿上，不证明它成交了。把「查不到」当成交会伪造一笔平仓，
+          那是比漏记更糟的错误（账面上多出一笔不存在的平仓）。
+          真要确认成交必须去查成交流水（`closed_order_by_client_id`）。
         """
         if not order_id and not client_id:
             logger.error("[实盘] 撤单既没给 order_id 也没给 client_id")
-            return False
+            return CancelReport(state=FAILED, detail="没给 order_id / client_id")
         sym = symbol or self.cfg.trading.symbol
+        oid = order_id or client_id
         params = {"symbol": sym}
         if order_id:
             params["orderId"] = str(order_id)
@@ -1352,22 +1383,42 @@ class LiveExecutor(Executor):
             params["origClientOrderId"] = client_id
         try:
             await self._req("DELETE", "/fapi/v1/order", params)
+            return CancelReport(state=CANCELED, detail="DELETE 成功")
         except LiveError as e:
             # ★ 条件单不在旧端点（2026-11-25 实测）：id 是 algoId，
             #   要发 DELETE /fapi/v1/algoOrder?algoId= 或 clientAlgoId=。
             if await self._cancel_algo(order_id, client_id, sym):
-                return True
+                return CancelReport(state=CANCELED, detail="按 algoId 撤成功")
             cur = await self.query_order(order_id=order_id,
                                          client_id=client_id, symbol=sym)
-            if cur is None or not cur.working:
-                # 已经不挂了（成交/已撤）：目的达成
-                logger.info("[实盘] 撤单时订单已不在挂单簿（%s），按成功处理",
-                            order_id or client_id)
-                return True
-            logger.error("[实盘] 撤单失败 %s: %s", order_id or client_id, e)
-            return False
-        logger.info("[实盘] 已撤单 %s", order_id or client_id)
-        return True
+            if cur is None:
+                logger.info("[实盘] 撤单时查不到该单（%s），按「本就不在」处理",
+                            oid)
+                return CancelReport(state=GONE, detail="查不到该单")
+            status = str(getattr(cur, "status", "") or "").upper()
+            if status in ("FILLED", "PARTIALLY_FILLED"):
+                # ★★ 这里就是那个 bug 的位置：绝不能再返回「成功」。
+                fq = float(getattr(cur, "executed_qty", 0.0) or 0.0)
+                fp = float(getattr(cur, "avg_price", 0.0) or 0.0)
+                logger.error(
+                    "[实盘] 撤单发现该单**已经成交**（%s status=%s 量=%s 均价=%s）"
+                    "—— 仓位已变动，调用方必须记账，不能当撤单成功",
+                    oid, status, fq, fp)
+                return CancelReport(state=FILLED, order=cur, filled_qty=fq,
+                                    avg_price=fp,
+                                    detail="已成交 status=%s" % status)
+            if status in ("CANCELED", "EXPIRED", "REJECTED"):
+                return CancelReport(state=GONE, order=cur,
+                                    detail="已是 %s" % status)
+            if getattr(cur, "working", False):
+                logger.error("[实盘] 撤单失败 %s: %s", oid, e)
+                return CancelReport(state=FAILED, order=cur,
+                                   detail=str(e)[:180])
+            # 未知 status 但也不挂了：保守按「不在」处理，但要留痕
+            logger.warning("[实盘] 撤单遇到未知状态 %s status=%r，按「不在」处理",
+                           oid, status)
+            return CancelReport(state=GONE, order=cur,
+                               detail="未知状态 %r" % status)
 
     async def _cancel_algo(self, order_id: str, client_id: str,
                            sym: str) -> bool:

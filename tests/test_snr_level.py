@@ -350,3 +350,136 @@ def test_find_levels_scans_both_sides():
     bars = [b15(0, 100, 106, 99, 105), b15(1, 105, 106, 98, 99)]
     both = S.find_levels(bars)
     assert any(lv.side == S.SHORT and lv.price == 105 for lv in both)
+
+
+# ---------------------------------------------------------------- R7b 左侧结构位止损
+def test_R7b_swing_stop_skips_a_structure_level_sitting_on_the_entry():
+    """R7b（用户 2026-11-26 口径）：止损取**上一个** 15m 结构位低点。
+
+    「当前入场就在 15m 的结构位，就要排除当前这个，取上一个结构位低点」。
+    这里入场 110 脚下就有一个 109.95 的结构低点（距 0.045%），必须跳过它，
+    取再往前那个 101。
+    """
+    bars = [b15(0, 100, 101, 99, 100),
+            b15(1, 100, 105, 103, 104),
+            b15(2, 104, 106, 101, 105),         # 远结构低点 101
+            b15(3, 105, 115, 112, 114),
+            b15(4, 114, 115, 109.95, 111),      # 贴着入场的结构低点 109.95
+            b15(5, 111, 112, 110.5, 111),
+            b15(6, 111.5, 112, 110.8, 111.2)]   # 参考根（入场 110）
+    assert S.swing_stop(bars, 6, 110.0, S.LONG, n=1, skip_near_pct=0.1) == 101
+    # 关掉「排除当前」就会把止损贴在自己脚下
+    assert S.swing_stop(bars, 6, 110.0, S.LONG, n=1, skip_near_pct=0.0) == 109.95
+
+
+def test_R7b_swing_stop_never_uses_an_unconfirmed_pivot():
+    """防偷未来：还没被右侧 K 线确认的极值不许用。
+
+    n=2 时 109.95 那个低点要等 i6 才能确认，而 i6 就是参考根本身 → 不许用。
+    """
+    bars = [b15(0, 100, 101, 99, 100),
+            b15(1, 100, 105, 103, 104),
+            b15(2, 104, 106, 101, 105),
+            b15(3, 105, 115, 112, 114),
+            b15(4, 114, 115, 109.95, 111),
+            b15(5, 111, 112, 110.5, 111),
+            b15(6, 111.5, 112, 110.8, 111.2)]
+    assert S.swing_stop(bars, 6, 110.0, S.LONG, n=1, skip_near_pct=0.0) == 109.95
+    assert S.swing_stop(bars, 6, 110.0, S.LONG, n=2, skip_near_pct=0.0) != 109.95
+
+
+def test_R7b_swing_stop_returns_none_without_a_left_structure():
+    bars = [b15(i, 100 + i, 101 + i, 99 + i, 100 + i) for i in range(8)]
+    assert S.swing_stop(bars, 7, 107.0, S.LONG, n=2) is None
+
+
+def test_R7b_short_side_uses_the_previous_swing_high():
+    bars = [b15(0, 108, 111, 107, 110),
+            b15(1, 110, 112, 109, 111),
+            b15(2, 111, 118, 110, 117),         # 远结构高点 118
+            b15(3, 117, 118, 113, 114),
+            b15(4, 114, 116, 112, 113),         # 更近的结构高点 116（不是最高，但确是局部高）
+            b15(5, 113, 114, 111, 112),
+            b15(6, 112, 113, 110.5, 111)]       # 参考根（入场 112，做空）
+    # 最近的可用结构高点就是 118（116 那根因为左右有 118 不算局部极值）
+    assert S.swing_stop(bars, 6, 112.0, S.SHORT, n=1, skip_near_pct=0.1) == 118
+
+
+def test_R7b_scan_uses_the_swing_stop_when_asked():
+    bars15 = _bars15_two_setups()
+    bars5 = [b5(12, 104, 107, 103, 104)]
+    p = S.ScanParams(hold_n=2, stop_mode="swing_left", swing_n=1,
+                     skip_near_pct=0.0)
+    sigs = [s for s in S.scan(bars15, bars5, p) if s["level_side"] == S.SHORT]
+    for s in sigs:
+        assert s["stop_mode"] == "swing_left"
+        assert s["stop"] > s["entry"], "做空的止损必须在上方"
+
+
+def test_R7b_B_mode_skips_a_structure_that_was_already_broken():
+    """B 方案：取"之后价格再没跌破过它"的最近摆点。
+
+    最近的摆点 106 后面收盘走到过 105（已跌破）→ 作废；
+    再往前那个 101 一直没被收盘跌破 → 用它。
+    """
+    bars = [b15(0, 100, 101, 99, 100),
+            b15(1, 100, 105, 103, 104),
+            b15(2, 104, 106, 101, 105),      # 摆点 A = 101（一直没破）
+            b15(3, 105, 112, 108, 110),
+            b15(4, 110, 112, 106, 107),      # 摆点 B = 106
+            b15(5, 107, 111, 108, 110),
+            b15(6, 110, 112, 104, 105),      # 收盘 105 < 106 → B 被跌破
+            b15(7, 105, 108, 103, 106),
+            b15(8, 106, 112, 105, 110)]      # 参考根
+    assert S.swing_stop(bars, 8, 110.0, S.LONG, n=1, skip_near_pct=0.1) == 106
+    assert S.swing_stop(bars, 8, 110.0, S.LONG, n=1, skip_near_pct=0.1,
+                        intact=True, break_mode="close") == 101
+
+
+def test_R7b_B_mode_close_and_wick_are_really_different():
+    """影线破了但收盘没破：close 口径仍然算结构有效，wick 口径已经算破。
+
+    这条是给"有效跌破是收盘破还是影线破"这个问题留的实测接口，不是拍参数。
+    """
+    bars = [b15(0, 100, 101, 99, 100),
+            b15(1, 100, 105, 103, 104),
+            b15(2, 104, 106, 101, 105),      # 摆点 A = 101
+            b15(3, 105, 112, 108, 110),
+            b15(4, 110, 112, 106, 107),      # 摆点 B = 106
+            b15(5, 107, 111, 108, 110),
+            b15(6, 110, 112, 103, 107),      # 影线到 103（破了 106），收盘 107 仍在 106 上方
+            b15(7, 107, 108, 102, 106),      # 再下一根更低，所以 i6 不算摆点；i7 还没被确认
+            b15(8, 106, 112, 105, 110)]
+    assert S.swing_stop(bars, 8, 110.0, S.LONG, n=1, intact=True,
+                        break_mode="close") == 106
+    assert S.swing_stop(bars, 8, 110.0, S.LONG, n=1, intact=True,
+                        break_mode="wick") == 101
+
+
+def test_R7b_B_mode_returns_none_when_every_structure_is_broken():
+    bars = [b15(0, 100, 101, 120, 121),
+            b15(1, 121, 122, 118, 119),
+            b15(2, 119, 122, 117, 118),
+            b15(3, 118, 119, 108, 109),
+            b15(4, 109, 116, 107, 108),
+            b15(5, 108, 112, 100, 101),
+            b15(6, 101, 104, 99, 100)]       # 一路往下，左侧结构全被跌破
+    assert S.swing_stop(bars, 6, 100.0, S.LONG, n=1, skip_near_pct=0.05,
+                        intact=True) is None
+
+
+def test_R7b_swing_mode_ignores_k():
+    """结构位口径下 k 无效 —— 止损距离由结构决定，不许再乘倍数。
+
+    2026-11-29 实测事故：同一组参数只有 k 忘了从默认 3.0 改回 1.0，
+    止损被放大 3 倍，样本 455→629、毛 R +0.080→+0.035。两组数都"看着合理"。
+    """
+    bars15 = _bars15_two_setups()
+    bars5 = [b5(12, 104, 107, 103, 104)]
+    base = dict(stop_mode="swing_last", swing_n=1, gap_mode="pct",
+                gap_value=0.0, pivot_n=0, fee_rt=0.0010, skip_near_pct=0.0)
+    s1 = S.scan(bars15, bars5, S.ScanParams(k=1.0, **base))
+    s3 = S.scan(bars15, bars5, S.ScanParams(k=3.0, **base))
+    assert s1 and s3
+    assert [x["stop"] for x in s1] == [x["stop"] for x in s3]
+    assert [x["risk"] for x in s1] == [x["risk"] for x in s3]

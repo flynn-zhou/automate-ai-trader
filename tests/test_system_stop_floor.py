@@ -95,7 +95,16 @@ def _st(pos=None, ex=None):
     st.feed = None
     st._qty_step = lambda: 0.001
     st._norm_side = lambda s: (s or "").lower()
+    st._close_calls = []
+
+    def _fake_close(reason, exit_px, price, bars):
+        st._close_calls.append((reason, exit_px))
+        st.pos = None
+        return True
+
+    st._close = _fake_close
     for n in ("_push", "_system_stop_state", "_cancel_system_stop_order",
+              "_close_stopped_now",
               "_maintain_system_protection", "_resolve_closed_slot_price",
               "_algo_fill_price", "_stop_fail_once",
               "_adopted_stop_cid", "_adopted_stop_state"):
@@ -149,11 +158,76 @@ def test_system_stop_is_cancelled_when_position_is_gone():
 
 
 def test_system_stop_is_skipped_when_price_already_through_it():
-    """止损已被现价穿过 → 不挂（币安会以 -2021 拒单），交给进程内平。"""
+    """止损已被现价穿过 → 不挂止损单（币安会以 -2021 拒单），改为**立刻平仓**。
+
+    ★ 2026-12-04 生产事故后重写。旧版这条断言只查了一件事：
+      「没挂止损单」+「记了 system_stop_immediate 风险事件」。
+
+      于是它**把 bug 固化了**：代码在那种情况下只打一句日志
+      「交给进程内立即平仓」就 return，实测 04:10:39~04:13:12
+      之间**一笔平仓单都没下**，仓位裸奔 2.5 分钟，最后靠对账
+      硬停 3 小时 58 分。而这条测试是绿的 —— 因为它只验证
+      「没做错的事」，从不验证「该做的事做了没有」。
+
+      现在必须同时钉住两件事：
+        1. 不许挂止损单（会换来一次拒单）
+        2. ★ 必须真的调 `_close()` 去平仓
+    """
     st = _st(pos=_pos(stop=95.0))
     _run(E.DecisionEngine._maintain_system_protection(st, 94.0))
     assert st.ex.placed == [], "止损已被穿过还去挂，只会换来一次拒单"
-    assert "system_stop_immediate" in [k for k, _ in st.db.risks]
+    # ★ 新增：真的平了没有（旧代码这里恒为空 → 那就是事故的根）
+    assert st._close_calls, (
+        "止损已被穿过，却**没有调用任何平仓** —— 这就是 12-04 那次"
+        "「交给进程内立即平仓」空跑导致的裸奔")
+    reason, exit_px = st._close_calls[0]
+    assert "止损" in reason, reason
+    assert exit_px == pytest.approx(95.0), "平仓归因价应是止损价"
+    assert "system_stop_close_now" in [k for k, _ in st.db.risks]
+
+
+def test_system_stop_close_failure_is_not_silent():
+    """立即平仓失败**必须留痕**，不许静默。
+
+    12-04 的教训不是「平仓失败了」，而是「失败了没有任何人知道」。
+    """
+    st = _st(pos=_pos(stop=95.0))
+    st._close = lambda *a, **kw: _false()
+    _run(E.DecisionEngine._maintain_system_protection(st, 94.0))
+    kinds = [k for k, _ in st.db.risks]
+    assert "system_stop_close_now_failed" in kinds, kinds
+
+
+def test_filled_floor_order_raises_a_reconcile_flag():
+    """撤地板单时发现它**已成交** → 必须立「立刻对账」旗子，不许当撤单成功。
+
+    这是 12-04 事故的**直接触发点**：`cancel_order` 把 FILLED 也算 True，
+    上层记一句「已撤掉」就清了本地 oid，仓位已经变了却没人记账。
+    """
+    rep = SimpleNamespace(state="filled", filled=True, ok=False,
+                          filled_qty=0.047, avg_price=52127.1, detail="")
+    st = _st(pos=_pos(stop=95.0))
+    st._system_stop = {"oid": "3000002488341828"}
+    st.ex.cancel_order_report = lambda **kw: _await(rep)
+    _run(E.DecisionEngine._cancel_system_stop_order(st, "止损已被穿过"))
+    assert getattr(st, "_force_reconcile_now", False) is True, (
+        "地板单已成交却没要求立刻对账 —— 账会一直假装还持有这个仓")
+    assert "system_stop_filled_unrecorded" in [k for k, _ in st.db.risks]
+    assert st._system_stop == {}, "已成交的单不该继续留在本地记录里"
+
+
+async def _false():
+    return False
+
+
+def _await(value):
+    """包成可 await 的对象。"""
+    class _A(object):
+        def __await__(self):
+            if False:
+                yield None
+            return value
+    return _A()
 
 
 def test_system_stop_is_skipped_on_paper():

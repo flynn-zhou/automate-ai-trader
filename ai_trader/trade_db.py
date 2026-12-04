@@ -629,6 +629,14 @@ class TradeDB:
         #   取值：`system`（我方 AI- 前缀单成交）/ `manual`（系统外成交）
         #        / `unknown`（查不清，不猜）。空串 = 迁移前的老数据。
         ("trades", "origin", "ALTER TABLE trades ADD COLUMN origin TEXT DEFAULT ''"),
+    # ★ 2026-12-04：出场价**可不可信**必须是一列，不能只是一句 note。
+    #   那天 #76 的 exit_price 等于 entry_price、pnl_gross 记 0，
+    #   真实是亏是赚没人知道，可统计照单全收 —— 因为「这是占位价」
+    #   只写在 close_reason 的自由文本里，任何 SQL 都筛不出来。
+    #   1 = 真实成交价；0 = 价未知（按入场价占位，盈亏不可信）。
+    ("trades", "exit_price_known",
+     "ALTER TABLE trades ADD COLUMN exit_price_known INTEGER DEFAULT 1"),
+
         ("equity", "paper", "ALTER TABLE equity ADD COLUMN paper INTEGER DEFAULT 1"),
         # 第 127 轮。guard_state 是第 123 轮才建的表，线上那个库现在是【老表】，
         # CREATE TABLE IF NOT EXISTS 对它完全无效——加的四列一列都不会出现。

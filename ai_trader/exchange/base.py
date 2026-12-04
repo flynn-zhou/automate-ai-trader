@@ -64,8 +64,77 @@ class PendingOrder:
         return max(0.0, self.qty - self.executed_qty)
 
 
+
+#: 撤单的三种真实结局。**不是一个 bool 能表达的**。
+#:
+#: 为什么必须分开（2026-12-04 生产事故）：
+#:   旧实现把所有 `not working` 都当「撤掉了」返回 True。地板单其实
+#:   **已经成交**、仓已经平了，系统却以为「单撤了、仓还在」，于是
+#:   既没记平仓、也没停止止损维护，最后靠对账兜底硬停了 3 小时 58 分。
+#:
+#:   「撤掉了」和「成交了」的**后果完全相反**：
+#:     · 撤掉 → 仓位不变，可以继续挂新单
+#:     · 成交 → 仓位已经变了，必须先记账
+#:   把它们塞进同一个 True，等于让调用方无法判断要不要记账。
+CANCELED = "canceled"      # 撤单成功，未成交
+GONE = "gone"              # 查不到 / 本来就不在，未成交
+FILLED = "filled"          # ★ 已成交（含部分成交）—— 绝不是撤单成功
+FAILED = "failed"          # 明确失败，仍挂着
+
+
+@dataclass
+class CancelReport:
+    """一次撤单尝试的完整结局。
+
+    `state` 取 `CANCELED / GONE / FILLED / FAILED` 之一。
+    调用方必须按 `state` 分流，不许只看 `ok`：
+
+        if rep.state == FILLED:
+            # 仓已经变了，先去记账，别急着挂新单
+        elif rep.ok:
+            # 单不在了且没成交，仓位没动
+    """
+    state: str = FAILED
+    order: Optional[PendingOrder] = None
+    #: FILLED 时已成交的数量与均价（拿不到就是 0）
+    filled_qty: float = 0.0
+    avg_price: float = 0.0
+    #: 人工可读的补充说明（进日志/风险事件）
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        """单子确实不会再成交了（撤掉或本就不在）。
+
+        ★ FILLED 不算 ok —— 它的意思是「已经成交」，不是「撤掉了」。
+        """
+        return self.state in (CANCELED, GONE)
+
+    @property
+    def filled(self) -> bool:
+        return self.state == FILLED
+
+
 class Executor:
     name = "base"
+
+    async def cancel_order_report(self, order_id: str = "",
+                                 client_id: str = "",
+                                 symbol: Optional[str] = None) -> "CancelReport":
+        """撤单并返回三态报告。默认实现退回 `cancel_order` 的 bool。
+
+        子类（实盘）必须重写为能分辨 FILLED 的版本。
+        """
+        base = CancelReport(state=FAILED)
+        try:
+            if await self.cancel_order(order_id=order_id, client_id=client_id,
+                                      symbol=symbol):
+                base.state = CANCELED
+            else:
+                base.state = FAILED
+        except Exception as e:                               # noqa: BLE001
+            base.detail = str(e)[:180]
+        return base
 
     async def equity(self) -> dict:
         """返回 {balance, unrealized, equity, position_qty, position_side}"""

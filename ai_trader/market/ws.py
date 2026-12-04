@@ -47,7 +47,16 @@ class AggTradeWS:
         self.reconnects: int = 0
         # 被丢弃的畸形成交数。必须可观测：否则"流很干净"和
         # "脏数据被静默丢掉"看起来一模一样。
+        #
+        # ★ 2026-12-04 补：只有计数还不够，必须能被读到、能被报警。
+        #   那天 04:12:49 日志里已有「丢弃畸形成交(第 200 条)」，
+        #   但 `dropped` 这个字段**全项目没有任何地方读** ——
+        #   于是 200 条脏数据对系统来说等于不存在，没人知道这条流在漏。
+        #   「计数但没人看」和「没有计数」在后果上是一样的。
         self.dropped: int = 0
+        self.accepted: int = 0           # 通过校验的真实成交条数
+        self.dropped_since_alarm: int = 0
+        self.last_drop_ts: int = 0
         self._task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
 
@@ -73,6 +82,36 @@ class AggTradeWS:
     @property
     def url(self) -> str:
         return self._url
+
+    #: 同一窗口内连续丢弃多少条就要喊 ERROR。
+    #: 实测零星噪声约 1.4%（20 秒 137 条含 2 条），50 条连续丢弃
+    #: 远超噪声水平，属于「这条流坏了」的量级。
+    DROP_ALARM = 50
+
+    @property
+    def drop_rate(self) -> float:
+        """丢包率（0~1）。总数为 0 时返回 0，不返回 None。"""
+        total = self.dropped + self.accepted
+        return (self.dropped / float(total)) if total else 0.0
+
+    def health(self) -> dict:
+        """行情流的可观测快照。
+
+        存在的理由：脏数据丢弃如果只是 `logger.warning`，那它只会出现在
+        日志里，看板/健康检查永远看不到 —— 2026-12-04 就是这样：
+        `dropped` 已经数到 200，但没有任何地方读它。
+        """
+        return {
+            "connected": bool(self.connected),
+            "last_msg_ts": int(self.last_msg_ts),
+            "silent_s": round(self.silent_seconds(), 1),
+            "silent": bool(self.is_silent()),
+            "reconnects": int(self.reconnects),
+            "accepted": int(self.accepted),
+            "dropped": int(self.dropped),
+            "drop_rate": round(self.drop_rate, 4),
+            "last_drop_ts": int(self.last_drop_ts),
+        }
 
     def _is_trade_event(self, d: dict) -> bool:
         """是不是一条可用的逐笔成交。两种事件名都收。"""
@@ -143,15 +182,35 @@ class AggTradeWS:
                                     continue
                                 if not (_p > 0.0) or _q < 0.0:
                                     self.dropped += 1
+                                    self.dropped_since_alarm += 1
+                                    self.last_drop_ts = int(time.time() * 1000)
                                     if self.dropped <= 5 or self.dropped % 100 == 0:
                                         logger.warning(
                                             "丢弃畸形成交(第 %d 条): p=%s q=%s X=%s",
                                             self.dropped, d.get("p"), d.get("q"),
                                             d.get("X"))
+                                    # ★ 持续性的脏数据是**故障信号**，不是噪音。
+                                    #   零星的 {"p":"0","q":"0","X":"NA"} 是环境噪声
+                                    #   （实测约 1.4%），但同一时间窗里连着来一大片，
+                                    #   说明这条流本身有问题 —— 此时系统的价格认知
+                                    #   在变旧，而「丢弃」让这一切看起来很正常。
+                                    #   所以超过阈值必须升到 ERROR 并说出来。
+                                    if self.dropped_since_alarm >= self.DROP_ALARM:
+                                        logger.error(
+                                            "成交流连续丢弃 %d 条畸形成交（累计 %d 条，"
+                                            "有效 %d 条，丢包率 %.1f%%）—— 价格认知可能"
+                                            "已经变旧，请检查流",
+                                            self.dropped_since_alarm, self.dropped,
+                                            self.accepted, self.drop_rate * 100.0)
+                                        self.dropped_since_alarm = 0
                                     continue
                                 # 到这里才算"确实收到一条可用于行情的成交"。
                                 # 静默检测只认这个时间戳，不认"收到过任何报文"。
                                 self.last_msg_ts = int(time.time() * 1000)
+                                self.accepted += 1
+                                # 一条正常成交就说明流暂时是通的：
+                                # 「连续丢弃」按连续计，不给它累积成永久告警。
+                                self.dropped_since_alarm = 0
                                 # m=true 表示买方是 maker => 主动方是卖方
                                 is_buy = not bool(d.get("m", False))
                                 await self._on_trade({

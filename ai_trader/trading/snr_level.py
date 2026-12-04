@@ -366,6 +366,101 @@ def stop_price(entry: float, extreme: float, side: str, *,
     raise ValueError("side 非法：%r" % (side,))
 
 
+# ---------------------------------------------------------------- R7b 左侧结构位止损
+def is_swing_low(bars: Sequence[Any], j: int, n: int) -> bool:
+    """15m 局部极低点：`low[j]` 是 `[j-n, j+n]` 区间里的最小值。"""
+    bs = _norm_all(bars)
+    lo, hi = max(0, int(j) - int(n)), min(len(bs) - 1, int(j) + int(n))
+    for k in range(lo, hi + 1):
+        if bs[k].l < bs[j].l:
+            return False
+    return True
+
+
+def is_swing_high(bars: Sequence[Any], j: int, n: int) -> bool:
+    bs = _norm_all(bars)
+    lo, hi = max(0, int(j) - int(n)), min(len(bs) - 1, int(j) + int(n))
+    for k in range(lo, hi + 1):
+        if bs[k].h > bs[j].h:
+            return False
+    return True
+
+
+def swing_stop(bars15: Sequence[Any], ref_idx: int, entry: float, side: str, *,
+               n: int = 2, skip_near_pct: float = 0.1,
+               max_search: int = 480, intact: bool = False,
+               break_mode: str = "close") -> Optional[float]:
+    """R7b：止损 = **上一个 15m 结构位**（不取当前这个）。
+
+    用户 2026-11-26 口径：「550 是 15m 左侧结构位低点，当前入场就在 15m 的
+    结构位，就要排除当前这个，取上一个结构位低点」，随后选定 B 方案：
+    **取"之后价格再没跌破过它"的最近摆点**（结构还在起作用）。
+
+    两件事：
+    1. **只用左侧已确认的结构**：`j + n <= ref_idx - 1`，即那个极值右侧的
+       确认根在参考根收盘之前就已经收好了，不存在偷未来。
+    2. **排除当前结构**：凡是距入场不到 `skip_near_pct`（占价百分比）的
+       结构位都跳过 —— 那正是"入场就在这个结构位上"的那种。
+
+    Args:
+        ref_idx: 参考根（情形一 = 回碰那根；情形三 = 回踩那根）。
+        entry: 入场价。做多的结构低点必须低于它，做空的结构高点必须高于它。
+        intact: **B 方案开关**。True 时额外要求该摆点在参考根之前从未被
+            有效跌破（做多）/ 突破（做空），否则继续往前找。
+        break_mode: "有效跌破"的口径。close = 收盘破（默认）；wick = 影线破。
+
+    Returns:
+        结构位价格（尚未加 tick）或 `None`（左侧找不到可用结构）。
+
+    ★ 性能：`intact` 的检查不写成内层循环。「j 之后到参考根之间有没有
+      跌破 px」等价于 `区间最不利值 >= px`，而这个区间随着 j 递减
+      **只增不减**，所以维护一个运行极值就够了，整体仍是 O(max_search)。
+    """
+    bs = _norm_all(bars15)
+    if break_mode not in ("close", "wick"):
+        raise ValueError("break_mode 只能是 close 或 wick")
+    if side == LONG:
+        thresh = entry * (1.0 - float(skip_near_pct) / 100.0)
+    elif side == SHORT:
+        thresh = entry * (1.0 + float(skip_near_pct) / 100.0)
+    else:
+        raise ValueError("side 非法：%r" % (side,))
+    ref = int(ref_idx)
+    if ref < 1 or ref >= len(bs):
+        return None
+    last = min(ref - int(n) - 1, len(bs) - 1)
+    floor = max(int(n), ref - int(max_search))
+    if last < floor:
+        return None
+
+    def _adverse(b):
+        # 做多关心"向下"（low/close），做空关心"向上"（high/close）
+        return (b.l if break_mode == "wick" else b.c) if side == LONG else \
+               (b.h if break_mode == "wick" else b.c)
+
+    # 运行极值，覆盖区间 [last+1, ref]
+    run = min(_adverse(bs[k]) for k in range(last + 1, ref + 1)) if side == LONG \
+        else max(_adverse(bs[k]) for k in range(last + 1, ref + 1))
+
+    for j in range(last, floor - 1, -1):
+        px = bs[j].l if side == LONG else bs[j].h
+        if (px < thresh) if side == LONG else (px > thresh):
+            hit = is_swing_low(bs, j, n) if side == LONG else is_swing_high(bs, j, n)
+            if hit:
+                if not intact:
+                    return px
+                if side == LONG and run >= px:
+                    return px
+                if side == SHORT and run <= px:
+                    return px
+        # 把 j 纳入窗口：[j, ref]
+        if side == LONG:
+            run = min(run, _adverse(bs[j]))
+        else:
+            run = max(run, _adverse(bs[j]))
+    return None
+
+
 # ---------------------------------------------------------------- 扫描（纯函数）
 def amp_at(bars: Sequence[Any], i: int, n: int) -> Optional[float]:
     """近 `n` 根的振幅均值（high-low）。用于 `gap_mode='atr'`。"""
@@ -385,13 +480,17 @@ class ScanParams:
 
     __slots__ = ("gap_mode", "gap_value", "hold_n", "k", "tick",
                  "window5", "fee_rt", "amp_n", "tolerance", "max_wait_bars",
-                 "pivot_n")
+                 "pivot_n", "stop_mode", "swing_n", "skip_near_pct",
+                 "stop_break_mode")
 
     def __init__(self, gap_mode: str = "pct", gap_value: float = 0.0,
                  hold_n: int = 2, k: float = 3.0, tick: float = 0.0,
                  window5: int = 12, fee_rt: float = 0.0010,
                  amp_n: int = 20, tolerance: float = 0.0,
-                 max_wait_bars: int = 480, pivot_n: int = 0):
+                 max_wait_bars: int = 480, pivot_n: int = 0,
+                 stop_mode: str = "extreme5", swing_n: int = 2,
+                 skip_near_pct: float = 0.1,
+                 stop_break_mode: str = "close"):
         if gap_mode not in ("pct", "atr"):
             raise ValueError("gap_mode 只能是 'pct' 或 'atr'")
         self.gap_mode = gap_mode
@@ -407,6 +506,17 @@ class ScanParams:
         self.max_wait_bars = int(max_wait_bars)
         #: R2b 尖顶/尖底强度：前一根收盘必须是近 pivot_n 根的极值。0 = 关闭。
         self.pivot_n = int(pivot_n)
+        #: R7 止损口径。extreme5 = 5m 假突破极值（原文「止损放最小」）；
+        #: swing_left = 上一个 15m 结构位（用户 2026-11-26 口径，1R 约 0.9%）。
+        if stop_mode not in ("extreme5", "swing_left", "swing_last"):
+            raise ValueError("stop_mode 只能是 extreme5 / swing_left / swing_last")
+        if stop_break_mode not in ("close", "wick"):
+            raise ValueError("stop_break_mode 只能是 close 或 wick")
+        self.stop_mode = stop_mode
+        self.swing_n = int(swing_n)
+        self.skip_near_pct = float(skip_near_pct)
+        #: swing_last 口径下"有效跌破"的判法：close = 收盘破，wick = 影线破。
+        self.stop_break_mode = stop_break_mode
 
 
 def _gap_for(params: ScanParams, bars: Sequence[Any], level: Level) -> float:
@@ -448,8 +558,11 @@ def scan(bars15: Sequence[Any], bars5: Sequence[Any],
                              tolerance=p.tolerance,
                              start_idx=bisect.bisect_left(ts5, t1))
         if c1 is not None:
-            acted = True
-            out.append(_signal(level, touch, p, SETUP_FAKEOUT, level.side, c1))
+            sig = _signal(level, touch, p, SETUP_FAKEOUT, level.side, c1,
+                          bars15=bs15, ref_idx=touch.index)
+            if sig is not None:
+                acted = True
+                out.append(sig)
 
         # 情形三：位被翻过去，再回踩，顺着翻后的方向做
         fi = flip_index(bs15, level, touch.index, p.hold_n,
@@ -465,15 +578,40 @@ def scan(bars15: Sequence[Any], bars5: Sequence[Any],
                                      tolerance=p.tolerance,
                                      start_idx=bisect.bisect_left(ts5, t3))
                 if c3 is not None:
-                    sig = _signal(level, touch, p, SETUP_RECLAIM, flipped, c3)
-                    sig["conflict_dropped"] = bool(acted)
-                    out.append(sig)
+                    sig = _signal(level, touch, p, SETUP_RECLAIM, flipped, c3,
+                                  bars15=bs15, ref_idx=ri)
+                    if sig is not None:
+                        sig["conflict_dropped"] = bool(acted)
+                        out.append(sig)
     return out
 
 
 def _signal(level: Level, touch: Touch, p: ScanParams, setup: str, side: str,
-            c: Confirm) -> Dict[str, Any]:
-    sp = stop_price(c.entry, c.extreme, side, k=p.k, tick=p.tick)
+            c: Confirm, bars15: Optional[Sequence[Any]] = None,
+            ref_idx: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """把一次确认变成一条信号。
+
+    swing_left 口径下若左侧找不到可用结构，返回 None：这笔不做 ——
+    宁可少一笔，也不许把止损贴在自己脚下。
+    """
+    if p.stop_mode in ("swing_left", "swing_last"):
+        if bars15 is None or ref_idx is None:
+            raise ValueError("swing 系列口径需要 bars15 与 ref_idx")
+        px = swing_stop(bars15, ref_idx, c.entry, side, n=p.swing_n,
+                        skip_near_pct=p.skip_near_pct,
+                        max_search=p.max_wait_bars,
+                        intact=(p.stop_mode == "swing_last"),
+                        break_mode=p.stop_break_mode)
+        if px is None:
+            return None
+        # ★ 结构位口径下 k 必须无效。结构位本身就是止损距离，再乘 k 就是把
+        #   止损从结构上挪开（正是 §6 要废掉的做法）。2026-11-29 实测踩过：
+        #   同一个 StopParams 忘了把 k 从默认 3.0 改回 1.0，止损被悄悄放大 3 倍，
+        #   样本从 455 笔变成 629 笔、毛 R 从 +0.080 掉到 +0.035 —— 两组数都
+        #   "看着合理"，只有对账才发现。所以这里直接钉死，不靠调用方自觉。
+        sp = stop_price(c.entry, px, side, k=1.0, tick=p.tick)
+    else:
+        sp = stop_price(c.entry, c.extreme, side, k=p.k, tick=p.tick)
     risk = abs(c.entry - sp)
     r_cost = (p.fee_rt * c.entry / risk) if risk > 0 else float("inf")
     return {
@@ -493,5 +631,6 @@ def _signal(level: Level, touch: Touch, p: ScanParams, setup: str, side: str,
         "risk_pct": (risk / c.entry * 100.0) if c.entry else float("inf"),
         "fee_rt": p.fee_rt,
         "fee_over_r": r_cost,
+        "stop_mode": p.stop_mode,
         "conflict_dropped": False,
     }

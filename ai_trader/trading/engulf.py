@@ -209,7 +209,62 @@ def risk_scale_for(kind: Any) -> float:
 
 
 # ---------------------------------------------------------------- 形态判定
-def is_up_engulfing(prev: Any, cur: Any) -> bool:
+#: 判「今开 vs 前收」时允许的量化误差（tick 的倍数）。
+#:
+#: ★★ 2026-12-04 修：c4 原来是**严格比较** `cur.o <= prev.c`，没有任何容差。
+#:
+#:   而 BTC 的 tick 是 0.1，`cur.o − prev.c` 在真实数据里退化到 tick 网格：
+#:   生产库 20202 根 15m（05-08 ~ 12-04）实测
+#:     == 0   : 10605 根（52.5%）
+#:     ±0.1   : 9348 根（46.3%）
+#:     > 0.2  : 只有几百根
+#:   `|差|` 的 p50/p75/p90 都 ≤ 0.10 —— 也就是说 c4 有一半情况下
+#:   是在判「边界那一笔成交是涨了一档还是跌了一档」，**不是在判有没有跳空**。
+#:
+#:   实测量化后果（前阴 + 当阳 + c3 已满足、仅 c4 失败的那批）：626 根，
+#:   其中 **612 根（97.8%）差值恰好是 1 tick**，只有 14 根是 2~9 tick。
+#:   最典型的一根：前收 79586.2、今开 79586.3 —— 差 0.1 点，在 79,586 上
+#:   是 0.00013%，任何图表上一像素都不到，却被判「不是吞没」。
+#:
+#:   ★ 还有一个更隐蔽的坑：**浮点减法**。
+#:     `79586.3 - 79586.2 = 0.10000000000582076609`，因此
+#:     `diff <= 0.1` 对这些根判 **False**。第一版度量脚本没有 epsilon 时
+#:     只救回 373 根（59.6%），加了 epsilon 才露出真值 612 根（97.8%）。
+#:     所以容差必须连 `_EPS` 一起用，否则「加了 1 tick 容差」这件事
+#:     会有一半不生效，而且不报错。
+#:
+#: 为什么取 1 tick 而不是更多：1 tick 是**量化单位本身**，
+#: 语义就是「开盘价等于前收（允许一档量化误差）」。
+#: 再往上（0.5 点 = 5 tick）会把 9 根真实小跳空也放进来，
+#: 那是改形态定义，不是修量化误差。
+OPEN_GAP_TICKS = 1.0
+
+#: 浮点比较的 epsilon。见 `OPEN_GAP_TICKS` 的说明。
+_EPS = 1e-9
+
+#: 默认 tick（BTCUSDT 永续）。调用方有 `PendingParams.tick_size` 时优先用它 ——
+#: 口径只能有一个来源，这里的常量只是没有配置时的兜底。
+_TICK_DEFAULT = 0.1
+
+
+def _tick_of(params=None) -> float:
+    """取 tick：配置优先，兜底 `_TICK_DEFAULT`。永不返回 0/负（那会让容差失效）。"""
+    try:
+        if params is not None:
+            t = float(getattr(params, "tick_size", 0.0) or 0.0)
+            if t > 0:
+                return t
+    except (TypeError, ValueError):
+        pass
+    return float(_TICK_DEFAULT)
+
+
+def _gap_tol(params=None) -> float:
+    """c4 / c4' 的容差（价格单位）= OPEN_GAP_TICKS × tick + epsilon。"""
+    return OPEN_GAP_TICKS * _tick_of(params) + _EPS
+
+
+def is_up_engulfing(prev: Any, cur: Any, params: Any = None) -> bool:
     """实体反包（做多）：前一根阴、当根阳，且当根实体**包住**前一根实体。
 
     ★★ 用 `<=` / `>=` 而不是 `<` / `>`。
@@ -224,24 +279,34 @@ def is_up_engulfing(prev: Any, cur: Any) -> bool:
         1. 前一根收 < 开（阴）
         2. 当根  收 > 开（阳）
         3. 当根  收 >= 前一根开（向上吃穿上沿）
-        4. 当根  开 <= 前一根收（向下吃穿下沿）
+        4. 当根  开 <= 前一根收 + 容差（向下吃穿下沿）
+
+    ★★ 2026-12-04：第 4 条加了 `OPEN_GAP_TICKS` 容差。
+
+      这条以前是**绝对**比较，而价格是量化到 0.1 的 —— 于是它有一半情况
+      在判「±1 档噪声」，把 612 根（占本该成立的反包的 97.8% 的那部分）
+      肉眼完美的反包判成了「不是吞没」。详见 `OPEN_GAP_TICKS` 的注释。
+
+    Args:
+        params: 可选，用来取 `tick_size`。不给就用 `_TICK_DEFAULT`。
     """
     return (float(prev.c) < float(prev.o)
             and float(cur.c) > float(cur.o)
             and float(cur.c) >= float(prev.o)
-            and float(cur.o) <= float(prev.c))
+            and float(cur.o) <= float(prev.c) + _gap_tol(params))
 
 
-def is_down_engulfing(prev: Any, cur: Any) -> bool:
-    """实体反包（做空）：镜像。当前**未启用**。
+def is_down_engulfing(prev: Any, cur: Any, params: Any = None) -> bool:
+    """实体反包（做空）：镜像。
 
     ★ 毛值对称成立（做空 +0.236R vs 做多 +0.232R），但净值 ≈ 0
       （+0.006R ± 0.119），样本外换符号（−0.022 / +0.025）→ 暂不启用。
+    ★ 2026-12-04：c4' 同样加了容差，与做多严格镜像（否则两侧口径不一致）。
     """
     return (float(prev.c) > float(prev.o)
             and float(cur.c) < float(cur.o)
             and float(cur.c) <= float(prev.o)
-            and float(cur.o) >= float(prev.c))
+            and float(cur.o) >= float(prev.c) - _gap_tol(params))
 
 
 # ---------------------------------------------------------------- 度量
@@ -486,13 +551,43 @@ def detect_engulf(i: int, ctx: P.PlanContext,
     prev, cur = bars[i - 1], bars[i]
     up = str(direction).upper() != "DOWN"
     # G1 形态
+    #
+    # ★★ 2026-12-04：`no_engulf` 拆成 4 个原因码。
+    #
+    #   在这之前，四种**完全不同**的前因共用一个 `no_engulf`：
+    #     ① 前一根根本不是阴线           —— 这根 K 连方向翻转都不是
+    #     ② 前阴但当根不是阳线           —— 同上
+    #     ③ 红→绿但收盘没吃穿前开        —— 形态真的不成立
+    #     ④ 红→绿、吃穿了、只因开盘比前收高一档 —— **量化误判**（见 OPEN_GAP_TICKS）
+    #
+    #   生产实测（20202 根 15m）：① 9932 根、② 10289 根、③ 2612 根、④ 626 根。
+    #   前两类合计 74.3%，它们和真·形态失败混在同一个计数器里，
+    #   于是那个数字**永远解释不了** —— 看到「90% 卡在无吞没形态」
+    #   只能得出「探测器坏了」，而其实探测器工作正常，
+    #   只是 90% 的 K 线本来就不是吞没 K（这是基率，不是故障）。
+    #
+    #   另一个口径问题也记在这里（**未改**）：
+    #   `no_engulf` 的分母是「全部 15m K × 方向」（生产两向各约 20200
+    #   ≈ 15m 总根数），不是「候选信号数」。所以 90% 这个比例本身没有意义。
+    params = getattr(ctx, "params", None)
     if up:
-        if not is_up_engulfing(prev, cur):
-            return [], "no_engulf"
+        c1 = float(prev.c) < float(prev.o)
+        c2 = float(cur.c) > float(cur.o)
+        c3 = float(cur.c) >= float(prev.o)
+        c4 = float(cur.o) <= float(prev.c) + _gap_tol(params)
     else:
-        # ★ 用上了此前定义齐全但零调用的 `is_down_engulfing`。
-        if not is_down_engulfing(prev, cur):
-            return [], "no_engulf"
+        c1 = float(prev.c) > float(prev.o)
+        c2 = float(cur.c) < float(cur.o)
+        c3 = float(cur.c) <= float(prev.o)
+        c4 = float(cur.o) >= float(prev.c) - _gap_tol(params)
+    if not (c1 and c2 and c3 and c4):
+        if not c1:
+            return [], ("prev_not_yin" if up else "prev_not_yang")
+        if not c2:
+            return [], ("cur_not_yang" if up else "cur_not_yin")
+        if not c3:
+            return [], "close_not_through_prev_open"
+        return [], "open_gap_over_tick"
     # G2 振幅下限（两向同口径）
     if not amplitude_ok(cur, MIN_AMPLITUDE_PTS):
         return [], "amp_too_small"

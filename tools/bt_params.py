@@ -38,44 +38,112 @@ if ROOT not in sys.path:
 
 # --------------------------------------------------------------- 挂单参数
 
-def prod_max_stop_pct():
+def prod_sizing_settings(path=None):
+    """生产库里的仓位参数（本金 / 风险% / 杠杆）；读不到返回 None。
+
+    ★ 2026-12-04 新增。这一步以前**根本不存在**，于是 `prod_max_stop_pct()`
+      拿一个全新的 `AppCfg()` 当壳（`max_leverage` 默认 **22**），
+      永远算不出生产库里真实的杠杆 —— 实盘是 **83**（`sizing.leverage`，
+      2026-12-03 在页面上存的）。两者推出的止损上限差 **5.7 倍**：
+
+          22x → 爆仓距离 4.045% → d_max 1.618%
+          83x → 爆仓距离 0.705% → d_max 0.282%
+
+      也就是说挂单策略的所有历史回测，止损都被放得比实盘宽 5.7 倍，
+      而且**没有任何提示**。这是「同一件事两个来源」的又一例。
+    """
+    if path is None:
+        path = os.path.join(ROOT, "data", "market_settings.db")
+    if not os.path.exists(path):
+        return None
+    try:
+        from ai_trader.settings import SettingsStore
+
+        st = SettingsStore(path)
+        # `is_empty()` 才算真的没有：空库时 sizing() 会回落到
+        # DEFAULTS(100/5/22)，那和 AppCfg() 默认值一样，仍是猜的。
+        if st.is_empty():
+            st.close()
+            return None
+        got = st.sizing()
+        st.close()
+        return got
+    except Exception as exc:                             # noqa: BLE001
+        print("[bt_params] 读生产设置库失败（%s）：%s" % (path, exc))
+        return None
+
+
+def prod_max_stop_pct(leverage=None, verbose=True):
     """生产口径的**止损距离上限**（%）。
 
     走 `DecisionEngine` 自己的 `_sizing_params` → `_max_stop_distance_pct`，
     与挂单链路用的是同一条公式：
 
-        杠杆 22x、维持保证金率 0.5%、安全倍数 2.5
-        → 爆仓距离 (1/22 − 0.005) × 100 = 4.045%
-        → 上限 4.045 / 2.5 = 1.618%
+        杠杆 L、维持保证金率 0.5%、安全倍数 2.5
+        → 爆仓距离 (1/L − 0.005) × 100
+        → 上限 爆仓距离 / 2.5
 
     不写死 1.618：改配置（本金/风险%/杠杆）时回测要跟着变，
     否则回测和线上又是两个数。
+
+    Args:
+        leverage: 显式指定杠杆（优先于读库）。回测想对齐某个杠杆时用它。
+        verbose: 打印实际用的是哪个杠杆、从哪儿来的。
+
+    Returns:
+        float：止损距离上限（%）。算不出来返回 0.0。
     """
     from ai_trader.config import AppCfg
     from ai_trader.trading import engine as ENG
 
+    src = "config 默认"
+    lev = leverage
+    if lev is None:
+        got = prod_sizing_settings()
+        if got is not None and float(got.get("sizing.leverage", 0) or 0) > 0:
+            lev = float(got["sizing.leverage"])
+            src = "生产设置库 data/market_settings.db"
+        else:
+            src = "config 默认（读不到生产设置库）"
+
     # `_sizing_params` 用 `getattr(self, "settings", None)` 取 Web 配置，
     # 取不到就退回 tcfg 快照 —— 所以一个只带 tcfg 的壳就够了。
     # 两个方法必须显式绑上：SimpleNamespace 上没有类方法。
-    st = types.SimpleNamespace(tcfg=AppCfg().trading)
+    tcfg = AppCfg().trading
+    if lev is not None:
+        tcfg.max_leverage = float(lev)
+    st = types.SimpleNamespace(tcfg=tcfg)
     st._sizing_params = lambda: ENG.DecisionEngine._sizing_params(st)
     st._max_stop_distance_pct = (
         lambda p: ENG.DecisionEngine._max_stop_distance_pct(st, p))
     params = ENG.DecisionEngine._sizing_params(st)
     if not params:
         return 0.0
-    return float(ENG.DecisionEngine._max_stop_distance_pct(st, params))
+    pct = float(ENG.DecisionEngine._max_stop_distance_pct(st, params))
+    if verbose:
+        print("[bt_params] 止损上限口径：杠杆 %s（来源：%s）→ d_max %.4f%%"
+              % ("%.0f" % tcfg.max_leverage, src, pct))
+        if "读不到" in src:
+            print("[bt_params] ⚠ 读不到生产设置库，用的是 config 默认杠杆。"
+                  "如果实盘杠杆不同（例如 83x），回测的 d_max 会偏大好几倍，"
+                  "结果**不可与实盘比较**。要用真实口径，"
+                  "把 data/market_settings.db 放到位，或用 --leverage 指定。")
+    return pct
 
 
-def prod_pending_params():
+def prod_pending_params(leverage=None):
     """生产口径的 `PendingParams`（带 `max_stop_pct`）。
 
     ★ 回测**必须**用这个，不许直接 `PendingParams()`：
       后者的 `max_stop_pct=0` 会让止损静默落回振幅规则。
+
+    ★ 2026-12-04：加了 `leverage` 透传。历史回测一直用的是 config 默认
+      22x，而实盘是 83x —— d_max 差 5.7 倍。要跟实盘比较就必须
+      `prod_pending_params(leverage=83)`，或者把生产设置库放到位。
     """
     from ai_trader.trading.pending_plan import PendingParams
 
-    pct = prod_max_stop_pct()
+    pct = prod_max_stop_pct(leverage=leverage)
     if pct <= 0:
         # 算不出来时**显式报警**，不静默回落到振幅口径 ——
         # 静默回落正是这次要修的那个缺陷。

@@ -510,7 +510,10 @@ class TestDetect:
         bars[-2] = _bar(59500.0, 59600.0, 59400.0, 59550.0)   # 改成阳
         plans, why = E.detect_engulf(IDX, _ctx(bars), P.PendingParams())
         assert plans == []
-        assert why == "no_engulf"
+        # ★ 2026-12-04：原因码从 `no_engulf` 细分。这里前一根被改成**阳线**，
+        #   所以做多口径下失败的**恰好是第一条**（前一根必须是阴）——
+        #   断言要指名这一条，否则「随便哪种不吞没」都能让它变绿。
+        assert why == "prev_not_yin"
 
     def test_做空方向已启用_做多K上不出空单(self):
         """★ 契约变更（2026-11-28 用户要求打开反包做空）。
@@ -524,7 +527,9 @@ class TestDetect:
         plans, why = E.detect_engulf(IDX, _ctx(_bars_ok()), P.PendingParams(),
                                      direction=T.DOWN)
         assert plans == [], "做多形态的K不该产出做空计划"
-        assert why == "no_engulf", "做空方向应真正参与判定，实际 %r" % (why,)
+        # ★ 2026-12-04：`_bars_ok()` 的前一根是**阴线**，做空要求上一根是阳线，
+        #   所以这里失败的**恰好是「前一根不是阳线」**这一条。
+        assert why == "prev_not_yang", "做空方向应真正参与判定，实际 %r" % (why,)
         assert why != "direction_not_supported", "做空方向已启用"
 
     def test_做空镜像能产出计划(self):
@@ -558,7 +563,15 @@ class TestDetect:
         plans, stats = E.detect(_ctx(_bars_ok()), P.PendingParams())
         assert len(plans) == 1
         assert any(k.endswith(":ok") for k in stats)
-        assert any(k.endswith(":no_engulf") for k in stats)
+        # ★ 2026-12-04：`no_engulf` 拆成四个可解释的原因码。
+        #   这里断言「至少出现一个 G1 细分原因」，而不是钉死具体哪一个 ——
+        #   本测试要验的是「detect() 会按原因分别计数」这件事本身。
+        g1 = ("prev_not_yin", "prev_not_yang", "cur_not_yang", "cur_not_yin",
+              "close_not_through_prev_open", "open_gap_over_tick")
+        assert any(k.split(":")[-1] in g1 for k in stats), (
+            "统计里应出现 G1 的细分原因码，实际 %r" % (sorted(stats)[:10],))
+        assert not any(k.endswith(":no_engulf") for k in stats), (
+            "粗粒度的 `no_engulf` 不该再出现（会被拆成可解释的原因）")
 
 
 # ---------------------------------------------------------------- 10. 接线

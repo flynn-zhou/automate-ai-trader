@@ -235,6 +235,22 @@ class PendingParams:
     #: （度量本身有问题），保留只为兼容旧测试与配置。
     wick_bars: int = 3              # 连续几根
     wick_min_pct: float = 0.35      # 影线 / 整根振幅 的最小占比
+    #: ★★ 2026-12-04 新增：三引线**两根引线本身**的影线占比下限。
+    #:
+    #: 为什么不是复用上面的 `wick_min_pct = 0.35`：
+    #: 0.35 在 2026-11-20 被有意删掉过（`13b9427`），当时记录的真实数据是
+    #: 09:50 长下影 0.335、10:05 下影 0.199 —— **真实形态全被 0.35 杀了**，
+    #: 那是「生产 107 天 0 单」的直接原因之一。再用 0.35 就是同一个错修两次。
+    #:
+    #: 0.10 是**被两条已记录事实夹出来的**，不是手感：
+    #:   上界 0.199 —— 11-20 那根真实确认根；门槛必须严格低于它。
+    #:   下界 0.047 —— 12-04 17:40 那张 50831.70 计划的参照根
+    #:                 （下影 5.00 / 振幅 106.90），肉眼不是引线。
+    #:   两者的对数中点 = 0.0967 → 取 0.10。
+    #:
+    #: 只管 A 和 B 两根，**不管中间夹的 inside bar** —— inside bar 天生
+    #: 影线短，要求它也有长影等于要求形态里不许出现 inside bar（11-20 的教训）。
+    min_wick_ratio: float = 0.10
 
     # ---- 形态 2：倒 V 反包（未验证）
     v_min_wick_pct: float = 0.5     # 倒V根的上影线占比下限（冲高被打回的近似）
@@ -1420,6 +1436,40 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
         return None, "zero_range_bar"
     if wick_b <= 0:
         return None, "no_wick"
+    # ★★ 2026-12-04：影线必须**有大小**，不能只要「大于 0」。
+    #
+    #   ## 为什么不能沿用 `wick_min_pct = 0.35`
+    #
+    #   0.35 这个门槛在 2026-11-20 被**有意删掉**过，删除理由记在
+    #   `13b9427` 的注释里，原话：
+    #     「11-20 那组实测：09:50 长下影占比 0.335、10:05 下影 0.199、
+    #       中间 inside bar 只有 0.24~0.25 —— 三根全部 wick_too_short，
+    #       形态被自己的量具排除了（生产 107 天 0 单的直接原因之一）。」
+    #   也就是说 **0.35 会把真实形态全部杀掉**。再用一次就是同一个错修两次。
+    #
+    #   ## 那该是多少：上下界都由记录在案的真实数字定，不靠手感
+    #
+    #     上界（不许超过）：0.199 —— 11-20 那根真实确认根的影线占比。
+    #       门槛必须严格低于它，否则那组形态又被杀掉。
+    #     下界（必须高于）：0.047 —— 2026-12-04 17:40 那张 50831.70 的
+    #       计划，参照根下影 5.00 / 振幅 106.90 = 4.7%，肉眼根本不是引线。
+    #
+    #   在 0.047 与 0.199 之间取对数中点 = 0.0967 → 定为 **0.10**。
+    #   这个 0.10 不是「调紧一点」，是**唯一同时满足两条已记录事实**的档位。
+    #
+    #   ## 只管 A 和 B，不管中间夹的 inside bar
+    #
+    #   11-20 那条注释里另一半说的是对的：inside bar 天生影线短，
+    #   要求「每一根都长影」等于要求形态里不许出现 inside bar。
+    #   所以这里只给**两根引线本身**设下限，中间根完全不看影线。
+    #
+    #   实测分布（生产库 60605 根 5m，几何判据通过 7943 对）：
+    #     参照根影线占比  p25 18.3%  p50 32.9%
+    #     确认根影线占比  p10  0.4%  p25  6.0%  p50 19.4%
+    #   门槛 0.10 下剩 5017 对（63.2%）—— 砍掉的是「影线几乎是零」那一段，
+    #   11-20 那组（0.335 / 0.199）全部保留。
+    if wick_b < float(params.min_wick_ratio):
+        return None, "wick_too_short"
 
     # ---- 往前找参考引线 A：先近后远，命中第一根就算
     hit_a = None                                 # (j, inside根数)
@@ -1436,6 +1486,15 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
             continue
         if wick_a <= 0:
             why = "ref_no_wick"
+            continue
+        # ★ 2026-12-04：参照根（扫出新低那根）是形态的证据本身，
+        #   它的影线必须真的「被打回来了」，不能是收盘贴着最低点。
+        #   门槛与上面 `wick_too_short` **同一个参数、同一段理由**
+        #   （0.10，上下界由 11-20 的 0.199 与 12-04 的 0.047 夹出来）。
+        #   实盘反例：2026-12-04 17:40 的 50831.70 计划，参照根下影
+        #   只占振幅 4.7%，照样成了「三引线」。
+        if wick_a < float(params.min_wick_ratio):
+            why = "ref_wick_too_short"
             continue
         mids = series[j + 1:i]
         # 中间每一根都必须是 A 的 inside bar（高低点都落在 A 之内）
@@ -1504,9 +1563,27 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
         hit_a = (j, k)
         break
     if hit_a is None:
+        # ⚠ 已知的记录性缺陷（2026-12-04 发现，**未修**）：
+        #   `why` 每轮都被覆盖，所以这里返回的是**最远那个候选**（k 最大）
+        #   的拒绝原因，不是最近那个。实盘例：2026-12-04 17:40 的三引线，
+        #   k=0 的 A 是「影线 4.7%」（`ref_wick_too_short`），
+        #   k=2 的 A 是「中间根不在 A 之内」（`not_inside_bar`）——
+        #   最终报出来的是后者，于是一个影线问题看起来像 inside bar 问题。
+        #
+        #   为什么先不改：`why` 的值被多处测试当作断言
+        #   （`ref_not_a_sweep` / `ref_too_far` ...），改「谁优先」会牵动
+        #   那些断言的语义，属于单独一批改动，不该混进「加影线门槛」里。
+        #   正确的修法是保留**最近**候选的原因（k 越小越相关），
+        #   并把其他候选的原因记进 evidence，两边都不丢。
         return None, why
     j, inside_n = hit_a
     a = series[j]
+    # ★ 参照根的影线**显式重算**，不靠循环变量的残留值。
+    #   循环里 `wick_a` 是最后一次赋值的产物，而循环体内有多处 `continue`；
+    #   一旦以后改动循环结构（例如多一层提前退出），这里就会静默取到
+    #   别的根的影线，而**不会有任何报错** —— 这正是 2026-12-04 之前
+    #   证据字段一直是错的那种静默。代价只是一次除法。
+    wick_a, rng_a = _wick_pct(a, side)
 
     # ---- 定价：两根引线的极值 + 容差（朝成交方向让）
     order_type = PATTERN_SPEC[KIND_WICKS]["order_type"]
@@ -1537,8 +1614,25 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
                        claim_on_entry=on_entry,
                        evidence={"ref_index": j, "ref_ts": int(a.ts),
                                  "inside_bars": inside_n,
-                                 "ref_wick": round(wick_b, 4),
-                                 "confirm_wick": round(wick_b, 4),
+                                 # ★★ 2026-12-04 修：这两个字段以前**记的是同一个
+                                 #   变量** `wick_b`：
+                                 #       "ref_wick": round(wick_b, 4),
+                                 #       "confirm_wick": round(wick_b, 4),
+                                 #   于是「参照根到底有没有影线」这件事从来没被
+                                 #   记录下来过。实盘证据：2026-12-04 17:40 那张
+                                 #   50831.70 的计划，参照根下影只占振幅 4.7%
+                                 #   （5.00/106.90），确认根 25.5%（67.80/266.10），
+                                 #   但落库证据里两个数都是 0.2548 —— 看证据永远
+                                 #   发现不了「第一根根本不算引线」。
+                                 #   一个字段记两个东西，等于两个字段都没有。
+                                 "ref_wick_ratio": round(wick_a, 4),
+                                 "confirm_wick_ratio": round(wick_b, 4),
+                                 "ref_wick_pts": round(wick_a * rng_a, 2),
+                                 "confirm_wick_pts": round(wick_b * rng_b, 2),
+                                 "ref_range_pts": round(rng_a, 2),
+                                 "confirm_range_pts": round(rng_b, 2),
+                                 "ref_low": round(float(a.l), 2),
+                                 "confirm_low": round(float(bar.l), 2),
                                  "gap_pts": round(
                                      abs(float(bar.l) - float(a.l)) if direction == UP
                                      else abs(float(bar.h) - float(a.h)), 2),

@@ -11,6 +11,8 @@ import argparse
 import json
 import os
 import sqlite3
+
+import stats_scope
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -30,10 +32,24 @@ def analyse(db: str) -> dict:
     c = sqlite3.connect(db)
     # 注意：列名是 fee 不是 fee_usdt。这里曾经写错列名被 rows() 静默吞掉，
     # 导致"明明有平仓样本却报还没有样本"——先修这里再谈复盘。
+    # ★ P1-1（2026-12-04）：统计口径只收「出场价可信」的行。
+    #
+    #   12-04 那 6 笔里有 3 笔（−55.83U）是对账接管/补记的**账务修复**，
+    #   不是策略交易；而 #76 的 exit_price 被填成入场价、pnl_gross 记 0，
+    #   真实盈亏不可知 —— 它在统计里和「真打平」长得一模一样。
+    #   混在一起就会得出「策略在亏钱」的错误结论。
+    #
+    #   口径统一由 tools/stats_scope.py 提供，各工具 import 同一个来源，
+    #   避免「某个工具忘了加、结论悄悄变了还不报错」。
+    sc = stats_scope.inspect(db)
     closed = c.execute("""SELECT side, qty, entry_price, exit_price, pnl_gross, pnl_net,
                                  fee, close_reason, entry_ts, exit_ts
-                          FROM trades WHERE exit_ts IS NOT NULL ORDER BY id""").fetchall()
-    out = {"n": len(closed), "closed": closed}
+                          FROM trades WHERE %s ORDER BY id""" % sc.where).fetchall()
+    _scope_note = sc.warning()
+    out = {"n": len(closed), "closed": closed,
+           "excluded_unpriced": sc.unpriced_rows,
+           # 必须显式报出来：否则读者不知道分母里少了什么
+           "scope_note": _scope_note}
     if not closed:
         out["verdict"] = "样本不足，继续等"
         out["ready"] = False
@@ -100,6 +116,9 @@ def render(a: dict) -> str:
                                 for k, v in sorted(a["by_close_reason"].items())),
         "判定：" + a["verdict"],
     ]
+    # ★ 口径提示必须真的打出来：数字照给，但读者得知道它可不可信。
+    if a.get("scope_note"):
+        lines.append(a["scope_note"])
     return "\n".join(lines)
 
 

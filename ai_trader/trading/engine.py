@@ -3795,10 +3795,22 @@ class DecisionEngine:
             #   而本地账还没记。那种情况不许等下一个 5 分钟周期 ——
             #   每多等一秒，账面就多假装持有一个已经不存在的仓，
             #   而且期间任何「止损/止盈」判断都是在对着幽灵仓做。
+            # ★ P0-b（2026-12-04）：先把推流带回来的成交落账，**再**对账。
+            #   顺序不能反：先对账会看到「交易所已无此仓、账上还有」，
+            #   于是走「仓库消失」分支去查成交 —— 而答案其实已经在手里了，
+            #   还多半触发硬停。先记账，对账就只剩「两边一致」这一种结论。
+            try:
+                _n = self._apply_pending_fills()
+                if _n:
+                    logger.warning("[成交回报] 本轮补记 %d 笔（推流带回的成交）",
+                                   _n)
+            except Exception as e:                           # noqa: BLE001
+                logger.error("[成交回报] 消费失败（本轮跳过，下轮重试）：%s", e)
+
             forced = bool(getattr(self, "_force_reconcile_now", False))
             if forced:
                 self._force_reconcile_now = False
-                logger.warning("地板单已成交被提前发现 → 立即对账（不等 5 分钟周期）")
+                logger.warning("强制对账被触发 → 立即全量对账（不等 5 分钟周期）")
             if forced or now_ms - last >= 300000:
                 # 先写时间戳再对账：对账本身抛异常时，也避免每根 K 线都重试
                 self._last_reconcile_ms = now_ms
@@ -11077,6 +11089,180 @@ class DecisionEngine:
             return 0.0, 0.0
         return (float(getattr(real, "avg_price", 0.0) or 0.0),
                 abs(float(getattr(real, "executed_qty", 0.0) or 0.0)))
+
+    # ------------------------------------------------------------------
+    # 成交回报（P0-b，2026-12-04）
+    # ------------------------------------------------------------------
+    def on_exchange_stream_gap(self, detail: str = "") -> None:
+        """推流断开 → 强制全量对账。
+
+        ★ 为什么必须一断就标记（P0-c，2026-12-04）：
+          `account/stream.py:189` 自己写着「断线期间的
+          `ORDER_TRADE_UPDATE` **不会补发**」—— 也就是说那一段真实发生过
+          的成交，我们**永久缺一块**。不强制对账的话，账面会一直停在
+          断开前的样子，而界面看起来完全正常（这正是本项目反复出现的
+          「沉默的失效」）。
+
+          与 `_force_reconcile_now` 共用同一个旗子：语义就是
+          「别等 5 分钟周期，下一拍就对账」。
+        """
+        self._force_reconcile_now = True
+        logger.warning("[成交回报] 推流断开（%s）→ 已标记强制全量对账："
+                       "断线期间的成交不会补发", detail or "无详情")
+        try:
+            self.db.log_risk("stream_gap_force_reconcile",
+                             (detail or "")[:200])
+        except Exception:                                    # noqa: BLE001
+            pass
+
+    def on_exchange_order_update(self, msg) -> None:
+        """把一条 `ORDER_TRADE_UPDATE` 接进账本。**同步、绝不抛**。
+
+        调用方是 account 服务（`on_stream_message`），它跑在自己的协程里，
+        所以这里只是「解析 + 解析出一个待办」，真正的记账交给下一拍
+        `_apply_pending_fills()` —— 原因见下。
+
+        为什么不在这个回调里直接记账：
+          `_settle_close()` 会写库、改 `self.pos`，而本回调可能在
+          asyncio 的另一个任务栈里被调用。跨栈改共享状态是竞态的来源。
+          所以这里只做**纯粹的解析**并塞进一个列表，由决策循环
+          在自己的线程里消费 —— 单一写入者，和整个引擎一致。
+
+        `_closing_now` 之类标志**不需要**：批次消费天然串行。
+        """
+        try:
+            d = msg or {}
+            o = d.get("o") or {}
+            if not o:
+                return
+            if str(o.get("x") or "").upper() != "TRADE":
+                return                      # 只处理「成交」执行类型
+            fill_qty = float(o.get("l") or 0.0)
+            if fill_qty <= 0:
+                return
+            cid = str(o.get("c") or "")
+            # 只收自己的单。外来的（用户手单）由对账的接管逻辑处理，
+            # 那条路径要判来源、要记 origin，不能在这里抢跑。
+            if not self._is_ours(cid) and cid != self._system_stop_cid():
+                return
+            side = str(o.get("S") or "").upper()
+            status = str(o.get("X") or "").upper()
+            fill_px = float(o.get("L") or 0.0) or float(o.get("ap") or 0.0)
+            cum_qty = float(o.get("z") or 0.0)
+            fees = 0.0
+            for k in ("n",):                # 手续费（可能是 None）
+                try:
+                    fees = abs(float(o.get(k) or 0.0))
+                except (TypeError, ValueError):
+                    fees = 0.0
+            lst = getattr(self, "_pending_fills", None)
+            if lst is None:
+                lst = self._pending_fills = []
+            lst.append({
+                "cid": cid, "side": side, "status": status,
+                "qty": fill_qty, "cum_qty": cum_qty,
+                "px": fill_px, "fee": fees,
+                "reduce_only": bool(o.get("R")),
+                "ts": int(d.get("T") or d.get("E") or 0),
+            })
+            if len(lst) > 200:              # 兜底：不会无限长
+                del lst[:-200]
+            logger.info("[成交回报] 收到 %s %s %s @ %s（status=%s，待记账）",
+                        side, fill_qty, cid[:24], fill_px, status or "-")
+        except Exception as e:                               # noqa: BLE001
+            # 推送解析失败绝不许影响交易主流程
+            logger.warning("[成交回报] 解析失败（忽略这一条）：%s", e)
+
+    def _system_stop_cid(self) -> str:
+        """当前登记的策略仓地板单 client_id（没有就空串）。"""
+        try:
+            st = self._system_stop_state()
+            return str(st.get("cid") or "")
+        except Exception:                                    # noqa: BLE001
+            return ""
+
+    def _apply_pending_fills(self) -> int:
+        """把累积的成交回报落账。返回记了几笔。
+
+        ★ 只处理「我们还没记过」的平仓成交 —— 判据见 `_pos_open_for`：
+          引擎自己 `_close()` 成功后会清空 `self.pos`，那笔成交随后也会
+          从推流回来一次；此时 `self.pos` 已空，这里就不动它，避免双重记账。
+        """
+        lst = list(getattr(self, "_pending_fills", None) or [])
+        if not lst:
+            return 0
+        self._pending_fills = []
+        n = 0
+        for f in lst:
+            try:
+                if self._apply_one_fill(f):
+                    n += 1
+            except Exception as e:                           # noqa: BLE001
+                logger.error("[成交回报] 记账失败 cid=%s：%s", f.get("cid"), e,
+                             exc_info=True)
+                try:
+                    self.db.log_risk(
+                        "fill_booking_failed",
+                        "cid=%s qty=%s px=%s: %s"
+                        % (f.get("cid"), f.get("qty"), f.get("px"),
+                           str(e)[:160]))
+                except Exception:                            # noqa: BLE001
+                    pass
+        return n
+
+    def _apply_one_fill(self, f: dict) -> bool:
+        """单笔成交落账。返回是否真的记了一笔。"""
+        p = self.pos
+        if not p:
+            # 引擎账上已空：要么这笔早就记过（`_close` 之后清了 pos），
+            # 要么这是接管仓/外来单的事，不归这里管。
+            return False
+        pos_side = str(p.get("side") or "").lower()
+        fill_side = str(f.get("side") or "").lower()          # BUY / SELL
+        # 平仓方向：多仓靠 SELL 平，空仓靠 BUY 平
+        is_close_dir = ((pos_side == "long" and fill_side == "sell")
+                        or (pos_side == "short" and fill_side == "buy"))
+        if not is_close_dir:
+            return False                                     # 开仓成交，无需记账
+        px = float(f.get("px") or 0.0)
+        if px <= 0:
+            logger.warning("[成交回报] 平仓成交没有价格（cid=%s），跳过记账，"
+                           "交给对账", f.get("cid"))
+            self._force_reconcile_now = True
+            return False
+        qty = abs(float(f.get("qty") or 0.0))
+        pos_qty = abs(float(p.get("qty") or 0.0))
+        if qty <= 0 or pos_qty <= 0:
+            return False
+        take = min(qty, pos_qty)
+        partial = take < pos_qty - 1e-12
+        logger.warning(
+            "[成交回报] ★ 平仓成交未被记账，现在补记：%s %.6f @ %.2f"
+            "（持仓 %.6f，%s）", pos_side, take, px, pos_qty,
+            "部分平仓" if partial else "全平")
+        g, fee, net = self._settle_close(
+            p, take, px, float(f.get("fee") or 0.0),
+            "成交回报补记（推流 ORDER_TRADE_UPDATE）",
+            exit_ts=int(f.get("ts") or 0))
+        # 维护内存持仓（与 `_close()` 同口径：扣量、空了就清）
+        if partial:
+            p["qty"] = pos_qty - take
+        else:
+            self.pos = None
+        try:
+            self.db.log_risk(
+                "fill_booked_from_stream",
+                "%s %.6f @ %.2f 净 %.4f（%s）"
+                % (pos_side, take, px, net,
+                   "部分" if partial else "全平"))
+        except Exception:                                    # noqa: BLE001
+            pass
+        # 钱真的动了 → 必须推到手机
+        self._push("成交回报补记（原本会漏）",
+                   "%s %.6f @ %.2f\n毛 %.4f / 费 %.4f / 净 %.4f\n"
+                   "这笔若不补记，就只会被对账兜底发现（12-04 那次因此硬停）"
+                   % (pos_side, take, px, g, fee, net))
+        return True
 
     def _push(self, title: str, body: str, key: str = "",
               min_gap_s: int = 0) -> None:

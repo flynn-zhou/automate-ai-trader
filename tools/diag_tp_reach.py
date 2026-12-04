@@ -77,7 +77,8 @@ def main():
             rows = list(c.execute(
                 "SELECT id, side, qty, entry_price, stop_price, target_price, "
                 "mfe, mae, exit_price, pnl_net, open_reason, close_reason "
-                "FROM trades WHERE paper=0 AND exit_ts > 0"))
+                "FROM trades WHERE paper=0 AND exit_ts > 0 "
+                      "AND COALESCE(exit_price_known,1)=1"))
             print("\n【Q1】trades（paper=0）真实资金，%d 笔" % len(rows))
             for r in rows:
                 d = dict(r)

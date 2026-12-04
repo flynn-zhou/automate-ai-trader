@@ -83,12 +83,16 @@ class UserDataWS:
                  connector: Optional[Callable[..., Any]] = None,
                  sleep: Optional[Callable[[float], Any]] = None,
                  on_event: Optional[Callable[[EV.AccountEvent], None]] = None,
+                 on_gap: Optional[Callable[[str], None]] = None,
                  ) -> None:
         self._key_factory = key_factory
         self._key_renewer = key_renewer
         self.mirror = mirror
         self._on_message = on_message
         self._on_event = on_event
+        #: 断线回调。★ 断线期间的 ORDER_TRADE_UPDATE 不会补发，
+        #: 所以必须让上游（交易引擎）知道「该强制全量对账了」。
+        self._on_gap = on_gap
         self.ws_base = str(ws_base or "").rstrip("/")
         self._proxy = proxy
         self._connector = connector or _aiohttp_connector
@@ -195,6 +199,11 @@ class UserDataWS:
                 "以轮询全量快照追平" % self.reconnects)
         ev = EV.local_event(EV.STREAM_GAP, text,
                             {"reconnects": self.reconnects, "amt": 0.0}, ts=ts)
+        if self._on_gap is not None:
+            try:
+                self._on_gap(text)
+            except Exception:
+                logger.debug("[账户] 断线回调失败", exc_info=True)
         if self._on_event is not None:
             try:
                 self._on_event(ev)

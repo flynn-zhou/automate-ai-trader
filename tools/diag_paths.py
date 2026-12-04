@@ -98,12 +98,14 @@ def main():
                 "SELECT id, side, qty, entry_ts, entry_price, exit_ts, "
                 "exit_price, pnl_net, mfe, mae, open_reason, close_reason "
                 "FROM trades WHERE paper=0 AND exit_ts > 0 "
+                  "AND COALESCE(exit_price_known,1)=1 "
                 "ORDER BY entry_ts DESC"))
         except sqlite3.OperationalError:
             rows = list(c.execute(
                 "SELECT id, side, qty, entry_ts, entry_price, exit_ts, "
                 "exit_price, pnl_net, open_reason, close_reason "
                 "FROM trades WHERE paper=0 AND exit_ts > 0 "
+                  "AND COALESCE(exit_price_known,1)=1 "
                 "ORDER BY entry_ts DESC"))
         for r in rows:
             d = dict(r)

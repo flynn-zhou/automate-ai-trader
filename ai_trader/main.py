@@ -648,6 +648,19 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
                             cfg.web.auth_token, account=account)
         await board.start()
         if account is not None:
+            # ★ P0-b（2026-12-04）：把推流成交接进账本。
+            #
+            #   改造前 `ORDER_TRADE_UPDATE` 只喂「账户流场」页面和
+            #   `order_ledger.status`，`trading/` 对它零引用 —— 引擎只能靠
+            #   5 分钟全量对账才知道自己的单成交了。12-04 那次 3h58m 硬停
+            #   的上游就是这个缺口。
+            #
+            #   放在 start() 之前绑定：推流一旦起来就会推消息，
+            #   先绑后启才不会漏掉最初那几条。
+            try:
+                account.bind_engine(engine)
+            except Exception as e:
+                logger.error("[账户] 绑定引擎失败（引擎将退回周期对账）：%s", e)
             try:
                 await account.start()
             except Exception as e:

@@ -82,6 +82,8 @@ class AccountService:
                                     ledger_ids_provider=self.store.ledger_ids)
         self._push_fn = push
         self._push_seen: Dict[str, float] = {}
+        #: 绑上来的交易引擎（见 bind_engine）。None = 不转发。
+        self._engine = None
         self._buffer: deque = deque(maxlen=P.EVENT_BUFFER_MAX)
         self._tasks: List[asyncio.Task] = []
         self.enable_stream = bool(enable_stream)
@@ -341,6 +343,38 @@ class AccountService:
 
     # ------------------------------------------------------------ 推流报文
 
+    def on_stream_gap(self, detail: str = "") -> None:
+        """推流断开：除了记 GAP 事件，还要让引擎强制全量对账。
+
+        ★ `stream.py:189` 写着「断线期间的 ORDER_TRADE_UPDATE 不会补发」。
+          所以断线等于「账本永久缺一段」，必须立刻对账追平 ——
+          否则界面一切正常，而账面是旧的。
+        """
+        eng = getattr(self, "_engine", None)
+        if eng is None:
+            return
+        try:
+            eng.on_exchange_stream_gap(detail)
+        except Exception:
+            logger.warning("[账户] 通知引擎「断线需对账」失败", exc_info=True)
+
+    def bind_engine(self, engine) -> None:
+        """把交易引擎接上来，让推流成交**进账本**。
+
+        ★ 2026-12-04：改造前 `ORDER_TRADE_UPDATE` 只喂了「账户流场」页面
+          和 `order_ledger.status`，`trading/` 目录对它零引用 ——
+          于是引擎只能靠 5 分钟全量对账才知道自己的单成交了。
+          12-04 那次硬停（3h58m）的上游就是这个缺口。
+
+        为什么用 `bind_engine` 而不是构造参数：
+          `AccountService` 建得比 `engine` 早（main.py 里的顺序），
+          构造期拿不到引擎；而且引擎可能为 None（纸面/失败降级），
+          绑定期赋值天然允许「不绑」——不需要给构造参数编一个假默认值。
+        """
+        self._engine = engine
+        if engine is not None:
+            logger.warning("[账户] 已绑定交易引擎：推流成交会直接进账本")
+
     def on_stream_message(self, d: Dict[str, Any]) -> None:
         """把一条 exchange 推流报文变成 0~N 条事件。"""
         etype = str((d or {}).get("e") or "")
@@ -364,6 +398,14 @@ class AccountService:
                                       provenance.guess_purpose(cid))
             if ev is not None:
                 self.dispatch(ev)
+            # ★ 转给交易引擎：这是「成交回报接进账本」的唯一通路。
+            #   放在 dispatch 之后：先让人看见事件，再让账本跟上。
+            eng = getattr(self, "_engine", None)
+            if eng is not None:
+                try:
+                    eng.on_exchange_order_update(d)
+                except Exception:
+                    logger.warning("[账户] 转发成交给引擎失败", exc_info=True)
             self.mirror.apply_order_event(d)
             # ★★ 账本状态机闭合（2026-12-01 审查发现）：
             #   改造前 `order_ledger.status` 只在下单那一刻写一次，
@@ -473,7 +515,8 @@ class AccountService:
                 self.stream = UserDataWS(self._key_factory, self._key_renewer,
                                          self.mirror, self.on_stream_message,
                                          proxy=getattr(self.cfg.market, "http_proxy", "") or "",
-                                         on_event=self.dispatch)
+                                         on_event=self.dispatch,
+                                         on_gap=self.on_stream_gap)
                 self._tasks.append(asyncio.ensure_future(
                     supervise("stream", lambda: self.stream.run(),
                               on_crash=self._on_loop_crash)))

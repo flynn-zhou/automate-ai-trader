@@ -361,6 +361,24 @@ class PendingParams:
     structure_pivot: int = 3        # 15m 摆动点确认窗口（左右各几根）
     vol5_window: int = 12           # 波动率取最近几根 5m 的振幅中位（12 = 1 小时）
 
+    #: 定价口径开关：``"structural"``（甲方案，默认）或 ``"legacy"``（旧口径）。
+    #:
+    #: ★★ 为什么必须是**显式开关**，而不是「收到结构位就走新的」：
+    #:
+    #:   我第一版就是那样写的，后果比 bug 更糟 —— 老口径在生产路径上**消失**了。
+    #:   `_build` 总会把结构位与波动率传下去，所以 `plan_prices` 永远走新分支，
+    #:   于是：
+    #:     · 回测没法做 A/B（旧口径跑不出来）；
+    #:     · 出问题时没法回滚到旧口径验证「是不是这次改动造成的」；
+    #:     · 两种口径的差别只能靠读代码，不能靠跑数。
+    #:
+    #:   显式开关的代价是一个字段，收益是「每一次口径变更都可被对照」。
+    #:   而且它会进 `evidence["pricing"]` —— 事后每一笔都能查是哪种口径定的价。
+    #:
+    #: ★ 不要用 ``max_stop_pct > 0`` 当开关：那个字段的含义是「公式止损的上限」，
+    #:   让它兼任「口径选择」就是「同一字段两个语义」—— 本仓库最老那类 bug。
+    pricing: str = "structural"
+
     # ---- 交易成本（2026-11-17 新增，见 §24）
     #:
     #: ★ 为什么必须有：以前成本恒为 0，于是「R:R = 4」被当成好消息 ——
@@ -620,14 +638,23 @@ def plan_prices(order_price: float, direction: str,
 
     # ★★ 甲方案（2026-12-04 用户裁决）：R 由结构位与波动率共同定，杠杆是结果。
     #
-    #   传了 struct_* / vol5_med 就走新口径；全都没传（单元测试、engulf 等
-    #   自己的定价路径）就逐字保持老口径 —— 新口径不许"顺带改变"别的形态。
+    #   口径由 `params.pricing` **显式**选择（见该字段的注释）：
+    #     · "structural" = 新口径；
+    #     · "legacy"     = 旧口径（从杠杆倒推 + 4R），逐字保留，用于 A/B 与回滚。
+    #
+    #   ★ 为什么不用「有没有传结构位」当判据：`_build` 总会传，于是旧口径
+    #     在生产路径上不存在 —— 回测无法对照，出事无法回滚。这是设计缺陷，
+    #     不是风格问题。
     #
     #   ★ 止损**不扣成本**。为什么：止损价必须落在结构位外侧（用户口径
     #     「止损在左侧低点之外」），扣成本会把止损拉进结构内，那就不是在赌
     #     那个结构了。成本改由「含成本的风险距离」进杠杆/定仓
     #     （engine `_pending_size` 传的就是含成本的量），净 R 记账照旧。
-    structural = (struct_stop_dist is not None or vol5_med is not None)
+    pricing = str(getattr(params, "pricing", "structural") or "structural").lower()
+    if pricing not in ("structural", "legacy"):
+        raise ValueError("pricing 只能是 'structural' 或 'legacy'，当前 %r"
+                         % (params.pricing,))
+    structural = (pricing == "structural")
     if structural:
         vol_stop = (float(params.k_stop) * float(vol5_med)) if vol5_med else 0.0
         base = max(float(struct_stop_dist or 0.0), vol_stop)
@@ -742,6 +769,9 @@ def plan_prices(order_price: float, direction: str,
             "cost_loss_pct": round(float(cost_loss) / float(order_price) * 100.0, 4)
             if order_price else 0.0,
             "stop_rule": stop_rule,
+            # ★ 口径版本必须留痕：事后每一笔都要能回答「这是哪种口径定的价」。
+            #   否则回滚后再看历史单子，分不清哪些是旧口径、哪些是新口径。
+            "pricing": pricing,
             # ★ 结构位/波动率口径的原始输入必须全留痕：事后要能回答
             #   「这笔的 R 是结构位给的还是波动率给的、各自多少」。
             #   只记结论不记输入，就是「设了门槛但没人能看」。

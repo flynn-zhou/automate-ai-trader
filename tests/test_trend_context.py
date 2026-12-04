@@ -208,7 +208,7 @@ def test_nearest_favorable_line_mirrors_for_short():
 
 def test_target_is_capped_by_the_line_never_loosened():
     """★ 只收紧、不放宽：cap 比 4R 远时完全忽略。"""
-    params = P.PendingParams(max_stop_pct=1.6181818, target_r_multiple=4.0)
+    params = P.PendingParams(max_stop_pct=1.6181818, target_r_multiple=4.0, pricing="legacy")
     order = 61265.60
     base = P.plan_prices(order, P.UP, 560.0, 145.0, params)
     near = P.plan_prices(order, P.UP, 560.0, 145.0, params,
@@ -230,7 +230,7 @@ def test_11_20_target_lands_on_ema50():
       于是真正的出场是**观察线拒绝**（现实跟随）。这说明在弱背景里
       「固定目标价」只是上界，「观察线拒绝」才是主出场路径。
     """
-    params = P.PendingParams(max_stop_pct=1.6181818, target_r_multiple=4.0)
+    params = P.PendingParams(max_stop_pct=1.6181818, target_r_multiple=4.0, pricing="legacy")
     order = 61255.6 + 10.0
     book = _ema_pair(_GOLDEN_FAST, _GOLDEN_SLOW)
     close_ms = _golden_close_ms()

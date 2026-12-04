@@ -168,7 +168,7 @@ def test_live_selfcheck_rows_only_keeps_selfcheck_and_unfinished():
 
 def test_selfcheck_stop_is_formula_not_amplitude():
     """公式止损 ~1.5% 量级；振幅止损是 0.135% 量级。差一个数量级。"""
-    pp = SC.build_prices(100000.0, T.UP, P.PendingParams(max_stop_pct=D_MAX), 200.0, 40.0)
+    pp = SC.build_prices(100000.0, T.UP, P.PendingParams(max_stop_pct=D_MAX, pricing="legacy"), 200.0, 40.0)
     pct = (pp.order_price - pp.stop_price) / pp.order_price * 100.0
     assert pct > 1.0, "止损落回了振幅规则（%.4f%%）" % pct
     assert pct <= D_MAX + 1e-9
@@ -177,8 +177,8 @@ def test_selfcheck_stop_is_formula_not_amplitude():
 
 def test_selfcheck_prices_follow_the_parameter_not_a_literal():
     """参数翻倍，止损距离跟着翻倍 —— 证明代码里没有硬编码距离。"""
-    a = SC.build_prices(100000.0, T.UP, P.PendingParams(max_stop_pct=D_MAX), 200.0, 40.0)
-    b = SC.build_prices(100000.0, T.UP, P.PendingParams(max_stop_pct=D_MAX * 2), 200.0, 40.0)
+    a = SC.build_prices(100000.0, T.UP, P.PendingParams(max_stop_pct=D_MAX, pricing="legacy"), 200.0, 40.0)
+    b = SC.build_prices(100000.0, T.UP, P.PendingParams(max_stop_pct=D_MAX * 2, pricing="legacy"), 200.0, 40.0)
     ra = (a.order_price - a.stop_price) / a.order_price
     rb = (b.order_price - b.stop_price) / b.order_price
     assert rb > ra * 1.5
@@ -191,8 +191,8 @@ def test_selfcheck_refuses_params_without_formula_stop():
 
 
 def test_selfcheck_direction_puts_stop_on_the_right_side():
-    up = SC.build_prices(100000.0, T.UP, P.PendingParams(max_stop_pct=D_MAX), 200.0, 40.0)
-    dn = SC.build_prices(100000.0, T.DOWN, P.PendingParams(max_stop_pct=D_MAX), 200.0, 40.0)
+    up = SC.build_prices(100000.0, T.UP, P.PendingParams(max_stop_pct=D_MAX, pricing="legacy"), 200.0, 40.0)
+    dn = SC.build_prices(100000.0, T.DOWN, P.PendingParams(max_stop_pct=D_MAX, pricing="legacy"), 200.0, 40.0)
     assert up.stop_price < up.order_price < up.target_price
     assert dn.target_price < dn.order_price < dn.stop_price
 

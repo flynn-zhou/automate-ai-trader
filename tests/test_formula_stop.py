@@ -28,8 +28,13 @@ def _dmax(leverage=22.0, safety=2.5, mmr=0.005):
 
 
 def _plan(max_stop_pct, order_type=T.ORDER_LIMIT, px=PX):
+    # ★★ 2026-12-04：本文件测的是**旧公式止损**（从杠杆倒推 d_max − 成本）。
+    #    甲方案上线后默认口径是 `pricing="structural"`，`max_stop_pct` 被
+    #    忽略 —— 所以这里必须显式声明 legacy，否则测的就不是这个公式了。
+    #    legacy 分支必须一直可用：它是 A/B 对照与回滚的唯一依据。
     return P.plan_prices(px, P.DOWN, H1, A5,
-                         P.PendingParams(max_stop_pct=max_stop_pct),
+                         P.PendingParams(max_stop_pct=max_stop_pct,
+                                         pricing="legacy"),
                          order_type=order_type)
 
 

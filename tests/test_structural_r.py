@@ -131,9 +131,14 @@ def test_结构位和波动率都没有时退回振幅口径_不许给零():
     assert pp.stop_distance > 0
 
 
-def test_完全不传新参数时老口径逐字不变():
-    """engulf 等自带定价的路径不许被新口径顺带改掉。"""
-    params = P.PendingParams(max_stop_pct=0.2819)
+def test_legacy开关下老口径逐字不变():
+    """`pricing="legacy"` 必须逐字复现旧口径（回滚与 A/B 的唯一依据）。
+
+    ★ 这条以前叫「完全不传新参数时老口径不变」，靠「没传结构位」隐式选口径。
+      加显式开关时它立刻变红（392.02 vs 106.71）—— 正好证明那个隐式判据
+      是错的：默认口径已经是 structural，不传结构位**不会**退回旧口径。
+    """
+    params = P.PendingParams(max_stop_pct=0.2819, pricing="legacy")
     pp = P.plan_prices(50831.70, P.UP, 1568.10, 266.10, params,
                        order_type=T.ORDER_LIMIT)
     legacy = P._stop_distance(50831.70, P.amp_stop_distance(1568.10, 266.10,
@@ -141,7 +146,30 @@ def test_完全不传新参数时老口径逐字不变():
                               order_type=T.ORDER_LIMIT)
     assert pp.stop_distance == pytest.approx(round(legacy, 2), abs=0.02)
     assert pp.evidence["stop_from"] == "legacy"
+    assert pp.evidence["pricing"] == "legacy"
     assert pp.evidence["stop_rule"].startswith("formula")
+
+
+def test_默认口径是structural():
+    """出厂默认必须是新口径，否则部署了也没生效（沉默的失效）。"""
+    assert P.PendingParams().pricing == "structural"
+
+
+def test_非法pricing必须报错():
+    with pytest.raises(ValueError):
+        P.plan_prices(100.0, P.UP, 10.0, 5.0,
+                      P.PendingParams(pricing="whatever"))
+
+
+def test_pricing必须进evidence():
+    """每一笔都要能查是哪种口径定的价，否则回滚后分不清历史单子。"""
+    a = P.plan_prices(100.0, P.UP, 10.0, 5.0,
+                      P.PendingParams(pricing="structural"),
+                      struct_stop_dist=3.0, vol5_med=2.0)
+    b = P.plan_prices(100.0, P.UP, 10.0, 5.0,
+                      P.PendingParams(max_stop_pct=1.0, pricing="legacy"))
+    assert a.evidence["pricing"] == "structural"
+    assert b.evidence["pricing"] == "legacy"
 
 
 # ------------------------------------------------- 4. 止盈被关键线收紧仍生效

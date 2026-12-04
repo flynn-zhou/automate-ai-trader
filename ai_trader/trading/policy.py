@@ -41,6 +41,50 @@ from __future__ import annotations
 #: ★ 判据是**形成中**那根 5m 的极值（多头看 high），不是收盘价。
 SURGE_AMPLITUDE_PTS = 600.0
 
+
+def surge_amplitude_pts(tcfg=None) -> float:
+    """★★ 尖峰/轨迹止盈门槛的**唯一解析入口**（P2-b，2026-12-04）。
+
+    返回「这一轮该用多少点」，永不返回 None、永不返回别的口径。
+
+    ## 为什么要这个函数，而不是各处自己 getattr
+
+    这个值原来有**三份解析**：
+
+      1. `policy.SURGE_AMPLITUDE_PTS = 600.0`   —— 用户裁决的真值
+      2. `config.TradingCfg.surge_amplitude_pts` —— Web 配置字段
+      3. `position_guard.trail_tp(activate_pts=...)` 的**百分比兜底**
+         （`TRAIL_ACTIVATE_PCT = 0.4%` ≈ **238 点**）
+
+    第 3 份是事故来源：`engine.py` 用
+    `getattr(self.tcfg, "surge_amplitude_pts", None)` 取门槛，
+    一旦 `tcfg` 是 None 或没有这个属性，就传进去 `None`，
+    于是 `trail_tp` 静默退回 **238 点** ——
+    用户定的 600 点口径被一个内部常数覆盖（实盘 11-30 峰值 305 点即被平仓）。
+
+    `None` 是个太容易被当成「没意见」的值：调用方以为自己传的是
+    「按默认」，被调方以为是「没配置」。两边都没错，行为却错了。
+    所以这里给出一个**永远不会返回 None** 的解析器，调用点只管调它。
+
+    Args:
+        tcfg: 配置对象（`TradingCfg`）或 None。None 表示「只有常量可用」。
+
+    Returns:
+        float：配置值（>0 时）否则常量。**绝不返回 0 / None / 负值**，
+        因为 0 在 `amplitude_tp` 里意味着「永不触发」——
+        那是又一种静默失效。
+    """
+    try:
+        if tcfg is not None:
+            v = getattr(tcfg, "surge_amplitude_pts", None)
+            if v is not None:
+                fv = float(v)
+                if fv > 0:
+                    return fv
+    except (TypeError, ValueError):
+        pass
+    return float(SURGE_AMPLITUDE_PTS)
+
 #: 收盘后的意外波动门槛（点）。它与 `SURGE_AMPLITUDE_PTS` 是**两套口径**，
 #: 故意不合并：尖峰止盈是在盘中抢时间（形成中的极值），
 #: 这个是收盘后给状态机判「这根算不算意外」用的（close − open）。

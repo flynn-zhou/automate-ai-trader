@@ -29,6 +29,10 @@ from .policy import (
     TRAIL_ACTIVATE_PCT,
     TRAIL_GIVEBACK,
 )
+#: ★ P2-b：解析器的本地别名。**只许从这里取门槛**，
+#:   不许在别处再写 `getattr(tcfg, "surge_amplitude_pts", ...)` ——
+#:   那正是三份解析的来源。
+from .policy import surge_amplitude_pts as _surge_pts
 
 # 决策动作
 HOLD = "HOLD"
@@ -480,12 +484,10 @@ def surge_tp(feed: Any, direction: str, entry: float,
         return None
     if bar is None:
         return None
-    pts = SURGE_AMPLITUDE_PTS
-    if tcfg is not None:
-        try:
-            pts = float(getattr(tcfg, "surge_amplitude_pts", pts) or pts)
-        except (TypeError, ValueError):
-            pts = SURGE_AMPLITUDE_PTS
+    # ★ P2-b：解析只走 `policy.surge_amplitude_pts`。
+    #   原来这里是一段手写的 getattr + 兜底，和 `trail_tp` 的百分比兜底
+    #   构成「同一事实两个来源」：配置没了就一边退回 600、一边退回 238。
+    pts = _surge_pts(tcfg)
     try:
         return amplitude_tp(
             direction,

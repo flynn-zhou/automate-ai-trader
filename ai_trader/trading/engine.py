@@ -5612,6 +5612,9 @@ class DecisionEngine:
         from .position_guard import HOLD as _PG_HOLD
         from .position_guard import REDUCE as _PG_REDUCE
         from .position_guard import surge_tp as _pg_surge_tp
+        # ★ P2-b：尖峰/轨迹止盈门槛的唯一解析器（配置优先、常量兜底）。
+        #   绝不给调用点留「传 None 就退回 238 点百分比口径」的口子。
+        from .policy import surge_amplitude_pts as _surge_pts_of
         from .position_guard import decide as _pg_decide
         from .position_guard import trail_tp as _pg_trail_tp
 
@@ -5724,9 +5727,14 @@ class DecisionEngine:
             #   以前用固定 0.4%（≈238 点）启用，会在 600 点之前就把仓平掉 ——
             #   用户定的口径被一个内部常数覆盖（实测峰值 305 点即被平）。
             #   现在门槛取配置里的尖峰点数，改一次两边都跟着变。
+            # ★ P2-b：门槛只能从唯一解析器取。
+            #   原来写 `getattr(self.tcfg, "surge_amplitude_pts", None)`，
+            #   tcfg 为 None 时传进去的是 None，于是 trail_tp 静默退回
+            #   0.4%（≈238 点）—— 用户定的 600 点口径被内部常数覆盖。
+            #   `None` 在这里是不可接受的：它同时意味着「没配置」和「没意见」。
             _tp_hit, _tp_why = _pg_trail_tp(
                 gp, float(price), _peak,
-                activate_pts=getattr(self.tcfg, "surge_amplitude_pts", None))
+                activate_pts=_surge_pts_of(self.tcfg))
             if _tp_hit:
                 logger.info("[接管] %s", _tp_why)
                 await self._adopted_close(qty, side, entry, _tp_why)
@@ -11476,6 +11484,8 @@ class DecisionEngine:
         #   放在止损之后、目标之前 —— 止损是硬保护，振幅止盈是抢时间，
         #   两者同根同时成立时以止损为准（保守）。
         from .position_guard import surge_tp as _pg_surge_tp
+        # 门槛由 `surge_tp` 内部走唯一解析器 `policy.surge_amplitude_pts`；
+        # 这里把 tcfg 原样传进去即可（`surge_tp` 自己处理 None）。
         _amp = _pg_surge_tp(getattr(self, "feed", None), p["side"], p["entry"],
                             getattr(self, "tcfg", None))
         if _amp is not None:

@@ -1236,6 +1236,29 @@ class DecisionEngine:
         # 逐张查询 vanished 的单，耗时不短，两个周期叠在一起会把同一批单
         # 重复写库（虽然 upsert 幂等，但日志和 risk 事件会刷两遍）。
         self._orders_busy = False
+        # ★ HALT3-B（2026-12-04）：对账本体也要防重入，理由和 `_orders_busy`
+        #   一样，但后果**重得多** —— 挂单重复写是 upsert 幂等、顶多刷日志；
+        #   对账重复写是**凭空多出一笔仓**。
+        #
+        #   实测（trades id=76/77、59/60）：side/qty/entry/exit/pnl 全同，
+        #   `exit_ts` 也全同，只有 `entry_ts` 差 14.6 秒 / 197 秒。
+        #   形成过程：
+        #     1. `reconcile_live()` 有两个调用方 —— `_step` 每 5 分钟一次，
+        #        以及网页「解除账实不符硬停」按 `run_coroutine_threadsafe`
+        #        投到**同一个事件循环**上；
+        #     2. `db_qty` 在 2996 行是**从内存**（self.pos / self.adopted_pos）
+        #        算出来的，不是查库 —— 那次读之后到 `log_trade` 之间还有
+        #        `_classify_position_delta()` 等好几个 await（要走网络）；
+        #     3. 两个协程都在这个窗口里读到 `db_qty=0`，于是**同一笔差额
+        #        被接管了两次**，各写一行；
+        #     4. 后一个的 `if self.adopted_pos:` 此时已为真 → 走 `_push_lot`
+        #        合并 → 内存 qty 翻倍（0.113 → 0.226），而交易所只有 0.113；
+        #     5. 之后仓消失，整槽结算 → 两个 lot 用**同一个 exit_ts** 各关一行。
+        #   这就是那两组的形状，一个字节都不差。
+        #
+        #   语义取「跳过」而不是「排队」：排队跑完得到的是同一个结果，
+        #   只是多一轮网络请求；跳过之后状态已经是新的。
+        self._reconciling = False
 
     def _fallback_stop(self, side: str, entry: float,
                        adopted: bool = False) -> float:
@@ -2099,19 +2122,33 @@ class DecisionEngine:
         真账同步放在 finally 里：对账本身抛异常时也要抓一次。
         _sync_live_ledger() 内部兜住了所有异常，所以它不会改变
         对账的成败，也不会吞掉对账自己的异常。
+
+        ★ HALT3-B（2026-12-04）：整个方法是**不可重入**的。
+        上一轮还没跑完时，这一轮直接跳过 —— 见 `_reconciling` 那处的
+        事故分析（同一笔差额被接管两次 → 凭空多出一笔仓）。
         """
+        if getattr(self, "_reconciling", False):
+            # 不排队：排队只是把同一份结果再算一遍，还要多走一次网络。
+            # 但**必须留痕** —— 静默跳过会让人以为对账一直在跑。
+            logger.warning("[对账] 上一轮对账尚未结束，跳过本轮"
+                           "（防同一笔差额被接管两次）")
+            return
+        self._reconciling = True
         try:
-            await self._reconcile_positions()
+            try:
+                await self._reconcile_positions()
+            finally:
+                await self._sync_live_ledger()
+                # 挂单对账放在最后：它依赖真实持仓已经对齐（"这个止损单
+                # 属于哪一笔仓"要先知道仓是多少），而且它自己会再查一次
+                # 交易所状态。
+                await self._sync_working_orders()
+                # ★ ERM-A2：挂单刚同步完，此刻 `working_orders.stop_price`
+                #   才是交易所的真实触发价。必须立刻把它桥回持仓，
+                #   否则后面所有以 R 计的判断都在用旧止损。
+                self._bridge_real_stop()
         finally:
-            await self._sync_live_ledger()
-            # 挂单对账放在最后：它依赖真实持仓已经对齐（"这个止损单
-            # 属于哪一笔仓"要先知道仓是多少），而且它自己会再查一次
-            # 交易所状态。
-            await self._sync_working_orders()
-            # ★ ERM-A2：挂单刚同步完，此刻 `working_orders.stop_price`
-            #   才是交易所的真实触发价。必须立刻把它桥回持仓，
-            #   否则后面所有以 R 计的判断都在用旧止损。
-            self._bridge_real_stop()
+            self._reconciling = False
 
     def _bridge_real_stop(self) -> None:
         """把交易所侧**真实止损触发价**写回持仓（ERM-A2，2026-11-27）。

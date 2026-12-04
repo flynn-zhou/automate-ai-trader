@@ -413,3 +413,77 @@ def snapshot():
         # 前端不许自己写这份字面量 —— 见 ai_trader/kbar/ledger.py）
         "dim_catalog": LG.dim_catalog(),
     })
+
+
+# ======================================================================
+# 5m 波动率曲线
+# ======================================================================
+
+@kbar_bp.get("/vol")
+@login_required
+def vol():
+    """5m 波动率曲线 —— **逐根 5m 出点，不按日聚合**。
+
+    用户 2026-12-04 原话：
+
+    > 必须找5m一次去画线，你现在是按照日统计对吗？按日统计没意义！
+
+    所以这里返回的是**每根 5m 一个点**，前端直接按 ts 连线。
+    日/小时聚合是离线看全局时的一次性手段，**不是曲线的定义**。
+
+    曲线口径（唯一来源 `ai_trader/vol/curve.py`）：
+    取最近 12 根 → 去掉最小的 2 个 → 剩下 10 个 → 最高那根 ×0.8 → 取均值。
+
+    返回单位：**百分数**（0.123 表示 0.123%）。
+    服务端换算好，前端不再各乘一遍 —— 两处各乘一次迟早一处写错。
+    """
+    sym = _sym()
+    try:
+        limit = int(request.args.get("limit", 1500))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "limit 必须是整数"}), 400
+    limit = max(50, min(limit, 3000))
+
+    from .. import vol as V
+
+    try:
+        con = _ro()
+    except FileNotFoundError as e:
+        return jsonify({"ok": False, "error": "kbar.db 不存在: %s" % e}), 503
+    try:
+        last = con.execute(
+            "SELECT MAX(ts) FROM kbar_evolution "
+            "WHERE symbol=? AND interval_ms=? AND o IS NOT NULL",
+            (sym, V.BAR_MS)).fetchone()[0]
+        if last is None:
+            return jsonify({"ok": True, "symbol": sym, "interval": "5m",
+                            "empty": True, "points": [],
+                            "hint": "该周期暂无数据（先跑回填）"})
+        # ★ 多取 WARMUP 根：曲线头部前 win-1 根算不出来，如果只取 limit 根，
+        #   图上开头会缺一段。多取一段垫在左边再切掉，显示的窗口就全是有效点。
+        warm = int(V.WIN) - 1
+        rows = _rows(con, "SELECT ts,o,h,l,c FROM kbar_evolution "
+                          "WHERE symbol=? AND interval_ms=? AND o IS NOT NULL "
+                          "AND ts<=? ORDER BY ts DESC LIMIT ?",
+                     (sym, V.BAR_MS, last, limit + warm))
+        rows.reverse()
+    finally:
+        con.close()
+
+    amps = [V.bar_amp(r) for r in rows]
+    ts_list = [int(r["ts"]) for r in rows]
+    ser = V.curve_series(ts_list, amps)
+    pts = [{"ts": p["ts"],
+            "v": V.pct(p["v"]),
+            "raw": V.pct(p["raw"])} for p in ser][-limit:]
+
+    return jsonify({
+        "ok": True,
+        "symbol": sym,
+        "interval": "5m",
+        "interval_ms": V.BAR_MS,
+        "win": V.WIN, "drop_low": V.DROP_LOW, "damp": V.DAMP,
+        "last_ts": int(last),
+        "n": len(pts),
+        "points": pts,
+    })

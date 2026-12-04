@@ -1,0 +1,133 @@
+{# 5m 波动率曲线副图。
+
+   用户 2026-12-04 的两条硬要求：
+   1. **必须逐根 5m 出点画线** —— 「按日统计没意义」。
+      所以这里不聚合，直接连 /admin/api/kbar/vol 返回的每个点（相邻 ts 恰好 300s）。
+   2. 曲线随行情往前推进，与区间演化 / K 线演化同构。
+
+   口径（唯一来源 ai_trader/vol/curve.py）：
+     最近 12 根 → 去掉最小的 2 个 → 剩 10 个 → 最高那根 ×0.8 → 取均值
+
+   ⚠ 这条线**目前只是记录，不参与任何判断**：没有阈值、不过滤信号。
+#}
+<div class="card" id="vol-card" style="margin-top:14px">
+  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+    <b>5m 波动率曲线</b>
+    <span style="color:#8b93a7;font-size:12px">
+      (high−low)/close · 12 根去最小 2 个 · 最高打 8 折 · 10 根均值
+    </span>
+    <span style="margin-left:auto;display:flex;gap:8px;align-items:center">
+      <select id="vol-limit" style="background:#0f1117;color:var(--txt);
+              border:1px solid var(--line);padding:3px 6px;border-radius:4px">
+        <option value="288">1 天（288 根）</option>
+        <option value="864">3 天（864 根）</option>
+        <option value="2016" selected>7 天（2016 根）</option>
+        <option value="3000">最多（3000 根）</option>
+      </select>
+      <span id="vol-last" style="color:#8b93a7;font-size:12px">--</span>
+    </span>
+  </div>
+  <div id="vol-chart" style="width:100%;height:220px;margin-top:8px"></div>
+  <div id="vol-msg" class="k" style="margin-top:4px">读取中…</div>
+</div>
+
+<script>
+(function () {
+  var el = document.getElementById("vol-chart");
+  var msg = document.getElementById("vol-msg");
+  if (!el) { return; }
+  if (!window.echarts) {
+    // 依赖没进来时**必须说出来**。静默 return 会留下一块空白，
+    // 看起来像「波动率一直是 0」，那是两个完全不同的意思。
+    if (msg) { msg.textContent = "图表库 echarts 未加载，无法绘制"; }
+    return;
+  }
+  var chart = echarts.init(el, null, { renderer: "canvas" });
+  var last = document.getElementById("vol-last");
+  var sel = document.getElementById("vol-limit");
+
+  // 时间轴按 UTC+8 显示（服务器与用户都在北京时区），
+  // 用 toISOString 之外的办法算，避免被浏览器本地时区带偏。
+  function fmt(ts) {
+    var d = new Date(ts + 8 * 3600 * 1000);
+    var p = function (n) { return (n < 10 ? "0" : "") + n; };
+    return p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) + " "
+         + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes());
+  }
+
+  function draw(data) {
+    var pts = data.points || [];
+    if (!pts.length) {
+      msg.textContent = data.hint || "暂无数据";
+      chart.clear();
+      return;
+    }
+    var xs = [], vs = [], raw = [];
+    for (var i = 0; i < pts.length; i++) {
+      xs.push(fmt(pts[i].ts));
+      vs.push(pts[i].v);
+      raw.push(pts[i].raw);
+    }
+    last.textContent = "末根 " + xs[xs.length - 1] + " · " + vs[vs.length - 1] + "%";
+    // 数据只到哪一天必须看得见 —— 回看模式下「图停了」不能显示成「行情安静」
+    if (data.last_ts && pts[pts.length - 1].ts < data.last_ts) {
+      last.textContent += "（落后 %s 根）"
+        .replace("%s", Math.round((data.last_ts - pts[pts.length - 1].ts) / 300000));
+    }
+    msg.textContent = pts.length + " 个点 · 每根 5m 一个点 · 参数 "
+      + "win=" + data.win + " drop_low=" + data.drop_low + " damp=" + data.damp;
+
+    chart.setOption({
+      animation: false,
+      grid: { left: 52, right: 16, top: 16, bottom: 28 },
+      tooltip: {
+        trigger: "axis",
+        formatter: function (ps) {
+          if (!ps || !ps.length) { return ""; }
+          var k = ps[0].dataIndex;
+          var s = xs[k] + "<br/>曲线 <b>" + vs[k] + "%</b>";
+          if (raw[k] != null) { s += "<br/>单根 " + raw[k] + "%"; }
+          return s;
+        }
+      },
+      xAxis: {
+        type: "category", data: xs, boundaryGap: false,
+        axisLabel: { color: "#8b93a7", fontSize: 10,
+                     hideOverlap: true, interval: "auto" },
+        axisLine: { lineStyle: { color: "#2a3040" } }
+      },
+      yAxis: {
+        type: "value", name: "%", nameTextStyle: { color: "#8b93a7" },
+        axisLabel: { color: "#8b93a7", fontSize: 10 },
+        splitLine: { lineStyle: { color: "#1b2030" } }
+      },
+      series: [{
+        name: "5m 波动率", type: "line", data: vs,
+        showSymbol: false, lineStyle: { width: 1.2, color: "#5aa9ff" },
+        areaStyle: { color: "rgba(90,169,255,0.10)" }
+      }]
+    });
+  }
+
+  function load() {
+    var n = sel ? sel.value : 2016;
+    fetch("/admin/api/kbar/vol?limit=" + n, { credentials: "same-origin" })
+      .then(function (r) {
+        if (!r.ok) { throw new Error("HTTP " + r.status); }
+        return r.json();
+      })
+      .then(function (d) {
+        if (!d.ok) { throw new Error(d.error || "接口返回失败"); }
+        draw(d);
+      })
+      .catch(function (e) {
+        // 失败必须显式说出来。静默留白会让人以为「行情安静」，那是两个意思。
+        msg.textContent = "读取失败：" + e.message;
+      });
+  }
+
+  if (sel) { sel.addEventListener("change", load); }
+  window.addEventListener("resize", function () { chart.resize(); });
+  load();
+})();
+</script>

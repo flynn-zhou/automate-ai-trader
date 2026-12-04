@@ -77,6 +77,9 @@
   {% include "_evo_js.html" %}
 </div>
 
+{# 5m 波动率曲线：逐根 5m 出点，独立于实时/回看两个面板（读 kbar.db）。 #}
+{% include "_vol_curve.html" %}
+
 <div class="card" id="src-note" style="display:none">
   <div class="k">
     ⚠ 这是<b>回看</b>视图，不是实时行情：数据截止时间写在图下面。

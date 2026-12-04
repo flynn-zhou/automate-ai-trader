@@ -306,3 +306,82 @@ def test_snapshot_404_for_unknown_ts(c):
 def test_snapshot_rejects_non_integer_ts(c):
     r = c.get("/admin/api/kbar/snapshot?interval=15m&ts=abc")
     assert r.status_code == 400
+
+
+# ------------------------------------------------- 六、5m 波动率曲线（逐根）
+def test_vol_requires_login(app):
+    r = app.test_client().get("/admin/api/kbar/vol", follow_redirects=False)
+    assert r.status_code == 302
+    assert "/login" in r.headers["Location"]
+
+
+def test_vol_points_are_per_5m_bar(c):
+    """★ 用户的核心要求：**逐根 5m 一个点，不按日聚合**。
+
+    这条用「相邻 ts 的间距必须恰好 300000ms」来钉死。
+    如果谁把服务端改成按日/按小时聚合，这里立刻变红 ——
+    那正是用户明确否掉的「按日统计没意义」。
+    """
+    r = c.get("/admin/api/kbar/vol?limit=200")
+    assert r.status_code == 200
+    d = r.get_json()
+    assert d["ok"] is True and d["interval"] == "5m"
+    assert d["interval_ms"] == 300_000
+    pts = d["points"]
+    assert len(pts) >= 100, "点数太少，像是被聚合过：%d" % len(pts)
+    gaps = {pts[i + 1]["ts"] - pts[i]["ts"] for i in range(len(pts) - 1)}
+    assert gaps == {300_000}, "相邻点间距不是一根 5m，实际=%r" % sorted(gaps)[:5]
+
+
+def test_vol_has_no_none_in_visible_window(c):
+    """服务端多取 warmup 根垫在左边，所以**可见窗口里不许有 None**。
+
+    否则图上开头会断一段，看起来像「波动率从某天才开始有」。
+    """
+    d = c.get("/admin/api/kbar/vol?limit=120").get_json()
+    pts = d["points"]
+    assert pts, "没有数据"
+    assert all(p["v"] is not None for p in pts), \
+        "可见窗口里出现了 None：%d 个" % sum(1 for p in pts if p["v"] is None)
+
+
+def test_vol_is_single_source_and_percent_scale(c):
+    """★ 端点算出来的数必须和唯一来源 `ai_trader/vol` 逐位一致。
+
+    这条防的是「同一事实两个来源」：如果哪天有人在前端或端点里
+    再抄一份算法，这里就会对不上。
+    """
+    import importlib
+
+    V = importlib.import_module("ai_trader.vol")
+    d = c.get("/admin/api/kbar/vol?limit=60").get_json()
+    pts = d["points"]
+    last_ts = pts[-1]["ts"]
+    warm = V.WIN - 1
+    rows = _direct(
+        "SELECT ts,o,h,l,c FROM kbar_evolution WHERE symbol=? AND interval_ms=? "
+        "AND o IS NOT NULL AND ts<=? ORDER BY ts DESC LIMIT ?",
+        (d["symbol"], 300_000, last_ts, warm + 1))
+    rows.reverse()
+    amps = [V.bar_amp({"c": r[4], "h": r[2], "l": r[3]}) for r in rows]
+    expect = V.pct(V.avg_damped(amps))
+    assert pts[-1]["v"] == expect
+
+
+def test_vol_declares_its_params(c):
+    """参数必须随数据一起返回 —— 否则前端无从知道自己画的是哪一版口径。"""
+    d = c.get("/admin/api/kbar/vol?limit=50").get_json()
+    assert d["win"] == 12
+    assert d["drop_low"] == 2
+    assert d["damp"] == 0.8
+
+
+def test_vol_limit_is_clamped(c):
+    d = c.get("/admin/api/kbar/vol?limit=999999").get_json()
+    assert d["ok"] is True
+    assert len(d["points"]) <= 3000
+
+
+def test_vol_rejects_bad_limit(c):
+    r = c.get("/admin/api/kbar/vol?limit=abc")
+    assert r.status_code == 400

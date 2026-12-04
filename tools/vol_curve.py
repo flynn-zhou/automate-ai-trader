@@ -62,6 +62,14 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bt_zero_decomp as _D                        # noqa: E402
 
+#: ★ 算法唯一来源在 `ai_trader/vol/curve.py`（生产侧），这里只 import 不重写。
+#:   两边各写一遍 = 「同一事实两个来源」，迟早一边改了另一边没改，而且不报错。
+import ai_trader.vol.curve as _V                             # noqa: E402
+#: ★ 必须用「导入子模块」而不是 `from ai_trader.vol import curve`：
+#:   包的 `__init__` 里也导出了一个叫 `curve` 的**函数**，
+#:   直接 import 拿到的是那个函数，`.curve` 就不存在了（已踩过）。
+from ai_trader.vol.curve import avg_damped as _avg_damped        # noqa: E402
+
 #: 去极值滚动均值的默认参数。**这两个数是待评审的候选，不是定论。**
 DEFAULT_WIN = 12          # 12 根 5m = 1 小时（用户 2026-12-04 定）
 DEFAULT_DROP_LOW = 2      # 去掉最小的 2 个
@@ -94,44 +102,16 @@ def bar_vol_cc(bar, prev):
 
 def avg_damped(vals, win=DEFAULT_WIN, drop_low=DEFAULT_DROP_LOW,
                damp=DEFAULT_DAMP):
-    """用户的波动率算法（2026-12-04 定稿，**这是唯一口径**）。
+    """用户算法 —— **实现不在这里**，在 `ai_trader/vol/curve.py`。
 
-    取最近 `win` 根 → **去掉最小的 `drop_low` 个** → 剩下 `win - drop_low` 个
-    → 其中**最高的那根乘 `damp`（打 8 折，但仍然在样本里）** → 取均值。
+    本函数只是薄封装：保留工具的调用签名与默认值，实际计算走生产侧那份，
+    保证「工具算的」和「页面画的」逐位一致。
 
-    默认 12 根、去 2、打 8 折 → 恰好是 **10 个样本的平均**。
-
-    ## 为什么这么设计（用户原话）
-
-    > 如果还是取最近12根，拿出最高波动率的那根，只用80%的波动率，
-    > 去掉最小的2个波动率，相当于是10根取平均值 —— 因为我们关心的还是平均波动率。
-
-    ## 两个必须记住的性质（实测，别猜）
-
-    1. **`damp=0.8` 的影响很小**：只作用在 `win-drop_low` 个样本里的 1 个。
-       实测某一根上：不去最小值 0.495% → 去最小 2 个 0.5348% → 再打 8 折
-       **0.5192%**。即「去最小 2 个」抬高 **+8.0%**，「最高打 8 折」只压回
-       **−2.9%**，净 **+4.9%**。
-       → 这个组合的真实效果是**抬高读数**，不是压制尖峰。
-         要真压尖峰，`damp` 得显著小于 0.8，或者对最高的 2~3 根一起打折。
-    2. **样本不足返回 `None`**，不许拿更短的窗口顶上 —— 那会在曲线头部
-       造出一段假的读数。
-
-    与旧实现的区别（重要）：旧版是「砍掉最高 20%」（12 根只留 7 个，
-    58%）。用户要的是「留 10 个、最高那根打折」，不是砍掉。
+    算法：取最近 `win` 根 → 去掉最小的 `drop_low` 个 → 剩下 `win - drop_low` 个
+    → 其中最高的那根乘 `damp`（打 8 折，仍在样本里）→ 取均值。
+    默认 12 根、去 2、打 8 折 → 恰好 **10 个样本的平均**。
     """
-    seg = vals[-int(win):]
-    if len(seg) < int(win):
-        return None
-    xs = [float(v) for v in seg if v is not None]
-    if len(xs) < int(win):
-        # 有 None（例如首根没有 prev）→ 样本不足，如实返回 None
-        return None
-    s = sorted(xs)[int(drop_low):]
-    if len(s) < 2:
-        return None
-    s[-1] = s[-1] * float(damp)
-    return sum(s) / len(s)
+    return _avg_damped(vals, win, drop_low, damp)
 
 
 def median_of(vals, win):
@@ -157,20 +137,26 @@ def curve(bars, win=DEFAULT_WIN, drop_low=DEFAULT_DROP_LOW,
 
     ★ 「逐根推进」的定义：第 i 根收盘时，只用 **i 及之前** 的 `win` 根。
       不许看 i+1 —— 那是未来函数，回头看很准、实盘完全不可用。
+
+    ★ 计算复用 `ai_trader/vol/curve.py`（生产侧唯一来源），本函数只做
+      `Bar` 对象 → 数组的适配和 `小数 → 百分数` 的换算。
     """
     raw_hl, raw_cc = [], []
-    out = []
     prev = None
+    ts_list = []
     for b in bars:
-        h = bar_vol_hl(b)
-        c = bar_vol_cc(b, prev)
-        raw_hl.append(h)
-        raw_cc.append(c)
+        raw_hl.append(bar_vol_hl(b))
+        raw_cc.append(bar_vol_cc(b, prev))
+        ts_list.append(int(b.ts))
         prev = b
-        v_hl = avg_damped(raw_hl[-int(win):], win, drop_low, damp)
-        v_cc = avg_damped(raw_cc[-int(win):], win, drop_low, damp)
-        out.append(dict(ts=int(b.ts),
-                        n=min(len(raw_hl), int(win)),
+    c_hl = _V.curve(ts_list, raw_hl, win, drop_low, damp)
+    c_cc = _V.curve(ts_list, raw_cc, win, drop_low, damp)
+    out = []
+    for i, p in enumerate(c_hl):
+        v_hl = p["v"]
+        v_cc = c_cc[i]["v"]
+        out.append(dict(ts=p["ts"],
+                        n=min(i + 1, int(win)),
                         v_hl=None if v_hl is None else v_hl * scale,
                         v_cc=None if v_cc is None else v_cc * scale))
     return out

@@ -115,14 +115,35 @@ def _nearest(swings_list: Sequence[Tuple[int, float]], cutoff_ts: int,
 
 
 def left_structure_low(bars: Sequence[_BarLike], cutoff_ts: int, price: float,
-                       pivot: int = PIVOT_DEFAULT) -> Optional[float]:
-    """入场价**下方**最近的已确认摆动低点（做多的结构止损参照）。"""
-    lows, _ = swings(bars, pivot)
+                       pivot: int = PIVOT_DEFAULT,
+                       swings_list: Optional[Tuple[
+                           Sequence[Tuple[int, float]],
+                           Sequence[Tuple[int, float]]]] = None
+                       ) -> Optional[float]:
+    """入场价**下方**最近的已确认摆动低点（做多的结构止损参照）。
+
+    ``swings_list`` 允许调用方传入**预先算好的** ``swings(bars, pivot)`` 结果。
+    ★★ 这个参数不是优化装饰，是生产必需：``swings()`` 是 O(全部 15m 根)，
+       而生产每轮要判 1000+ 条计划 × 两个方向 × 高低两侧。不传缓存时
+       单轮约 4400 万次迭代，会把 asyncio 事件循环饿死 ——
+       2026-12-05 上线后就是这么把账户 REST 轮询拖到连续 600 秒无响应的
+       （POLL_STALE），最终被 systemd SIGKILL。缓存后是 O(log n)。
+    """
+    lows, _ = (swings_list if swings_list is not None
+               else swings(bars, pivot))
     return _nearest(lows, int(cutoff_ts), float(price), below=True)
 
 
 def left_structure_high(bars: Sequence[_BarLike], cutoff_ts: int, price: float,
-                        pivot: int = PIVOT_DEFAULT) -> Optional[float]:
-    """入场价**上方**最近的已确认摆动高点（做多的结构止盈参照）。"""
-    _, highs = swings(bars, pivot)
+                        pivot: int = PIVOT_DEFAULT,
+                        swings_list: Optional[Tuple[
+                            Sequence[Tuple[int, float]],
+                            Sequence[Tuple[int, float]]]] = None
+                        ) -> Optional[float]:
+    """入场价**上方**最近的已确认摆动高点（做多的结构止盈参照）。
+
+    ``swings_list`` 语义见 ``left_structure_low``。
+    """
+    _, highs = (swings_list if swings_list is not None
+                else swings(bars, pivot))
     return _nearest(highs, int(cutoff_ts), float(price), below=False)

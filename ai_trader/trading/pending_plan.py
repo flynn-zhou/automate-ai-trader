@@ -1169,6 +1169,9 @@ class PlanContext:
         # 上一次 1h 被拒的原因：让上层能区分"没有 1h 数据"和"1h 没对过账"。
         self.h1_reject: Optional[str] = None
         self._b15_ts = [b.ts for b in self.bars15]
+        # 15m 摆动点缓存（pivot → (lows, highs)）。见 structure_at 的注释：
+        # 不缓存会把事件循环饿死，2026-12-05 生产已实测。
+        self._swings15: dict = {}
         # ★ None 与 [] 在这里**语义不同**，不能合并：
         #   None = 调用方没提供窗口（只验形状的单元测试用，不做窗口过滤）；
         #   []   = 提供了但一段窗口都没有（真实的「这段时间没有开仓机会」），
@@ -1357,8 +1360,20 @@ class PlanContext:
             return None, None
         cutoff = int(self._b15_ts[last])
         px = float(price)
-        return (_S.left_structure_low(self.bars15, cutoff, px, pivot=pv),
-                _S.left_structure_high(self.bars15, cutoff, px, pivot=pv))
+        # ★★ `swings()` 是 O(全部 15m 根)，高/低两侧各算一遍毫无必要。
+        #    按 pivot 缓存一次，之后每笔计划只做两次二分。
+        #    不缓存时单轮 1000+ 计划 × 2 方向 × 2 侧 × 2 万根 ≈ 4400 万次迭代，
+        #    会把 asyncio 事件循环饿死 —— 2026-12-05 生产实测：账户 REST 轮询
+        #    连续 600 秒无响应（POLL_STALE）→ 进程挂死 → systemd SIGKILL。
+        #    缓存键只用 pivot：bars15 在 PlanContext 构造后不再变，同实例内安全。
+        sw = self._swings15.get(pv)
+        if sw is None:
+            sw = _S.swings(self.bars15, pv)
+            self._swings15[pv] = sw
+        return (_S.left_structure_low(self.bars15, cutoff, px, pivot=pv,
+                                      swings_list=sw),
+                _S.left_structure_high(self.bars15, cutoff, px, pivot=pv,
+                                       swings_list=sw))
 
     # ---- 15m
 

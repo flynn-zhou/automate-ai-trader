@@ -84,11 +84,16 @@ def test_no_placeholder_returns_none():
 def test_normal_same_size_trade_is_not_hijacked():
     """★ 最关键的一条：一笔**正常**的同量同向交易不许被误当成占位行。
 
-    它有真实 exit_price（≠ entry）、close_reason 也不带占位标记、
+    ★ 这一行必须落在 **5 分钟窗口内** —— 否则它会被时间判据挡掉，
+    「不看占位标记」这个变异就**存活**了（反证抓到过一次），
+    等于 `_looks_ph` / `_late` 那道判据变成没测到的死代码。
+    所以这里把 entry_ts 放在真实开仓之后 60 秒，只留占位标记这道关：
+
+    它有真实 exit_price（≠ entry）、close_reason 不带占位标记、
     exit_ts 就在真实成交附近 → 不是占位行，补记必须走 INSERT。
     """
-    con = _db([("BTCUSDT", "long", 0.032, 1795233000000, 56123.0,
-                1795233100000, 55790.6, -11.0, 0.0, -11.0,
+    con = _db([("BTCUSDT", "long", 0.032, 1795233858133 + 60000, 56123.0,
+                1795233967241, 55790.6, -11.0, 0.0, -11.0,
                 "接管", "守卫 REDUCE：P0 紧急", "manual")])
     assert A.find_placeholder(con, _plan(), 0) is None, \
         "正常的同量交易被误判成占位行 → 会把别人的账改写掉"
@@ -111,6 +116,32 @@ def test_entry_window_rejects_far_away_placeholder():
                 1795244404727, 56123.0, 0.0, 0.0, 0.0,
                 "接管", "实盘对账：交易所已无此仓", "")])
     assert A.find_placeholder(con, _plan(), 0) is None
+
+
+def test_production_false_positive_65_rejected():
+    """★ 生产 dry-run 抓到的真实误判：trades #65 不是待补记那笔的占位行。
+
+    交易所成交流水（UTC）：
+        22:41:24 BUY 0.04 @59689      ← 待补记那笔的真实开仓
+        23:07:21 BUY 0.015 @59715     ← #65 的真实开仓（**另一笔**）
+        23:00:44 SELL 0.015 @59933.90 ← 待补记那笔的平仓
+
+    #65: entry_ts=1796166636457(23:10:36)、entry=59715、qty=0.015、
+          exit=entry、pnl=0、close_reason 带「价未知」→ 长得像占位行。
+    但它与待补记那笔**同向同量、开仓时刻差 29 分钟**，只是不同的成交。
+    60 分钟窗口会把它错认成占位行 → 把真价写进别人的行。
+    """
+    con = _db([("BTCUSDT", "long", 0.015, 1796166636457, 59715.00000000001,
+                1796177532421, 59715.00000000001, 0.0, 0.0, 0.0,
+                "接管",
+                "RESTART-1 重复记账清理（同一笔成交被接管两次，此量从未存在）",
+                "manual")])
+    # 待补记那笔：开仓 22:41:24，平仓 23:00:44 @59933.90
+    p = _plan(side="long", qty=0.015, entry=59689.0,
+              entry_ts=1796155284000, exit_px=59933.90,
+              exit_ts=1796156444000)
+    assert A.find_placeholder(con, p, 0) is None, \
+        "#65 被错认成待补记那笔的占位行 → 会把真价写进别人的行"
 
 
 def test_apply_plan_updates_in_place_end_to_end():

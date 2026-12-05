@@ -418,3 +418,42 @@ def test_target_order_is_cancelled_when_qty_rounds_below_one_step():
     st = _st(pos=_pos(qty=0.0001))          # step=0.001
     _run(E.DecisionEngine._maintain_system_target(st, 110.0))
     assert st.ex.placed == [], "不足一个步长还去挂单：%r" % (st.ex.placed,)
+
+# ------------------------------------------------- 8. 上线后的观测指标
+
+def test_maker_share_counts_only_what_the_ledger_actually_wrote():
+    """maker 占比只认 close_reason 里记账写下的串，不按盈亏或价格猜。
+
+    ★ 为什么不能按「价格==目标价」或「盈亏为正」猜：止损单与手工单都会
+      满足那类判据，于是指标会凭空好看/难看。这个工具存在的唯一理由是
+      回答「净期望的 0.0505R 改善兑现了多少」，猜出来的数等于没测。
+    """
+    from tools.check_target_maker_share import classify
+
+    rows = [
+        ("挂单策略止盈（交易所限价单 AI-TPT-1）", 10.4),   # maker
+        ("挂单策略止盈（交易所限价单 AI-TPT-2）", -1.2),   # maker（亏也还是 maker）
+        ("挂单策略出场（target）", 9.0),                 # taker
+        ("实盘对账：交易所已无此仓（交易所成交流水 1 笔）", 0.0),  # 其它
+        ("挂单策略出场（止损 45288.0）", -13.9),          # taker
+    ]
+    r = classify(rows)
+    assert r["maker"] == 2
+    assert r["taker"] == 2
+    assert r["other"] == 1
+    assert r["maker_share"] == pytest.approx(0.5)
+    assert r["net_maker"] == pytest.approx(9.2)
+
+
+def test_maker_share_is_none_when_there_is_no_sample():
+    """没有样本时返回 None，不是 0。
+
+    0 会被读成「一笔都没走 maker」，而真相是「还没有 target 出场」——
+    这正是本项目反复出现的「把量不了伪装成一个结论」。
+    """
+    from tools.check_target_maker_share import classify
+
+    r = classify([("实盘对账：交易所已无此仓（价未知，按入场价占位）", 0.0)])
+    assert r["maker_share"] is None
+    assert r["maker"] == 0 and r["taker"] == 0
+

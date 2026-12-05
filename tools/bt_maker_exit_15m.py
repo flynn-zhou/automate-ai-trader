@@ -260,8 +260,13 @@ def main(argv=None):
     ap.add_argument("--hold", type=int, default=192)
     ap.add_argument("--train-frac", type=float, default=0.70)
     ap.add_argument("--tp-trigger-frac", type=float, default=0.80)
-    ap.add_argument("--sl-maker-gap", type=float, default=0.28)
-    ap.add_argument("--sl-trigger-gap", type=float, default=0.20)
+    # ★ 2026-12-05 用户给出的实盘数字：入场 100 / 止损 95 / 触发 95.5 /
+    #   限价 95.7。以 retr=0.5 换算，risk = 0.5×rng = 5 → rng = 10，
+    #   所以触发距止损 = 0.5/10 = **5%%**，限价距止损 = 0.7/10 = **7%%**。
+    #   原来默认写成 0.20/0.28（20%%/28%%）宽了 4 倍，等于拿一个「任何正常
+    #   波动都会被打掉」的参数去否定这套方案 —— 那不公平。
+    ap.add_argument("--sl-maker-gap", type=float, default=0.07)
+    ap.add_argument("--sl-trigger-gap", type=float, default=0.05)
     args = ap.parse_args(argv)
 
     bars = B15.load_15m(args.db)

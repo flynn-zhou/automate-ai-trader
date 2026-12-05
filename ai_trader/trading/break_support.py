@@ -51,14 +51,16 @@ class BreakSupportParams(object):
 
     __slots__ = ("pivot", "ema_n", "ema_lookback", "retr", "tol",
                  "big_mult", "big_window", "wait", "target_r",
-                 "order_type", "min_risk_pct")
+                 "order_type", "min_risk_pct", "vol_mult", "target_mode",
+                 "min_struct_r")
 
     def __init__(self, pivot: int = 3, ema_n: int = 20,
                  ema_lookback: int = 24, retr: float = 0.5,
                  tol: float = 0.10, big_mult: float = 2.0,
                  big_window: int = 24, wait: int = 3,
                  target_r: float = 2.0, order_type: str = "LIMIT",
-                 min_risk_pct: float = 0.0):
+                 min_risk_pct: float = 0.0, vol_mult: float = 0.0,
+                 target_mode: str = "r", min_struct_r: float = 0.5):
         if int(pivot) < 1:
             raise ValueError("pivot 必须 >= 1：%r" % (pivot,))
         if not 0.0 < float(retr) < 1.0:
@@ -76,6 +78,17 @@ class BreakSupportParams(object):
         self.target_r = float(target_r)
         self.order_type = str(order_type)
         self.min_risk_pct = float(min_risk_pct)
+        #: 突破 K 的量能必须 >= 前 big_window 根量能中位数的多少倍。
+        #: 0 = 不过滤（默认，保证历史结论不变）。
+        self.vol_mult = float(vol_mult)
+        #: 止盈口径："r" = target_r × 风险；"structure" = 对侧最近的未破摆动点。
+        if str(target_mode) not in ("r", "structure"):
+            raise ValueError("target_mode 只能是 r / structure：%r"
+                             % (target_mode,))
+        self.target_mode = str(target_mode)
+        #: 结构位目标离入场太近（< min_struct_r × 风险）时退回 R 倍数口径。
+        #: 否则会出现「目标只有 0.1R、手续费就吃掉一半」的档，那种档没有意义。
+        self.min_struct_r = float(min_struct_r)
 
     def describe(self) -> Dict[str, Any]:
         return {k: getattr(self, k) for k in self.__slots__}
@@ -114,6 +127,21 @@ def _c(b) -> float:
 
 def _o(b) -> float:
     return float(getattr(b, "o"))
+
+
+def _v(b) -> float:
+    """成交量。缺字段按 0 返回 —— 传了 vol_mult 却没量就当成「没有量」（被过滤掉），
+    不许当成「量很大」而放行。"""
+    return float(getattr(b, "v", 0.0) or 0.0)
+
+
+def median_volume(bars: Sequence[Any], i: int, n: int) -> Optional[float]:
+    """前 ``n`` 根（不含第 i 根）成交量的中位数。样本不足 3 根返回 None。"""
+    a = sorted(_v(bars[k]) for k in range(max(0, i - int(n)), i))
+    if len(a) < 3:
+        return None
+    m = len(a) // 2
+    return a[m] if len(a) % 2 else 0.5 * (a[m - 1] + a[m])
 
 
 def median_amp(bars: Sequence[Any], i: int, n: int) -> Optional[float]:
@@ -213,6 +241,30 @@ def ema_rejected(bars: Sequence[Any], ema_series: Sequence[float],
 
 # ------------------------------------------------------------------ 探测
 
+def structure_target(short: bool, entry: float, risk: float,
+                     low_val: Sequence[float], high_val: Sequence[float],
+                     min_struct_r: float):
+    '''结构位目标：对侧**最近**的摆动点；太近则返回 None（调用方退回 R 倍数）。
+
+    ★ 抽成独立函数是为了能被单测钉住：这条分支在真实数据上很少触发，
+      留在 detect 里就成了「没有测试守着的代码」—— 变异测试一验就露馅
+      （我第一版就是这样：2 个变异全部存活）。
+    '''
+    if risk <= 0:
+        return None
+    if short:
+        cands = [v for v in low_val if v < entry]
+        cand = max(cands) if cands else None
+        if cand is not None and (entry - cand) >= float(min_struct_r) * risk:
+            return float(cand)
+        return None
+    cands = [v for v in high_val if v > entry]
+    cand = min(cands) if cands else None
+    if cand is not None and (cand - entry) >= float(min_struct_r) * risk:
+        return float(cand)
+    return None
+
+
 def detect(bars: Sequence[Any],
            params: Optional[BreakSupportParams] = None,
            ema_series: Optional[Sequence[float]] = None) -> List[Any]:
@@ -255,6 +307,21 @@ def detect(bars: Sequence[Any],
         med = median_amp(bars, i, p.big_window)
         if not med or rng < p.big_mult * med:
             continue                       # 必须是大 K
+        # 量能过滤（默认关）：突破要有人跟，否则是无人区里的一根假突破。
+        # ★ 为什么用中位数而不是均值：单根巨量会把均值抬起来，于是被过滤后
+        #   剩下的恰好就是本来就会被大 K 条件选中的样本 —— 那是自我重复。
+        # ★ 量比**总是**算出来并记进证据（它是个测量值），过滤只在
+        #   vol_mult > 0 时才用。否则「有量/无量的分桶分析」永远拿不到数，
+        #   而那正是判断「量能到底有没有信息」的唯一办法。
+        vol_rel = 0.0
+        vmed = median_volume(bars, i, p.big_window)
+        if vmed:
+            vol_rel = _v(b) / vmed
+        if p.vol_mult > 0:
+            if not vmed:
+                continue                   # 没有量能基准 → 无法证明「有人跟」，不放行
+            if vol_rel < p.vol_mult:
+                continue
         for short in (True, False):
             # ★★ 参照价必须是**突破前一根的收盘价**，不是突破根的收盘价。
             #    做空时被跌破的支撑在突破根收盘价的**上方**（57831 > 56795.80），
@@ -292,6 +359,18 @@ def detect(bars: Sequence[Any],
                 continue
             target = (entry - p.target_r * risk) if short else \
                      (entry + p.target_r * risk)
+            target_from = "r_multiple"
+            # 结构位目标（默认关）：止盈放在**对侧最近的未破摆动点**上。
+            # 为什么值得一试：R 倍数是按「风险距离」外推的几何量，与真实
+            # 阻力/支撑无关；而震荡里价格经常在结构位停下，提前或永远到不了。
+            # ★ 太近的结构位没有意义（0.1R 的目标，手续费就吃掉一半），
+            #   离入场不足 min_struct_r × 风险时退回 R 倍数口径。
+            if p.target_mode == "structure":
+                st = structure_target(short, entry, risk, low_val, high_val,
+                                      p.min_struct_r)
+                if st is not None:
+                    target = float(st)
+                    target_from = "structure"
             pp = PricePlan(
                 order_price=float(entry), stop_price=float(stop),
                 target_price=float(target), stop_distance=float(risk),
@@ -301,7 +380,8 @@ def detect(bars: Sequence[Any],
                 net_loss_r=-1.0, breakeven_win_rate=0.0,
                 evidence={"pricing": "break_support",
                           "stop_from": "breakout_bar_extreme",
-                          "target_from": "r_multiple",
+                          "target_from": target_from,
+                          "vol_rel": float(vol_rel),
                           "support_level": float(level_v),
                           "breakout_range": float(rng),
                           "median_amp": float(med),

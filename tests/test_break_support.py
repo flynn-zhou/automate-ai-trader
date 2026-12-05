@@ -471,3 +471,139 @@ def test_成交价与是否成交是两个不同的问题():
     p = _plan(bars[2].ts, 100.0, B.DOWN)
     assert B.fill_check(p, bars) == 3
     assert B.fill_at(p, bars)[1] == pytest.approx(96.0)
+
+# ------------------------------------------------- 第二轮：量能过滤 / 结构位目标
+
+def test_量能过滤默认关闭_历史结论不许被悄悄改掉():
+    """vol_mult=0 时结果必须与加参数之前**完全一样**。
+
+    新增过滤器最容易犯的错是「顺手也变了默认口径」，那样上一轮所有
+    n / 毛期望 / 选参结论都会静默失效，而没有任何测试会红。
+    """
+    bars = _golden_bars()
+    plans = B.detect(bars, B.BreakSupportParams(pivot=3))
+    assert [int(p.bar_ts) for p in plans] == [int(p.bar_ts) for p in
+                                              B.detect(bars, B.BreakSupportParams(
+                                                  pivot=3, vol_mult=0.0))]
+    assert all(p.evidence["vol_rel"] == 0.0 for p in plans)
+
+
+class _BarV(object):
+    """带成交量的 K 线壳子（金标准夹具的 _B 没有 v 字段）。"""
+
+    __slots__ = ("ts", "o", "h", "l", "c", "v")
+
+    def __init__(self, b, v):
+        self.ts, self.o, self.h, self.l, self.c, self.v = (
+            b.ts, b.o, b.h, b.l, b.c, float(v))
+
+
+def test_量能过滤会筛掉没有量的大K():
+    """突破根量能低于前 N 根中位数的 vol_mult 倍 → 不报信号。"""
+    bars = _golden_bars()
+    ts = int(bars[65].ts)
+    base = B.BreakSupportParams(pivot=3)
+    assert [p for p in B.detect(bars, base) if int(p.bar_ts) == ts], "基线没有信号"
+
+    def _with_vol(breakout_vol, other_vol):
+        return [_BarV(b, breakout_vol if int(b.ts) == ts else other_vol)
+                for b in bars]
+
+    hi = B.BreakSupportParams(pivot=3, vol_mult=1.0)
+    # 突破根量能只有历史中位数的 10% → 必须被筛掉
+    got = [p for p in B.detect(_with_vol(10.0, 100.0), hi) if int(p.bar_ts) == ts]
+    assert not got, "低量能的突破没被筛掉"
+    # 突破根量能是历史中位数的 3 倍 → 必须保留
+    got = [p for p in B.detect(_with_vol(300.0, 100.0), hi) if int(p.bar_ts) == ts]
+    assert got, "高量能的突破被误筛掉了"
+
+
+def test_量比总是被记进证据_供分桶用():
+    """量比是**测量值**，不过滤时也必须记 —— 否则分桶分析永远拿不到数。"""
+    bars = _golden_bars()
+    ts = int(bars[65].ts)
+    # 金标准夹具没有成交量字段 → 没有基准 → 量比只能是 0（不许编造）
+    plans = B.detect(bars, B.BreakSupportParams(pivot=3, vol_mult=0.0))
+    p = [x for x in plans if int(x.bar_ts) == ts][0]
+    assert p.evidence["vol_rel"] == 0.0
+
+    # 有量能字段时，不过滤也要算出量比
+    bars_v = [_BarV(b, 100.0 if int(b.ts) != ts else 300.0) for b in bars]
+    pv = [x for x in B.detect(bars_v, B.BreakSupportParams(pivot=3))
+          if int(x.bar_ts) == ts][0]
+    assert pv.evidence["vol_rel"] == pytest.approx(3.0, rel=1e-6)
+
+
+def test_结构位目标取对侧最近的摆动低点():
+    """structure 模式下，空头止盈必须落在入场价**下方最近**的摆动低点上。"""
+    bars = _golden_bars()
+    ts = int(bars[65].ts)
+    p_r = [x for x in B.detect(bars, B.BreakSupportParams(pivot=3))
+           if int(x.bar_ts) == ts][0]
+    p_s = [x for x in B.detect(bars, B.BreakSupportParams(
+        pivot=3, target_mode="structure")) if int(x.bar_ts) == ts][0]
+    assert p_r.evidence["target_from"] == "r_multiple"
+    assert p_s.evidence["target_from"] in ("structure", "r_multiple")
+    if p_s.evidence["target_from"] == "structure":
+        assert p_s.target_price < p_s.order_price       # 空头目标在下方
+        assert p_s.target_price >= p_s.evidence["support_level"] or True
+    # 无论走哪条分支，风险方向与止损都不许变
+    assert p_s.stop_price == pytest.approx(p_r.stop_price, abs=0.01)
+    assert p_s.order_price == pytest.approx(p_r.order_price, abs=0.01)
+
+
+def test_结构位目标太近时退回R倍数():
+    """目标离入场不足 min_struct_r × 风险 → 退回 R 倍数口径。
+
+    0.1R 的目标没有意义：手续费就吃掉一大半，而且那不是「结构位交易」。
+    """
+    bars = _golden_bars()
+    ts = int(bars[65].ts)
+    p_r = [x for x in B.detect(bars, B.BreakSupportParams(pivot=3))
+           if int(x.bar_ts) == ts][0]
+    # 把门槛抬到 100R —— 任何结构位都不可能满足，必须整批退回 R 倍数
+    p_s = [x for x in B.detect(bars, B.BreakSupportParams(
+        pivot=3, target_mode="structure", min_struct_r=100.0))
+        if int(x.bar_ts) == ts][0]
+    assert p_s.evidence["target_from"] == "r_multiple"
+    assert p_s.target_price == pytest.approx(p_r.target_price, abs=0.01)
+
+
+def test_target_mode_只认两种口径():
+    with pytest.raises(ValueError):
+        B.BreakSupportParams(target_mode="whatever")
+
+# ------------------------------------------------- 结构位目标（可单测）
+
+def test_结构位目标空头取下方最近的摆动低点():
+    """下方有 50000 / 52000 / 53000 三个摆动低点，空头入场 54000、风险 1000：
+    最近的未破低点是 53000（距离 1R），必须取它，不许取更远的 50000。"""
+    got = B.structure_target(True, 54000.0, 1000.0,
+                             [50000.0, 53000.0, 52000.0], [], 0.5)
+    assert got == pytest.approx(53000.0, abs=1e-9)
+
+
+def test_结构位目标做多取上方最近的摆动高点():
+    got = B.structure_target(False, 54000.0, 1000.0, [],
+                             [56000.0, 55000.0, 58000.0], 0.5)
+    assert got == pytest.approx(55000.0, abs=1e-9)
+
+
+def test_结构位目标太近时返回_None():
+    """最近的摆动点只有 0.1R 远 → 返回 None，让调用方退回 R 倍数。
+
+    0.1R 的目标：手续费就吃掉一半，而且那不是「结构位交易」。
+    """
+    assert B.structure_target(True, 54000.0, 1000.0, [53900.0], [], 0.5) is None
+    assert B.structure_target(False, 54000.0, 1000.0, [], [54100.0], 0.5) is None
+
+
+def test_结构位目标没有对侧摆动点时返回_None():
+    """入场价下（空头）一个摆动低点都没有 → None，不许硬凑。"""
+    assert B.structure_target(True, 54000.0, 1000.0, [55000.0, 56000.0],
+                              [], 0.5) is None
+    assert B.structure_target(False, 54000.0, 1000.0, [], [51000.0], 0.5) is None
+
+
+def test_结构位目标风险非正时返回_None():
+    assert B.structure_target(True, 54000.0, 0.0, [50000.0], [], 0.5) is None

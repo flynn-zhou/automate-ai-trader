@@ -227,6 +227,102 @@ def verdict_of(s, min_n):
     return "⚠ CI 跨 0 无法确认"
 
 
+# ------------------------------------------------- 第二轮：量能 / 结构位目标
+
+def settle_plan(plan, bars, hold):
+    '''按 **plan 自带的 target_price** 结算（结构位口径必需）。
+
+    与 settle 的区别只有一个：目标价不再按 target_r × 风险现算，
+    而是用探测器给出的那个价。结构位模式下列目标是摆动点，
+    R 倍数由「目标多远」反推，因此这里是 (entry-target)/risk。
+    '''
+    from ai_trader.trading import break_support as BS
+
+    got = BS.fill_at(plan, bars)
+    if got is None:
+        return None
+    j, entry = got
+    stop = float(plan.stop_price)
+    short = str(plan.direction).lower() == BS.DOWN
+    risk = abs(stop - entry)
+    target = float(plan.target_price)
+    if risk <= 0 or target <= 0:
+        return None
+    r_at_target = abs(entry - target) / risk
+    risk_pct = risk / entry * 100.0
+    for k in range(j, min(len(bars), j + int(hold))):
+        b = bars[k]
+        hit_stop = (b.h >= stop) if short else (b.l <= stop)
+        hit_tgt = (b.l <= target) if short else (b.h >= target)
+        if hit_stop:
+            return -1.0, risk_pct, 'stop'
+        if hit_tgt:
+            return float(r_at_target), risk_pct, 'target'
+    k = min(len(bars) - 1, j + int(hold) - 1)
+    r = ((entry - bars[k].c) if short else (bars[k].c - entry)) / risk
+    return float(r), risk_pct, 'timeout'
+
+
+def run_variant(bars, params, hold):
+    '''用 plan 自带目标价跑一遍，返回逐笔行。'''
+    from ai_trader.trading import break_support as BS
+
+    rows = []
+    for p in BS.detect(bars, params):
+        out = settle_plan(p, bars, hold)
+        if out is None:
+            continue
+        r_gross, risk_pct, why = out
+        rows.append({
+            'ts': int(p.bar_ts), 'dir': str(p.direction),
+            'r_gross': r_gross, 'fee_r': fee_r(risk_pct),
+            'r_net': r_gross - fee_r(risk_pct), 'risk_pct': risk_pct,
+            'why': why,
+            'target_from': (p.evidence or {}).get('target_from'),
+            'vol_rel': (p.evidence or {}).get('vol_rel'),
+        })
+    return rows
+
+
+def compare(bars, hold, pivot, wait, ema_lookback, ema_n, train_frac, min_n,
+            vol_mults=(1.0, 1.5, 2.0)):
+    '''多组变体 × 选参/留出。同一份数据、同一套切分，只改一个变量。'''
+    from ai_trader.trading import break_support as BS
+
+    base = dict(pivot=pivot, wait=wait, ema_lookback=ema_lookback,
+                ema_n=ema_n, retr=0.5, tol=0.10, target_r=2.0)
+    variants = [('基线(R倍 2.0)', dict(base))]
+    for vm in vol_mults:
+        variants.append(('量能>=%.1fx' % vm, dict(base, vol_mult=vm)))
+    variants.append(('结构位目标', dict(base, target_mode='structure')))
+    for vm in vol_mults:
+        variants.append(('结构位+量能>=%.1fx' % vm,
+                         dict(base, target_mode='structure', vol_mult=vm)))
+
+    print('变体对比（1h，hold=%d 根，选参 %.0f%% / 留出 %.0f%%）'
+          % (hold, train_frac * 100, (1 - train_frac) * 100))
+    print('%-22s %5s %9s %7s %9s %7s %6s  %s'
+          % ('变体', 'n', '毛R', 't', '净R', '费R', '胜率', '留出判语'))
+    out = []
+    for name, kw in variants:
+        rows = run_variant(bars, BS.BreakSupportParams(**kw), hold)
+        tr, te = split_rows(rows, train_frac)
+        s_tr, s_te = summarize(tr), summarize(te)
+        if s_tr.get('n', 0) == 0:
+            print('%-22s 无信号' % name)
+            continue
+        v = verdict_of(s_te, min_n) if s_te.get('n', 0) else '留出段无样本'
+        print('%-22s %5d %+9.4f %+7.2f %+9.4f %7.4f %5.1f%%  %s'
+              % (name, s_tr['n'], s_tr['gross'], s_tr['gross_t'],
+                 s_tr['net'], s_tr['fee'], s_tr['win_rate'] * 100, v))
+        if s_te.get('n', 0):
+            print('%-22s %5d %+9.4f %+7.2f %+9.4f %7.4f %5.1f%%  <- 留出段'
+                  % ('  留出', s_te['n'], s_te['gross'], s_te['gross_t'],
+                     s_te['net'], s_te['fee'], s_te['win_rate'] * 100))
+        out.append({'name': name, 'kw': kw, 'train': s_tr, 'test': s_te})
+    return out
+
+
 # ------------------------------------------------------------------ 扫描
 
 #: ★ 网格必须比「看起来最优的那个点」更宽。上一版 retr 上限 0.65、tol 上限
@@ -283,11 +379,18 @@ def main(argv=None):
     ap.add_argument("--tol", type=float, default=None)
     ap.add_argument("--target-r", type=float, default=None)
     ap.add_argument("--big", type=float, default=None)
+    ap.add_argument("--compare", action="store_true",
+                    help="跑第二轮变体对比（量能过滤 / 结构位目标）")
     args = ap.parse_args(argv)
 
     bars = load_1h(args.db)
     print("1h 数据 %d 根  %s ~ %s" % (len(bars), bj(bars[0].ts),
                                      bj(bars[-1].ts)))
+
+    if args.compare:
+        compare(bars, args.hold, args.pivot, args.wait, args.ema_lookback,
+                args.ema_n, args.train_frac, args.min_n)
+        return 0
 
     if args.retr is not None:
         from ai_trader.trading import break_support as BS

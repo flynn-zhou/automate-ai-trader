@@ -1667,8 +1667,8 @@ MUTATIONS = [
     (
         "止盈单_方向搞反",
         "ai_trader/trading/engine.py",
-        "        close_side = \"SELL\" if is_long else \"BUY\"\n        cid = _system_target_cid(pos.get(\"entry_ts\"))",
-        "        close_side = \"BUY\" if is_long else \"SELL\"\n        cid = _system_target_cid(pos.get(\"entry_ts\"))",
+        "        close_side = \"SELL\" if is_long else \"BUY\"\n        base_cid = _system_target_cid(pos.get(\"entry_ts\"))",
+        "        close_side = \"BUY\" if is_long else \"SELL\"\n        base_cid = _system_target_cid(pos.get(\"entry_ts\"))",
         "方向反了：多头仓挂 BUY 止盈单 —— reduceOnly 会救一次，但那次拒绝意味着这张止盈单根本不存在，止盈路径悄悄消失",
         "tests/test_pending_target_order.py",
     ),
@@ -1751,6 +1751,30 @@ MUTATIONS = [
         "        pass",
         "重挂复用同一个 cid → 按 cid 查会串到最早那张；币安也可能直接 -4116 拒单",
         "tests/test_pending_target_order.py",
+    ),
+    (
+        "跌破支撑_量能过滤方向写反",
+        "ai_trader/trading/break_support.py",
+        "            if vol_rel < p.vol_mult:",
+        "            if vol_rel > p.vol_mult:",
+        "过滤方向写反 → 只留下没量的假突破，等于把信号反过来选",
+        "tests/test_break_support.py",
+    ),
+    (
+        "跌破支撑_结构位目标取最远而不是最近",
+        "ai_trader/trading/break_support.py",
+        "        cands = [v for v in low_val if v < entry]\n        cand = max(cands) if cands else None",
+        "        cands = [v for v in low_val if v < entry]\n        cand = min(cands) if cands else None",
+        "空头目标取到最远的摆动低点 → 目标永远到不了，出场全变成超时",
+        "tests/test_break_support.py",
+    ),
+    (
+        "跌破支撑_结构位太近不退回R倍数",
+        "ai_trader/trading/break_support.py",
+        "        if cand is not None and (entry - cand) >= float(min_struct_r) * risk:",
+        "        if cand is not None:",
+        "0.1R 的结构位也当目标 → 手续费吃掉一半，且那不是结构位交易",
+        "tests/test_break_support.py",
     ),
 ]
 

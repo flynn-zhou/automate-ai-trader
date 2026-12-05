@@ -48,9 +48,17 @@ class _B(object):
 def load_15m(path):
     c = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
     out = []
+    skipped = 0
     for r in c.execute("select ts,o,h,l,c,vol from kbar_evolution "
                        "where interval_ms=? order by ts", (M15,)):
-        out.append(_B(*r))
+        # ★ 有 NULL 行（采集缺口）。跳过并计数，不许当 0 价吞进去 ——
+        #   0 价会让「大 K 振幅」条件恒真，凭空造出信号。
+        if r[1] is None or r[2] is None or r[3] is None or r[4] is None:
+            skipped += 1
+            continue
+        out.append(_B(r[0], r[1], r[2], r[3], r[4], r[5] or 0.0))
+    if skipped:
+        print("⚠ 跳过 %d 根 NULL 行" % skipped)
     c.close()
     return out
 
@@ -85,6 +93,50 @@ def split_report(rows, frac):
     te = _sm(srt[cut:]) if cut < len(srt) else {"n": 0}
     return tr, te
 
+def compare_variants(bars, wait, hold, train_frac, min_n, tol, retr):
+    '''第二轮：15m 周期下逐个变体做选参/留出对比。
+
+    ★ 结算用 BT.run_variant（plan 自带目标价 + 朴素逐根），**不含**
+      diag_early_exit 的认错线提前出场。理由：这一轮要回答的是
+      「量能过滤与结构位目标有没有用」，必须单变量；把提前出场也打开，
+      两个改动混在一起，谁带来的差异就分不开了。
+      所以这张表的数字只能横向比（同口径），不能与上面那张表比。
+    '''
+    from ai_trader.trading import break_support as BS
+
+    base = dict(retr=retr, tol=tol, target_r=2.0, wait=wait, pivot=3)
+    variants = [('基线(R倍 2.0)', dict(base))]
+    for vm in (1.0, 1.5, 2.0):
+        variants.append(('量能>=%.1fx' % vm, dict(base, vol_mult=vm)))
+    variants.append(('结构位目标', dict(base, target_mode='structure')))
+    for vm in (1.0, 1.5, 2.0):
+        variants.append(('结构位+量能>=%.1fx' % vm,
+                         dict(base, target_mode='structure', vol_mult=vm)))
+
+    print('=== 第二轮：量能过滤 / 结构位目标（15m，wait=%d hold=%d 根）==='
+          % (wait, hold))
+    print('%-22s %5s %10s %7s %10s %7s %6s  %s'
+          % ('变体', 'n', '毛R', 't', '净R', '费R', '胜率', '留出判语'))
+    out = []
+    for name, kw in variants:
+        rows = BT.run_variant(bars, BS.BreakSupportParams(**kw), hold)
+        tr, te = BT.split_rows(rows, train_frac)
+        s_tr, s_te = BT.summarize(tr), BT.summarize(te)
+        if not s_tr.get('n'):
+            print('%-22s %5d  （选参段无成交）' % (name, 0))
+            continue
+        v = (BT.verdict_of(s_te, min_n) if s_te.get('n')
+             else '留出段无样本')
+        print('%-22s %5d %+10.4f %+7.2f %+10.4f %7.4f %5.1f%%  %s'
+              % (name, s_tr['n'], s_tr['gross'], s_tr['gross_t'],
+                 s_tr['net'], s_tr['fee'], s_tr['win_rate'] * 100, v))
+        if s_te.get('n'):
+            print('%-22s %5d %+10.4f %+7.2f %+10.4f %7.4f %5.1f%%  <- 留出段'
+                  % ('  留出', s_te['n'], s_te['gross'], s_te['gross_t'],
+                     s_te['net'], s_te['fee'], s_te['win_rate'] * 100))
+        out.append({'name': name, 'train': s_tr, 'test': s_te})
+    return out
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
@@ -93,6 +145,8 @@ def main(argv=None):
     ap.add_argument("--tol", type=float, default=0.20)
     ap.add_argument("--target-r", type=float, default=2.0)
     ap.add_argument("--train-frac", type=float, default=0.70)
+    ap.add_argument("--compare", action="store_true",
+                    help="第二轮：量能过滤 / 结构位目标 变体对比")
     ap.add_argument("--bars-mode", action="store_true",
                     help="用与 1h 相同的根数（wait=3 hold=48），不按时间换算")
     args = ap.parse_args(argv)
@@ -111,6 +165,11 @@ def main(argv=None):
     print("retr=%.2f tol=%.2f target=%.1fR"
           % (args.retr, args.tol, args.target_r))
     print()
+
+    if args.compare:
+        compare_variants(bars, wait, hold, args.train_frac, 30,
+                         args.tol, args.retr)
+        return 0
 
     print("=== 全样本：认错线放在突破 K 振幅的百分之几 ===")
     print()

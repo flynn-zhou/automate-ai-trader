@@ -1,0 +1,352 @@
+# -*- coding: utf-8 -*-
+"""跌破左侧未测试支撑 → 反抽到突破 K 的 X% 挂限价单。
+
+★★ 用户 2026-12-04 四条口径（我逐条问过，不是猜的）：
+
+    ① **「回踩 ema20 不破」= 反抽不过**。做空：价格在 ema20 下方运行，
+       某根 K 的 high 冲到 ema20 上（甚至穿过）但**收盘压回下方**，
+       并且从那根之后到突破根之前**再没有任何一根收盘站上 ema20**。
+       做多镜像。
+       ★ 为什么不是「最近 N 根收盘全在 ema20 下方」：金标准 12-03 13:00
+         那单用这个口径**不成立** —— 12-02 15:00 收盘 60156.80 在 ema20
+         (60119.58) 上方。真正成立的是「09:00 冲到 59593.30 穿过 ema20
+         (59574.29)、收 59504.10 被压回，之后 10/11/12 点全在下方」。
+    ② **左侧支撑 = 单点**（那个摆动低点的价格），不做区间。
+    ③ **回撤比例 retr 与容差 tol 参数化**，不写死 50%。
+       ★ 金标准实测：严格 50% 那一单**不成交**（14:00 最高 57611.40，
+         需要 57765.75）。要成交至少 7.9% 容差。所以这个值必须由回测决定，
+         不许我在这里拍。
+    ④ **止损 = 突破 K 的高点**（做空）。价格若又回到突破 K 的起点上方，
+       说明「破位」这件事本身不成立 —— 这是最硬的一条认错线。
+
+★★ 另一个必须写死的口径：**左侧支撑必须取「从近到远第一个仍然未被测试的
+   摆动低点」**，不是「最近的那个」。
+
+   12-03 13:00 那单：最近的摆动低点是 12-03 07:00 的 58758，但 12:00 的
+   低点 58619.90 已经踩穿它 —— 它已不再是「左侧待破的支撑」。用户说的是
+   再往左、两天半没被碰过的 **57831**（= 12-01 04:00 的低点）。
+   我第一版写成「最近的那个」，结果**用户给的金标准例子直接扫不出来**。
+   编码顺序必须是：从近到远遍历 → 跳过已测试的 → 取第一个未测试且
+   在突破根收盘价上方（做空）的。
+"""
+
+from __future__ import annotations
+
+import bisect
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from . import structure as _S
+
+#: 做空/做多的方向字面量。与 ``pending_plan`` 保持一致（小写）。
+UP = "up"
+DOWN = "down"
+
+#: 基准形态名（镜像版会在前面加「上涨」/「下跌」）。
+KIND = "跌破左侧支撑回撤挂单"
+KIND_MIRROR = "突破左侧阻力回撤挂单"
+
+
+class BreakSupportParams(object):
+    """全部可扫参数集中在这里，别散到判断里。"""
+
+    __slots__ = ("pivot", "ema_n", "ema_lookback", "retr", "tol",
+                 "big_mult", "big_window", "wait", "target_r",
+                 "order_type", "min_risk_pct")
+
+    def __init__(self, pivot: int = 3, ema_n: int = 20,
+                 ema_lookback: int = 24, retr: float = 0.5,
+                 tol: float = 0.10, big_mult: float = 2.0,
+                 big_window: int = 24, wait: int = 3,
+                 target_r: float = 2.0, order_type: str = "LIMIT",
+                 min_risk_pct: float = 0.0):
+        if int(pivot) < 1:
+            raise ValueError("pivot 必须 >= 1：%r" % (pivot,))
+        if not 0.0 < float(retr) < 1.0:
+            raise ValueError("retr 必须在 (0,1) 内：%r" % (retr,))
+        if float(tol) < 0.0:
+            raise ValueError("tol 不能为负：%r" % (tol,))
+        self.pivot = int(pivot)
+        self.ema_n = int(ema_n)
+        self.ema_lookback = int(ema_lookback)
+        self.retr = float(retr)
+        self.tol = float(tol)
+        self.big_mult = float(big_mult)
+        self.big_window = int(big_window)
+        self.wait = int(wait)
+        self.target_r = float(target_r)
+        self.order_type = str(order_type)
+        self.min_risk_pct = float(min_risk_pct)
+
+    def describe(self) -> Dict[str, Any]:
+        return {k: getattr(self, k) for k in self.__slots__}
+
+
+# ------------------------------------------------------------------ 基础
+
+def ema(values: Sequence[float], n: int) -> List[float]:
+    """指数均线。首个值直接取第一个样本（不打折扣，与生产 ema 口径一致）。"""
+    if int(n) < 1:
+        raise ValueError("ema 周期必须 >= 1")
+    k = 2.0 / (float(n) + 1.0)
+    out: List[float] = []
+    cur = None
+    for v in values:
+        cur = float(v) if cur is None else (float(v) - cur) * k + cur
+        out.append(cur)
+    return out
+
+
+def _ts(b) -> int:
+    return int(getattr(b, "ts"))
+
+
+def _h(b) -> float:
+    return float(getattr(b, "h"))
+
+
+def _l(b) -> float:
+    return float(getattr(b, "l"))
+
+
+def _c(b) -> float:
+    return float(getattr(b, "c"))
+
+
+def _o(b) -> float:
+    return float(getattr(b, "o"))
+
+
+def median_amp(bars: Sequence[Any], i: int, n: int) -> Optional[float]:
+    """前 ``n`` 根（不含第 i 根）振幅 (h-l) 的中位数。"""
+    a = sorted(_h(bars[k]) - _l(bars[k])
+               for k in range(max(0, i - int(n)), i))
+    if len(a) < 3:
+        return None
+    m = len(a) // 2
+    return a[m] if len(a) % 2 else 0.5 * (a[m - 1] + a[m])
+
+
+def swing_index(sw: Sequence[Tuple[int, float]],
+                ts_list: Sequence[int]) -> Tuple[List[int], List[float]]:
+    """把 ``structure.swings`` 的 ``(confirm_ts, value)`` 转成下标 + 值。
+
+    ★ ``confirm_ts`` = 摆动根之后第 ``pivot`` 根的 ts —— 也就是「这根 K 走完
+      才敢说它是摆动点」的那个时刻。未测试判定的起点必须用它，不能用摆动根
+      本身：摆动根左右那几根本来就含更低点，那是定义的一部分。
+    """
+    idx: List[int] = []
+    val: List[float] = []
+    for cts, v in sw:
+        j = bisect.bisect_left(ts_list, int(cts))
+        if j < len(ts_list) and ts_list[j] == int(cts):
+            idx.append(j)
+            val.append(float(v))
+    return idx, val
+
+
+def first_untested(sw_idx: Sequence[int], sw_val: Sequence[float],
+                   bars: Sequence[Any], i: int, *, below: bool,
+                   price: float) -> Optional[Tuple[float, int]]:
+    """从近到远找第一个「仍未测试」且在 ``price`` 正确一侧的摆动点。
+
+    ``below=True``（找支撑，做空）：值要 **< price**，且确认之后没有更低点。
+    ``below=False``（找阻力，做多）：值要 **> price**，且确认之后没有更高点。
+
+    ★ 顺序是「从近到远逐个检查」，**不是**「取最近那个再检查」。
+      两者的差别就是 12-03 13:00 那一单能不能被扫出来（见模块 docstring）。
+    """
+    k = bisect.bisect_right(sw_idx, i - 1) - 1
+    while k >= 0:
+        v = float(sw_val[k])
+        ok_side = (v < price) if below else (v > price)
+        if ok_side:
+            start = int(sw_idx[k])
+            if below:
+                tested = any(_l(bars[x]) < v for x in range(start, i))
+            else:
+                tested = any(_h(bars[x]) > v for x in range(start, i))
+            if not tested:
+                return v, start
+        k -= 1
+    return None
+
+
+def ema_rejected(bars: Sequence[Any], ema_series: Sequence[float],
+                 i: int, lookback: int, *, short: bool) -> Optional[int]:
+    """「反抽不过」判定。成立返回那根反抽 K 的下标，否则 None。
+
+    做空（``short=True``）要求：
+      · 在 ``[i-lookback, i-1]`` 内存在一根 ``high >= ema`` 且 ``close < ema``
+        （冲到均线上/穿过，但收盘压回下方）
+      · 取**最后一根**这样的 K，记 j
+      · ``j+1 .. i-1`` 每一根都 ``close < ema``（反抽之后没再站上去）
+      · 突破前一根 ``close < ema``
+    做多完全镜像。
+    """
+    lo = max(0, i - int(lookback))
+    j = None
+    for x in range(i - 1, lo - 1, -1):
+        if short:
+            if _h(bars[x]) >= ema_series[x] and _c(bars[x]) < ema_series[x]:
+                j = x
+                break
+        else:
+            if _l(bars[x]) <= ema_series[x] and _c(bars[x]) > ema_series[x]:
+                j = x
+                break
+    if j is None:
+        return None
+    for x in range(j + 1, i):
+        if short:
+            if _c(bars[x]) >= ema_series[x]:
+                return None          # 反抽之后又站上去了 → 不算「不过」
+        else:
+            if _c(bars[x]) <= ema_series[x]:
+                return None
+    if i - 1 >= 0:
+        if short and _c(bars[i - 1]) >= ema_series[i - 1]:
+            return None
+        if (not short) and _c(bars[i - 1]) <= ema_series[i - 1]:
+            return None
+    return j
+
+
+# ------------------------------------------------------------------ 探测
+
+def detect(bars: Sequence[Any],
+           params: Optional[BreakSupportParams] = None,
+           ema_series: Optional[Sequence[float]] = None) -> List[Any]:
+    """扫出全部信号，产出 ``pending_plan.Plan`` 列表（做空 + 做多镜像）。
+
+    ★ 返回 Plan 而不是自定义结构：这样臂区/挂单/结算整条生产链路都能复用，
+      不需要为这个策略写第二套执行与对账。
+
+    ★ ``ema_series`` 允许外部传入已算好的 EMA 序列，两个用途：
+        · 回测时算一次复用，不必每窗口重算；
+        · 用**生产真实 ema20 值**做金标准测试 —— EMA 需要预热，58 根的夹具
+          自己算出来的 ema20 与生产（2930 根历史）差好几千点，那样测的
+          就不是真实的「反抽不过」了。
+    """
+    p = params or BreakSupportParams()
+    n = len(bars)
+    if n < max(p.pivot * 2 + 2, p.big_window + 2, p.ema_n + 2):
+        return []
+    from .pending_plan import Plan, PricePlan      # 延迟导入，避免环
+
+    ts_list = [_ts(b) for b in bars]
+    if ema_series is None:
+        ema_s = ema([_c(b) for b in bars], p.ema_n)
+    else:
+        if len(ema_series) != n:
+            raise ValueError("ema_series 长度 %d 与 bars 长度 %d 不一致"
+                             % (len(ema_series), n))
+        ema_s = list(ema_series)
+    lows, highs = _S.swings(bars, p.pivot)
+    low_idx, low_val = swing_index(lows, ts_list)
+    high_idx, high_val = swing_index(highs, ts_list)
+
+    out: List[Any] = []
+    start = max(p.pivot, p.big_window, p.ema_n) + 1
+    for i in range(start, n):
+        b = bars[i]
+        rng = _h(b) - _l(b)
+        if rng <= 0:
+            continue
+        med = median_amp(bars, i, p.big_window)
+        if not med or rng < p.big_mult * med:
+            continue                       # 必须是大 K
+        for short in (True, False):
+            # ★★ 参照价必须是**突破前一根的收盘价**，不是突破根的收盘价。
+            #    做空时被跌破的支撑在突破根收盘价的**上方**（57831 > 56795.80），
+            #    拿突破根收盘价当参照会把唯一正确的支撑筛掉 —— 我第一版就是
+            #    这么写的，金标准直接返回空表。语义上正确的是：
+            #    「突破之前价格在支撑上方、突破之后收盘到了支撑下方」。
+            ref = _c(bars[i - 1]) if i >= 1 else _o(b)
+            sup = first_untested(low_idx, low_val, bars, i, below=True,
+                                 price=ref) if short else \
+                first_untested(high_idx, high_val, bars, i, below=False,
+                               price=ref)
+            if sup is None:
+                continue
+            level_v, _cfg = sup
+            # 收盘必须真的越过去（影线破不算破）
+            if short and not (_c(b) < level_v):
+                continue
+            if (not short) and not (_c(b) > level_v):
+                continue
+            if ema_rejected(bars, ema_s, i, p.ema_lookback,
+                            short=short) is None:
+                continue
+            # 挂单：从突破 K 的极值往回撤 retr 比例
+            if short:
+                entry = _l(b) + rng * p.retr
+                stop = _h(b)
+                risk = stop - entry
+            else:
+                entry = _h(b) - rng * p.retr
+                stop = _l(b)
+                risk = entry - stop
+            if risk <= 0:
+                continue
+            if p.min_risk_pct > 0 and risk / entry * 100.0 < p.min_risk_pct:
+                continue
+            target = (entry - p.target_r * risk) if short else \
+                     (entry + p.target_r * risk)
+            pp = PricePlan(
+                order_price=float(entry), stop_price=float(stop),
+                target_price=float(target), stop_distance=float(risk),
+                h1_amp=float(rng), amp5=float(med), used_wide=False,
+                cost_win_points=0.0, cost_loss_points=0.0,
+                cost_win_r=0.0, cost_loss_r=0.0, net_win_r=p.target_r,
+                net_loss_r=-1.0, breakeven_win_rate=0.0,
+                evidence={"pricing": "break_support",
+                          "stop_from": "breakout_bar_extreme",
+                          "target_from": "r_multiple",
+                          "support_level": float(level_v),
+                          "breakout_range": float(rng),
+                          "median_amp": float(med),
+                          "ema20": float(ema_s[i]),
+                          "retr": p.retr, "tol": p.tol,
+                          "target_r": p.target_r})
+            kind = KIND if short else KIND_MIRROR
+            out.append(Plan(
+                kind=kind,
+                direction=DOWN if short else UP,
+                order_type=p.order_type,
+                bar_index=int(i),
+                bar_ts=int(_ts(b)),
+                order_price=float(entry),
+                stop_price=float(stop),
+                target_price=float(target),
+                bar_space="1h",
+                evidence=dict(pp.evidence, price_plan=pp,
+                              wait_bars=p.wait,
+                              retr_abs=float(rng * p.tol)),
+                claim_ts=None,
+                claim_on_entry=True,
+                family="break_support"))
+    return out
+
+
+def fill_check(plan: Any, bars: Sequence[Any], params=None) -> Optional[int]:
+    """限价单是否在 ``wait`` 根内被触及。返回成交根下标，否则 None。
+
+    ★ 容差用突破 K 振幅的 ``tol`` 倍，不是价格的百分比 —— 因为「差多少算到」
+      是相对这根 K 的波动说的，振幅小的 K 不该同样宽容。
+    """
+    p = params or BreakSupportParams()
+    ts_list = [_ts(b) for b in bars]
+    i = bisect.bisect_left(ts_list, int(plan.bar_ts))
+    if i >= len(bars):
+        return None
+    ev = getattr(plan, "evidence", None) or {}
+    rng = float(ev.get("breakout_range") or 0.0)
+    band = rng * float(ev.get("tol", p.tol))
+    level = float(plan.order_price)
+    short = str(plan.direction).lower() == DOWN
+    for j in range(i + 1, min(len(bars), i + 1 + p.wait)):
+        if short and _h(bars[j]) >= level - band:
+            return j
+        if (not short) and _l(bars[j]) <= level + band:
+            return j
+    return None

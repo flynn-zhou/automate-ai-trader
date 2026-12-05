@@ -1728,6 +1728,30 @@ MUTATIONS = [
         "maker 成交却按 taker 记费 → 白改：净期望的改善被自己写进账里抹掉",
         "tests/test_pending_target_order.py",
     ),
+    (
+        "止盈单_按cid查而不是按orderId查",
+        "ai_trader/trading/engine.py",
+        "        if st.get(\"oid\"):\n            order = await self._query_system_target_order(oid=str(st[\"oid\"]))\n        else:\n            order = await self._find_system_target_on_exchange(base_cid)",
+        "        order = await self._query_system_target_order(cid=base_cid)",
+        "改回按 cid 查 → 币安返回同 cid 里最早那张（已撤的旧单）→ 对齐判断永不成立 → 每 3 秒撤挂一次，2026-12-05 空转 30 分钟",
+        "tests/test_pending_target_order.py",
+    ),
+    (
+        "止盈单_对齐判断里带上cid",
+        "ai_trader/trading/engine.py",
+        "        if (st.get(\"oid\")\n                and abs(float(st.get(\"px\") or 0.0) - target_q) < 1e-9",
+        "        if (st.get(\"oid\") and st.get(\"cid\") == cid\n                and abs(float(st.get(\"px\") or 0.0) - target_q) < 1e-9",
+        "每次挂新都换 cid，却拿 cid 参与相等判断 → 已对齐永远不成立 → 空转",
+        "tests/test_pending_target_order.py",
+    ),
+    (
+        "止盈单_重挂复用同一个cid",
+        "ai_trader/trading/engine.py",
+        "        self._target_seq = int(getattr(self, \"_target_seq\", 0) or 0) + 1\n        if int(self._target_seq) > 1:\n            cid = \"%s-%d\" % (base_cid, int(self._target_seq))",
+        "        pass",
+        "重挂复用同一个 cid → 按 cid 查会串到最早那张；币安也可能直接 -4116 拒单",
+        "tests/test_pending_target_order.py",
+    ),
 ]
 
 

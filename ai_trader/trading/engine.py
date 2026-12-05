@@ -11106,23 +11106,62 @@ class DecisionEngine:
         st = getattr(self, "_system_target", None)
         return st if isinstance(st, dict) else {}
 
-    async def _query_system_target_order(self, cid: str):
-        """按 clientOrderId 查那张止盈单。查不到返回 None；**出错则抛**。
+    async def _query_system_target_order(self, cid: str = "", oid: str = ""):
+        """查那张止盈单。**优先按 orderId**，没有再按 clientOrderId。查不到返回 None；出错则抛。
 
         ★ 为什么出错必须抛，而不是像别的辅助函数那样 `return None`：
           调用方会把 None 读成「单子不在」→ 清记录 → 重挂一张。而查询失败
           也可能只是网络抖了一下，交易所上那张单还在 —— 重挂会撞
           -4116（clientOrderId 重复），或者干脆多出一张 reduceOnly 单。
           抛出去让这一 tick 直接放弃，下一 tick 再问，是唯一安全的方向。
+
+        ★★ 为什么必须优先 orderId（2026-12-05 生产实录，本条是**事故注释**）：
+          撤旧挂新时 cid 被复用，而币安按 `origClientOrderId` 查单返回的是
+          **同一个 cid 里最早那张**。于是：仓位 0.026 时挂了一张，
+          加仓到 0.052 后撤旧挂新（新单确实是 0.052），可下一 tick 按 cid
+          查回来还是**已撤的那张 0.026** → 「已对齐」永远不成立 →
+          每 3 秒撤一次重挂一次，空转 30 分钟（日志里 879 行止盈单）。
+          orderId 全局唯一，查回来的一定是刚刚那张。
         """
-        if not cid:
+        if not cid and not oid:
             return None
         q = getattr(self.ex, "query_order", None)
         if q is not None:
-            return await q(client_id=cid)
+            return await q(order_id=oid, client_id=cid)
+        if oid:
+            return None
         finder = getattr(self.ex, "closed_order_by_client_id", None)
         if finder is not None:
             return await finder(cid)
+        return None
+
+    async def _find_system_target_on_exchange(self, prefix: str):
+        """在交易所**未成交单**里按前缀认回属于这条 thesis 的限价止盈单。
+
+        ★ 为什么重启后不能只按 cid 直查：撤旧挂新会换 cid（见
+          `_query_system_target_order` 的事故注释），而重启后内存里的
+          cid 是空的。只按基础 cid 查会查到最早那张（已撤），于是判定
+          "没有单" → 再挂一张 —— 旧的那张还活着，两张 reduceOnly 单
+          盯同一个目标价，谁先成交都不知道。
+
+        ★ 出错要抛（不吞）：拉不到挂单列表时宁可这一 tick 不动，
+          也不许凭"好像没有"去重挂。
+        """
+        fn = getattr(self.ex, "open_orders", None)
+        if fn is None or not prefix:
+            return None
+        rows = await fn()
+        # ★ 归属判定一律走 provenance.classify（唯一权威载体）——
+        #   这里不许自己写 startswith：项目有条硬性测试
+        #   （tests/test_account_single_source.py::test_归属判定只在唯一载体里发生）
+        #   钉的就是这件事。之前我自己写 startswith，全量 pytest 立刻变红。
+        #   语义上这里是"这张单是不是**这条 thesis**的止盈单"，
+        #   所以把基础 cid 当 prefix 传进去，而不是默认的 AI-。
+        from ..account import provenance as _prov
+        for o in rows or []:
+            cid = str(getattr(o, "client_id", "") or "")
+            if cid and _prov.classify(cid, set(), prefix=prefix) == _prov.SYSTEM:
+                return o
         return None
 
     def _est_target_fee(self, qty: float, px: float) -> float:
@@ -11199,10 +11238,13 @@ class DecisionEngine:
         pos = self.pos
         if not pos:
             return False
-        cid = cid or str(self._system_target_state().get("cid") or "") \
+        _st = self._system_target_state()
+        cid = cid or str(_st.get("cid") or "") \
             or _system_target_cid(pos.get("entry_ts"))
         try:
-            order = await self._query_system_target_order(cid)
+            # 有 oid 就按 oid 查（唯一）：按 cid 查会拿到同 cid 里最早那张
+            order = await self._query_system_target_order(
+                cid=cid, oid=str(_st.get("oid") or ""))
         except Exception as e:                           # noqa: BLE001
             logger.warning("[止盈单] 查 %s 失败（%s）：%s", cid, why or "-", e)
             return False
@@ -11322,15 +11364,22 @@ class DecisionEngine:
 
         is_long = self._norm_side(pos.get("side")) == "long"
         close_side = "SELL" if is_long else "BUY"
-        cid = _system_target_cid(pos.get("entry_ts"))
+        base_cid = _system_target_cid(pos.get("entry_ts"))
+        cid = base_cid
 
         # ① 先问交易所：这张单在不在、成交了没有。
-        order = await self._query_system_target_order(cid)
+        #    ★ 有 oid 就按 oid 查（唯一，不会串）；没有（重启/首次）才去
+        #      未成交单里按前缀认回。按 cid 直查会查到同 cid 里最早那张
+        #      已撤的单 —— 那正是空转 30 分钟的原因，见函数注释。
+        if st.get("oid"):
+            order = await self._query_system_target_order(oid=str(st["oid"]))
+        else:
+            order = await self._find_system_target_on_exchange(base_cid)
         status = (str(getattr(order, "status", "") or "").upper()
                   if order is not None else "")
         if order is not None and status == "FILLED":
             await self._book_system_target_fill(
-                cid,
+                str(getattr(order, "client_id", "") or "") or base_cid,
                 float(getattr(order, "avg_price", 0.0) or 0.0)
                 or float(getattr(order, "price", 0.0) or 0.0),
                 float(getattr(order, "executed_qty", 0.0) or 0.0),
@@ -11341,7 +11390,7 @@ class DecisionEngine:
             #   而币安对重复的 newClientOrderId 直接 -4116 拒单。
             self._system_target = {
                 "oid": str(getattr(order, "order_id", "") or ""),
-                "cid": cid,
+                "cid": (str(getattr(order, "client_id", "") or "") or cid),
                 "px": float(getattr(order, "price", 0.0) or 0.0),
                 "qty": float(getattr(order, "qty", 0.0) or 0.0),
             }
@@ -11369,7 +11418,10 @@ class DecisionEngine:
             except Exception:                 # noqa: BLE001
                 target_q = target
 
-        if (st.get("oid") and st.get("cid") == cid
+        # ★ 已对齐 = 记录里的价/量与**这次要挂的**一致。
+        #   只比价和量，**不比 cid**：cid 每次挂新都不同（见下），
+        #   拿 cid 参与相等判断会让"已对齐"永远不成立 —— 那是空转的另一半原因。
+        if (st.get("oid")
                 and abs(float(st.get("px") or 0.0) - target_q) < 1e-9
                 and abs(float(st.get("qty") or 0.0) - qty) < 1e-12):
             return                                    # 已对齐，不发请求
@@ -11378,12 +11430,22 @@ class DecisionEngine:
         if place_fn is None:
             return
         if st.get("oid"):
+            # ★ 日志里打印**量化后**的价（target_q），不是量化前的 target。
+            #   第一版打印的是 target，与查回来的价差一个 tick，
+            #   排查时看着像"价格一直在变"，白找了半天。
             await self._cancel_system_target_order(
                 "止盈价/手数变化 %.4f→%.4f / %.6f→%.6f"
-                % (float(st.get("px") or 0.0), target,
+                % (float(st.get("px") or 0.0), target_q,
                    float(st.get("qty") or 0.0), qty))
 
         # ★ reduce_only + 反方向 = 双保险：这张单在任何情况下都只能减仓。
+        # ★★★ cid 每次挂新的都不同（基础 cid / 基础 cid-2 / -3 …）：
+        #   同一个 cid 反复挂，币安按 cid 查会拿到最早那张（见
+        #   `_query_system_target_order` 的事故注释）。前缀保持
+        #   `AI-TPT-<entry_ts>`，事后按前缀反查"谁平的"依然查得到。
+        self._target_seq = int(getattr(self, "_target_seq", 0) or 0) + 1
+        if int(self._target_seq) > 1:
+            cid = "%s-%d" % (base_cid, int(self._target_seq))
         try:
             order, err = await place_fn(
                 close_side, qty, order_type="LIMIT", price=target_q,

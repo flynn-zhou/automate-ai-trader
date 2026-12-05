@@ -77,8 +77,23 @@ class _Ex(object):
         return o, ""
 
     async def query_order(self, order_id="", client_id=""):
-        self.queries.append(client_id)
+        self.queries.append(client_id or order_id)
         return self._existing
+
+    async def open_orders(self, symbol=None):
+        """真实执行器有这张表（重启后按前缀认回就靠它），替身必须也给。
+
+        ★ 2026-12-05 生产事故后补：认回改成了「扫未成交单按前缀匹配」，
+          替身没有 open_orders 时这条路径会静默返回 None → 判成"没有单"
+          → 重挂一张。测试要覆盖的正是这条路径。
+        """
+        self.opened = getattr(self, "opened", 0) + 1
+        cur = self._existing
+        if cur is None:
+            return []
+        if str(getattr(cur, "status", "")).upper() not in ("NEW", "PARTIALLY_FILLED"):
+            return []
+        return [cur]
 
     async def round_price(self, px):
         return round(float(px), 1)
@@ -128,7 +143,8 @@ class _DB(object):
 
 
 _BIND = ("_system_target_state", "_maintain_system_target", "_is_pending",
-         "_query_system_target_order", "_book_system_target_fill",
+         "_query_system_target_order", "_find_system_target_on_exchange",
+         "_book_system_target_fill",
          "_reap_system_target_fill", "_cancel_system_target_order",
          "_est_target_fee", "_book_pending_exit", "_settle_close",
          "_lots_of", "_push_lot", "_system_stop_state",
@@ -418,6 +434,82 @@ def test_target_order_is_cancelled_when_qty_rounds_below_one_step():
     st = _st(pos=_pos(qty=0.0001))          # step=0.001
     _run(E.DecisionEngine._maintain_system_target(st, 110.0))
     assert st.ex.placed == [], "不足一个步长还去挂单：%r" % (st.ex.placed,)
+
+# ------------------------------------------------- 8. 上线后的观测指标
+
+# ------------------------------------------------- 9. 空转事故回归（2026-12-05）
+
+class _ExStaleCid(_Ex):
+    """复刻币安的真实行为：**按 clientOrderId 查会返回同 cid 里最早那张**。
+
+    事故现场（2026-12-05 13:50~14:22 生产）：
+        仓位 0.026 时挂了一张 0.026 @ 44138.30（cid AI-TPT-…）
+        加仓到 0.052 后撤旧挂新（新单 0.052，cid 被复用同一个）
+        下一 tick 按 cid 查 → 拿回**已撤的那张 0.026**
+        → "已对齐"永远不成立 → 每 3 秒撤一次重挂一次，空转 30 分钟
+
+    替身必须能重现这一点，否则这条 bug 在测试里根本不存在。
+    """
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self._first_by_cid = {}      # cid -> 第一次用这个 cid 挂出去的单（永不更新）
+
+    async def place_order(self, side, qty, **kw):
+        o, err = await super().place_order(side, qty, **kw)
+        cid = kw.get("client_id") or ""
+        if o is not None and cid and cid not in self._first_by_cid:
+            self._first_by_cid[cid] = o
+        return o, err
+
+    async def query_order(self, order_id="", client_id=""):
+        self.queries.append(order_id or client_id)
+        if order_id:
+            # 按 orderId 查：全局唯一，一定是刚刚那张
+            return self._existing if getattr(self._existing, "order_id", "") == order_id else None
+        return self._first_by_cid.get(client_id)   # 按 cid 查：最早那张（可能就是已撤的）
+
+
+def test_query_by_cid_must_not_cause_endless_cancel_replace():
+    """事故回归：加仓后**只许换一次**，之后必须稳定。
+
+    这条测试的全部意义在最后两行断言：第二个 tick 不许再撤、不许再挂。
+    写坏的表现是生产日志每 3 秒两条（撤一条、挂一条），刷 30 分钟。
+    """
+    ex = _ExStaleCid()
+    st = _st(pos=_pos(qty=0.026), ex=ex)
+
+    # tick 1：挂出 0.026
+    _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    assert len(ex.placed) == 1
+    st.pos["qty"] = 0.052                      # 加仓
+
+    # tick 2：应撤旧挂新（一次）
+    _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    assert len(ex.placed) == 2, "加仓后没有换上正确手数：%r" % (ex.placed,)
+    assert ex.placed[-1]["qty"] == 0.052
+    n_cancel = len(ex.cancelled)
+
+    # tick 3/4/5：必须稳定，一次请求都不许再发
+    for _ in range(3):
+        _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    assert len(ex.placed) == 2, "还在空转重挂：%r" % (ex.placed[2:],)
+    assert len(ex.cancelled) == n_cancel, "还在空转撤单：%r" % (ex.cancelled[n_cancel:],)
+
+
+def test_each_placement_uses_a_distinct_client_id():
+    """每次挂新单都要换 cid：同一个 cid 反复用，按 cid 查就永远串。"""
+    ex = _ExStaleCid()
+    st = _st(pos=_pos(qty=0.026), ex=ex)
+    _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    st.pos["qty"] = 0.052
+    _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    cids = [p.get("client_id") for p in ex.placed]
+    assert len(cids) == 2
+    assert cids[0] != cids[1], "复用了同一个 clientOrderId：%r" % (cids,)
+    # 前缀不许变：事后按前缀反查"谁平的"靠的就是它
+    assert all(str(c).startswith("AI-TPT-") for c in cids), cids
+
 
 # ------------------------------------------------- 8. 上线后的观测指标
 

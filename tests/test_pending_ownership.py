@@ -128,6 +128,12 @@ _ENGINE_METHODS = ("_is_adopted", "_pending_place", "_pending_close",
                    # 所以绑产品真实现，而不是在桩上写个空壳掩盖过去）。
                    "_system_stop_state", "_cancel_system_stop_order",
                    "_maintain_system_protection", "_push",
+                   # T153：平仓记账收口到 `_book_pending_exit`，平仓前先问
+                   # 交易所那张限价止盈单成交了没有；桩上必须绑真实现。
+                   "_book_pending_exit", "_reap_system_target_fill",
+                   "_system_target_state", "_query_system_target_order",
+                   "_book_system_target_fill", "_est_target_fee",
+                   "_cancel_system_target_order",
                    # 保护单挂失败的**退避记录**（1 小时 1725 条刷屏的修法）。
                    "_stop_fail_once")
 

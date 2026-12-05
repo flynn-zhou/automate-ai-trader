@@ -86,10 +86,24 @@ def test_open_and_close_push():
 
 
 def test_pending_fill_and_pending_close_push():
+    # T153：平仓的推送搬进了 `_book_pending_exit`（市价平仓与交易所限价
+    # 止盈成交共用同一段记账 + 通知），所以断言点跟着搬过去。
     for fn in (E.DecisionEngine._pending_book_fill,
-               E.DecisionEngine._pending_close):
+               E.DecisionEngine._book_pending_exit):
         assert "_push(" in inspect.getsource(fn), \
             "%s 里没有推送调用" % fn.__name__
+
+
+def test_target_order_failure_pushes_with_throttle():
+    """限价止盈单挂不上必须推送，而且必须节流。
+
+    ★ 为什么不能静默：挂不上时止盈退回本地市价（taker），这一笔的费就从
+      0.02% 变成 0.05% —— 净期望的改善直接归零，而日志里必须看得出来。
+      3 秒一轮的重试会把通知频道刷成静音，所以必须带 min_gap_s。
+    """
+    src = inspect.getsource(E.DecisionEngine._maintain_system_target)
+    assert "_push(" in src, "限价止盈单挂失败没有推送 —— 静默退化"
+    assert "min_gap_s" in src, "限价止盈单挂失败的推送没有节流"
 
 
 def test_gate_rejections_push_with_throttle():

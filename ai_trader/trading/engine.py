@@ -454,6 +454,43 @@ def _system_stop_cid(entry_ts) -> str:
     return "%s%d" % (SYSTEM_STOP_CID_PREFIX, ts)
 
 
+#: 策略仓在交易所侧那张**限价止盈单**的 clientOrderId 前缀（T153）。
+#:
+#: ★ 为什么要把市价止盈换成「躺在目标价上的限价单」（2026-12-05 定案）：
+#:
+#:   `docs/REPORT-跌破支撑策略.md` 第十/十一节，工具 `tools/bt_maker_exit_15m.py`：
+#:
+#:     15m n=470  净期望 +0.0509R → **+0.1014R**
+#:     毛期望与胜率**一字不差**（+0.3257 / 44.3%）
+#:     选参段 +0.1325 / 留出段 +0.0289  ← 本策略第一个两段同正的配置
+#:
+#:   变的只有那 44% 的 target 出场费率：taker 0.05% → maker 0.02%。
+#:   触发点扫 0%~98% 六档结果完全一样 ⇒ **不需要触发单**：把单子挂在
+#:   目标价上等它自己成交即可，触发单只是多一层"赌触发早于价格到达"。
+#:
+#: ★ 与地板单（`AI-SLP-`）**必须不同前缀**：两者都按 entry_ts 命名，
+#:   同一秒开仓时若不分前缀会撞 id，事后反查"谁平的"就查到错的那张单，
+#:   把真实平仓价记到另一笔交易上（`AI-SL-` / `AI-SLP-` 分家就是这个原因）。
+#:
+#: ★ 这张单**不是**「止盈的唯一路径」：本地 `_pending_close` 的市价平仓
+#:   永远保留（见 `_maintain_system_target` 的 docstring）。
+SYSTEM_TARGET_CID_PREFIX = "AI-TPT-"
+
+
+def _system_target_cid(entry_ts) -> str:
+    """策略仓限价止盈单的 clientOrderId：`AI-TPT-<entry_ts>`。
+
+    稳定（同一笔仓永远同一个 id）→ 重启后能认回同一张单，
+    不会每重启一次就在交易所多挂一张；加仓后目标价收紧时也是
+    「撤同一张、再挂同一张」，不会在新旧 id 之间留孤儿单。
+    """
+    try:
+        ts = int(float(entry_ts or 0))
+    except (TypeError, ValueError):
+        ts = 0
+    return "%s%d" % (SYSTEM_TARGET_CID_PREFIX, ts)
+
+
 #: 同一条计划最多尝试挂单几次，超过就判定为僵尸、不再重试。
 #:
 #: ★★ 2026-12-03（ZOMBIE）：生产实测一条计划的重试记录 ——
@@ -3436,6 +3473,13 @@ class DecisionEngine:
                         await self._maintain_system_protection(_px2)
                     except Exception as e:               # noqa: BLE001
                         logger.error("[对账] 重启后补地板单失败（下一 tick 重试）：%s", e)
+                    # ★ T153：重启后交易所上可能还有那张限价止盈单（内存空了
+                    #   不等于单子没了）。不认回来的话下一 tick 会重挂，
+                    #   而重复 clientOrderId 会被 -4116 拒。
+                    try:
+                        await self._maintain_system_target(_px2)
+                    except Exception as e:               # noqa: BLE001
+                        logger.error("[对账] 重启后补止盈单失败（下一 tick 重试）：%s", e)
 
         # guard.notify 可能本身是 None：没配 AI_FEISHU_WEBHOOK 时
         # feishu_notifier() 返回 None，Guard 把它原样存进 self.notify。
@@ -3976,6 +4020,13 @@ class DecisionEngine:
             await self._maintain_system_protection(price)
         except Exception as e:                           # noqa: BLE001
             logger.error("[地板] 维护失败（下一 tick 重试）：%s", e)
+
+        # ★ T153：限价止盈单（maker 出场）与地板单走**同一条链路**维护。
+        #   独立 try/except：它挂了不许影响止损侧的维护。
+        try:
+            await self._maintain_system_target(price)
+        except Exception as e:                           # noqa: BLE001
+            logger.error("[止盈单] 维护失败（下一 tick 重试）：%s", e)
 
         if self._is_adopted():
             # ★★ 2026-11-25（用户裁决）保护单必须在**接管那一刻**就存在，
@@ -9483,6 +9534,149 @@ class DecisionEngine:
             logger.error("[挂单] %s 撤单失败（%s）", tid, getattr(act, "reason", ""))
             self.db.log_risk("pending_cancel_failed", tid)
 
+    async def _book_pending_exit(self, tid: str, pos: dict, qty: float,
+                                 exit_price: float, fill_fee: float,
+                                 reason: str, thesis_stop: float = 0.0,
+                                 exit_ts: int = 0) -> tuple:
+        """把「挂单策略仓已经平掉」这件事**记账**。平仓记账的唯一实现。
+
+        ★ 为什么必须收成一个函数（T153，2026-12-05）：
+
+          在限价止盈之前，挂单策略的平仓只有一个来源 —— 本地状态机推 `close`
+          → `_pending_close` → 市价单 → 拿成交回报记账。多了一个 maker 出场
+          来源之后，**同一个事实**（这笔仓平了、平在什么价、付了多少费）
+          就有了两个产生地：市价单（`_pending_close`）和交易所那张限价单成交
+          （`_reap_system_target_fill`）。
+
+          本项目的病历里，「同一事实两个来源」已经出事过 8 次，其中一次就是
+          开仓费写死 0、一次是平仓价记成 0。所以这里**不新增第二条记账逻辑**：
+          两个来源都只交出 `(exit_price, fill_fee)`，记账全部走这里。
+
+        ★ 参数口径：
+            `fill_fee`  平仓那一侧的手续费（市价单是 taker、限价单是 maker）。
+                         拿不到真实值时由调用方按**保守方向**（多算成本）估算，
+                         本函数不猜。
+            `thesis_stop` 预期上的止损价，仓位对象上丢了止损时的兜底
+                         （1R 口径 = |入场 − 止损| × 手数）。
+
+        Returns:
+            `(毛, 费, 净)`。调用方只在需要打日志时用得上。
+        """
+        side = "SELL" if str(pos.get("side") or "long") == "long" else "BUY"
+        # ★ 平仓必须同步关账。不关的后果不是"少一行统计"：
+        #   下一轮对账会看到「交易所有平、库里还开着」，而解释差额的成交
+        #   带 `AI-` 前缀 → 判 ours → **硬停**。平仓路径自己制造硬停。
+        entry = float(pos.get("entry") or 0.0)
+        # ★★ 统一口径（2026-11-24）：毛/费/净一律走 `close_booking()`。
+        #   这里以前写的是 `"fee": 0.0, "pnl_net": pnl` —— 开仓费和平仓费
+        #   两边都不记，pnl_net 等于毛盈亏，系统性地偏乐观。
+        pnl, fee_total, pnl_net = close_booking(
+            pos, exit_price, fill_fee, qty,
+            pos.get("side"))
+        # ★★ BOOK-1：按 lot 分笔结算（每个 lot 自身 entry × 自身 qty）。
+        _g, _f, _n = self._settle_close(
+            pos, qty, exit_price, fill_fee,
+            reason,
+            exit_ts=int(exit_ts or time.time() * 1000), symbol=self.tcfg.symbol,
+            paper=int(pos.get("paper") or 0),
+            strategy=getattr(self.tcfg, "strategy", ""))
+        if abs(_g - pnl) > 1e-6 or abs(_f - fee_total) > 1e-6:
+            logger.error("[挂单] %s 分笔结算与整体不一致：毛 %.6f vs %.6f，费 %.6f vs %.6f",
+                         tid, _g, pnl, _f, fee_total)
+            try:
+                self.db.log_risk("pending_close_lot_mismatch",
+                                 "%s: 毛 %.6f vs %.6f（qty=%.6f entry=%.2f）"
+                                 % (tid, _g, pnl, float(pos.get("qty") or 0.0), entry))
+            except Exception:
+                pass
+        pnl, fee_total, pnl_net = _g, _f, _n
+        # ★★ P3：把 R 倍数补上（2026-11-25 交易域审查）。
+        #
+        #   `pending_thesis_store.set_exit()` 从写出来那天起**零调用** ——
+        #   全仓 grep 过：只有定义，没有任何调用点。于是生产库 22/22 行
+        #   `net_r` 全是 0.0，连 6 笔止盈、9 笔止损都是 0。
+        #
+        #   这不是"少一列统计"：回测按 R 说话、实盘只记了 USDT，两者之间
+        #   就少了一个兑换率 —— 库里根本回答不了「这套策略到底赚不赚」。
+        #
+        #   1R 的口径与开仓时**同一个**：`qty × |入场价 − 止损价|`
+        #   （止损距离就是 1R，见 `pending_plan._stop_distance` 的 docstring）。
+        #   分母为 0（没止损）时**不写**，而不是写 0 —— 写 0 会被读成
+        #   "打平"，把"量不了"伪装成一个结论。
+        #
+        # ★★★ 两个 R 的口径对齐（2026-11-26 用户裁决，**别再重新讨论**）
+        #
+        #   本项目同时存在两个叫「R」的量，它们不是同一个东西，也不该被
+        #   统一成一个 —— 各有各的用途：
+        #
+        #     ┌────────────────────────────────────────────────────────┐
+        #     │ A. 系统 R（止损 R）＝ 入场价 − 止损价（乘手数＝风险金额）│
+        #     │    用途：定仓、记 PnL、算本函数写的 `net_r`、算费/R      │
+        #     │    定义在 `sizing.py` / `pending_plan._stop_distance()`  │
+        #     ├────────────────────────────────────────────────────────┤
+        #     │ B. 用户 R（振幅 R）＝ 最高 − 最低（那根 K 的振幅）       │
+        #     │    用途：**只用反包K 的止盈基数**                       │
+        #     │          target = 入场 + 0.6 × 振幅                     │
+        #     │    定义在 `engulf.py`（`amplitude()` / TARGET_AMP_MULTIPLE）│
+        #     └────────────────────────────────────────────────────────┘
+        #
+        #   为什么不能统一：用户原话「你不能因为我们在更好的位置买到了，
+        #   就缩短止盈距离」—— 反包K 的限价入场在实体的 90% 位置，比收盘价
+        #   更靠下，若用止损距离当止盈基数，等于"因为我们买得便宜所以目标
+        #   也压近"，那是把运气当成策略。所以止盈必须按**振幅**给。
+        #
+        #   为什么记账仍用止损 R：止损 R 才是"亏多少钱"的真实尺度。
+        #   两者之间有稳定的换算关系（实测中位）：
+        #
+        #       止损距离 ≈ 0.364% × 价格
+        #       0.6 × 振幅 ≈ 0.71 × 止损距离      ← 所以「0.6 振幅」≈ 0.71R
+        #
+        #   ★ 因此本函数写出的 `net_r` **永远是止损口径**。看到反包K 的
+        #     net_r = +0.7 时不要以为"没到 0.6 倍"，那是 0.6×振幅 兑现了。
+        #     反过来，回测里说的「+0.333R」也是止损口径，可以直接对比。
+        try:
+            _stop = float(pos.get("stop") or 0.0) or float(thesis_stop or 0.0)
+            _risk = abs(entry - _stop) * qty
+            if _risk > 0:
+                # ★ PRICED-1：这里是**真价**（来自成交回报的 `fill.price`），
+                #   显式标 priced=True，不靠缺省值推断。
+                self.pending.set_exit(
+                    tid, int(time.time() * 1000), exit_price, pnl_net / _risk,
+                    note="R = 净盈亏 ÷ (手数 × 入场到止损的距离)", priced=True)
+                logger.info("[挂单] %s 落 R：净 %+.2f / 1R %.4f = %+.3fR",
+                            tid, pnl_net, _risk, pnl_net / _risk)
+            else:
+                logger.warning("[挂单] %s 平仓但算不出 1R（入场 %.2f / 止损 %r）"
+                               "→ net_r 不写，保持原值", tid, entry, _stop)
+        except Exception as e:
+            logger.error("[挂单] %s 写 net_r 失败：%s", tid, e, exc_info=True)
+            self.db.log_risk("pending_net_r_failed", "%s: %s" % (tid, str(e)[:200]))
+
+        self.pos = None
+        logger.info("[挂单] %s %s 平 %.6f @ %.2f（%s，毛 %+.2f / 费 %.4f / 净 %+.2f）",
+                    tid, side, qty, exit_price, reason,
+                    pnl, fee_total, pnl_net)
+        # 进程内先出场 → 撤掉地板单（"谁先发生谁说了算"）
+        try:
+            await self._cancel_system_stop_order(
+                "挂单策略已平仓：%s" % str(reason)[:40])
+        except Exception as e:                           # noqa: BLE001
+            logger.warning("[地板] 挂单平仓后撤地板单失败（不影响交易）：%s", e)
+        # ★ T153：仓已经平了，那张**限价止盈单**必须一起撤。
+        #   不撤的话它会一直躺在目标价上：reduceOnly 单开不出反向仓，
+        #   但下一笔仓万一 entry_ts 撞上就会复用它，把新仓误平在旧目标价上。
+        try:
+            await self._cancel_system_target_order(
+                "挂单策略已平仓：%s" % str(reason)[:40])
+        except Exception as e:                           # noqa: BLE001
+            logger.warning("[止盈单] 挂单平仓后撤止盈单失败（不影响交易）：%s", e)
+        # 钱动了就要叫人（不节流）
+        self._push(
+            "【平仓·挂单策略】%s %s 净 %+.2fU" % (self.tcfg.symbol, side, pnl_net),
+            "原因：%s\n成交 %.2f｜形态：%s\n毛 %+.2f｜费 %.4f"
+            % (reason, exit_price, tid, pnl, fee_total))
+        return pnl, fee_total, pnl_net
+
     async def _pending_close(self, act, thesis_obj) -> None:
         """平掉持仓。手数用**仓位事实**（self.pos），不用计划里的 qty。
 
@@ -9567,6 +9761,17 @@ class DecisionEngine:
 
         side = "SELL" if str(pos.get("side") or "long") == "long" else "BUY"
 
+        # ★★ T153：先问交易所那张**限价止盈单**成交了没有。
+        #
+        #   限价止盈挂在目标价上，价格一摸到就成交（maker），比 5m 收盘驱动的
+        #   本地状态机更早。它已经成交的话仓位其实已经平了 —— 这时再市价平
+        #   一遍会被交易所按 reduceOnly 直接拒，而账还开着（随后对账看到
+        #   "我方单成交、回报丢了" → 硬停）。
+        #   所以先收这张单的成交回报：收到了就按它的成交价记账并结束，
+        #   收不到才走下面的市价路径（**兜底永远在**，不许让仓位没有出场）。
+        if await self._reap_system_target_fill("平仓前确认止盈单"):
+            return
+
         # ★★ 平仓必须用 `market_order`，不能走 `place_order(order_type="MARKET")`。
         #
         #   2026-11-20 实测（链路自检单）：`place_order` 只接受
@@ -9591,111 +9796,10 @@ class DecisionEngine:
             except Exception:
                 exit_price = float(pos.get("entry") or 0.0)
 
-        # ★ 平仓必须同步关账。不关的后果不是"少一行统计"：
-        #   下一轮对账会看到「交易所有平、库里还开着」，而解释差额的成交
-        #   带 `AI-` 前缀 → 判 ours → **硬停**。平仓路径自己制造硬停。
-        entry = float(pos.get("entry") or 0.0)
-        # ★★ 统一口径（2026-11-24）：毛/费/净一律走 `close_booking()`。
-        #   这里以前写的是 `"fee": 0.0, "pnl_net": pnl` —— 开仓费和平仓费
-        #   两边都不记，pnl_net 等于毛盈亏，系统性地偏乐观。
-        pnl, fee_total, pnl_net = close_booking(
-            pos, exit_price, getattr(fill, "fee", 0.0), qty,
-            pos.get("side"))
-        # ★★ BOOK-1：按 lot 分笔结算（每个 lot 自身 entry × 自身 qty）。
-        _g, _f, _n = self._settle_close(
-            pos, qty, exit_price, getattr(fill, "fee", 0.0),
+        await self._book_pending_exit(
+            tid, pos, qty, exit_price, getattr(fill, "fee", 0.0),
             "挂单策略出场（%s）" % str(getattr(act, "reason", "")),
-            exit_ts=int(time.time() * 1000), symbol=self.tcfg.symbol,
-            paper=int(pos.get("paper") or 0),
-            strategy=getattr(self.tcfg, "strategy", ""))
-        if abs(_g - pnl) > 1e-6 or abs(_f - fee_total) > 1e-6:
-            logger.error("[挂单] %s 分笔结算与整体不一致：毛 %.6f vs %.6f，费 %.6f vs %.6f",
-                         tid, _g, pnl, _f, fee_total)
-            try:
-                self.db.log_risk("pending_close_lot_mismatch",
-                                 "%s: 毛 %.6f vs %.6f（qty=%.6f entry=%.2f）"
-                                 % (tid, _g, pnl, float(pos.get("qty") or 0.0), entry))
-            except Exception:
-                pass
-        pnl, fee_total, pnl_net = _g, _f, _n
-        # ★★ P3：把 R 倍数补上（2026-11-25 交易域审查）。
-        #
-        #   `pending_thesis_store.set_exit()` 从写出来那天起**零调用** ——
-        #   全仓 grep 过：只有定义，没有任何调用点。于是生产库 22/22 行
-        #   `net_r` 全是 0.0，连 6 笔止盈、9 笔止损都是 0。
-        #
-        #   这不是"少一列统计"：回测按 R 说话、实盘只记了 USDT，两者之间
-        #   就少了一个兑换率 —— 库里根本回答不了「这套策略到底赚不赚」。
-        #
-        #   1R 的口径与开仓时**同一个**：`qty × |入场价 − 止损价|`
-        #   （止损距离就是 1R，见 `pending_plan._stop_distance` 的 docstring）。
-        #   分母为 0（没止损）时**不写**，而不是写 0 —— 写 0 会被读成
-        #   "打平"，把"量不了"伪装成一个结论。
-        #
-        # ★★★ 两个 R 的口径对齐（2026-11-26 用户裁决，**别再重新讨论**）
-        #
-        #   本项目同时存在两个叫「R」的量，它们不是同一个东西，也不该被
-        #   统一成一个 —— 各有各的用途：
-        #
-        #     ┌────────────────────────────────────────────────────────┐
-        #     │ A. 系统 R（止损 R）＝ 入场价 − 止损价（乘手数＝风险金额）│
-        #     │    用途：定仓、记 PnL、算本函数写的 `net_r`、算费/R      │
-        #     │    定义在 `sizing.py` / `pending_plan._stop_distance()`  │
-        #     ├────────────────────────────────────────────────────────┤
-        #     │ B. 用户 R（振幅 R）＝ 最高 − 最低（那根 K 的振幅）       │
-        #     │    用途：**只用反包K 的止盈基数**                       │
-        #     │          target = 入场 + 0.6 × 振幅                     │
-        #     │    定义在 `engulf.py`（`amplitude()` / TARGET_AMP_MULTIPLE）│
-        #     └────────────────────────────────────────────────────────┘
-        #
-        #   为什么不能统一：用户原话「你不能因为我们在更好的位置买到了，
-        #   就缩短止盈距离」—— 反包K 的限价入场在实体的 90% 位置，比收盘价
-        #   更靠下，若用止损距离当止盈基数，等于"因为我们买得便宜所以目标
-        #   也压近"，那是把运气当成策略。所以止盈必须按**振幅**给。
-        #
-        #   为什么记账仍用止损 R：止损 R 才是"亏多少钱"的真实尺度。
-        #   两者之间有稳定的换算关系（实测中位）：
-        #
-        #       止损距离 ≈ 0.364% × 价格
-        #       0.6 × 振幅 ≈ 0.71 × 止损距离      ← 所以「0.6 振幅」≈ 0.71R
-        #
-        #   ★ 因此本函数写出的 `net_r` **永远是止损口径**。看到反包K 的
-        #     net_r = +0.7 时不要以为"没到 0.6 倍"，那是 0.6×振幅 兑现了。
-        #     反过来，回测里说的「+0.333R」也是止损口径，可以直接对比。
-        try:
-            _stop = float(pos.get("stop") or 0.0) or float(
-                getattr(thesis_obj, "stop_price", 0.0) or 0.0)
-            _risk = abs(entry - _stop) * qty
-            if _risk > 0:
-                # ★ PRICED-1：这里是**真价**（来自成交回报的 `fill.price`），
-                #   显式标 priced=True，不靠缺省值推断。
-                self.pending.set_exit(
-                    tid, int(time.time() * 1000), exit_price, pnl_net / _risk,
-                    note="R = 净盈亏 ÷ (手数 × 入场到止损的距离)", priced=True)
-                logger.info("[挂单] %s 落 R：净 %+.2f / 1R %.4f = %+.3fR",
-                            tid, pnl_net, _risk, pnl_net / _risk)
-            else:
-                logger.warning("[挂单] %s 平仓但算不出 1R（入场 %.2f / 止损 %r）"
-                               "→ net_r 不写，保持原值", tid, entry, _stop)
-        except Exception as e:
-            logger.error("[挂单] %s 写 net_r 失败：%s", tid, e, exc_info=True)
-            self.db.log_risk("pending_net_r_failed", "%s: %s" % (tid, str(e)[:200]))
-
-        self.pos = None
-        logger.info("[挂单] %s %s 平 %.6f @ %.2f（%s，毛 %+.2f / 费 %.4f / 净 %+.2f）",
-                    tid, side, qty, exit_price, getattr(act, "reason", ""),
-                    pnl, fee_total, pnl_net)
-        # 进程内先出场 → 撤掉地板单（"谁先发生谁说了算"）
-        try:
-            await self._cancel_system_stop_order(
-                "挂单策略已平仓：%s" % str(getattr(act, "reason", ""))[:40])
-        except Exception as e:                           # noqa: BLE001
-            logger.warning("[地板] 挂单平仓后撤地板单失败（不影响交易）：%s", e)
-        # 钱动了就要叫人（不节流）
-        self._push(
-            "【平仓·挂单策略】%s %s 净 %+.2fU" % (self.tcfg.symbol, side, pnl_net),
-            "原因：%s\n成交 %.2f｜形态：%s\n毛 %+.2f｜费 %.4f"
-            % (getattr(act, "reason", ""), exit_price, tid, pnl, fee_total))
+            thesis_stop=float(getattr(thesis_obj, "stop_price", 0.0) or 0.0))
 
     def _plan_leverage(self) -> float:
         """计划杠杆。永续口径（现货那条 `return 1.0` 已删）。
@@ -10981,6 +11085,339 @@ class DecisionEngine:
             self.db.log_risk("system_stop_ordered",
                              "%s %s %.6f @ 触发 %.2f（%s）"
                              % (oid, close_side, qty, stop, cid))
+        except Exception:                                # noqa: BLE001
+            pass
+
+    # ---------- T153：策略仓在交易所侧的**限价止盈单**（maker 出场） ----------
+    #
+    # ★ 与地板单（`AI-SLP-`，STOP_MARKET）**并存且互不替代**：
+    #     · 地板单管止损：价格穿过止损的那一刻必须成交，所以用触发单 + 市价；
+    #     · 本节的单子管止盈：目标价成交就行，早一秒晚一秒无所谓，
+    #       所以挂在目标价上等价格自己送上门，吃 maker 而不是 taker。
+    #   两者都是 reduceOnly，交易所侧无论如何都开不出反向仓。
+    #
+    # ★★★ 兜底一个都不许删（这是整个改动的前提）：
+    #     · 本地 `_pending_close` 的市价平仓路径**保留**：限价单可能挂不上、
+    #       可能被交易所撤掉、也可能跳空后只差一个 tick 没成交；
+    #     · 地板单**保留**：止损侧从来没改成限价（回测里 ③ 每一档都输给 ②）。
+    #   即使这张单一张都挂不上，仓位仍有两个出口 —— 不许让它变成"没有出场"。
+
+    def _system_target_state(self) -> dict:
+        st = getattr(self, "_system_target", None)
+        return st if isinstance(st, dict) else {}
+
+    async def _query_system_target_order(self, cid: str):
+        """按 clientOrderId 查那张止盈单。查不到返回 None；**出错则抛**。
+
+        ★ 为什么出错必须抛，而不是像别的辅助函数那样 `return None`：
+          调用方会把 None 读成「单子不在」→ 清记录 → 重挂一张。而查询失败
+          也可能只是网络抖了一下，交易所上那张单还在 —— 重挂会撞
+          -4116（clientOrderId 重复），或者干脆多出一张 reduceOnly 单。
+          抛出去让这一 tick 直接放弃，下一 tick 再问，是唯一安全的方向。
+        """
+        if not cid:
+            return None
+        q = getattr(self.ex, "query_order", None)
+        if q is not None:
+            return await q(client_id=cid)
+        finder = getattr(self.ex, "closed_order_by_client_id", None)
+        if finder is not None:
+            return await finder(cid)
+        return None
+
+    def _est_target_fee(self, qty: float, px: float) -> float:
+        """限价单成交的手续费估算（**maker 费率**）。
+
+        ★ 为什么这里用估算而不是真实值：止盈成交的那一刻只拿到
+          `/fapi/v1/order` 的回报，它**不带 commission**（真实手续费在
+          `userTrades` 里，要再发一次请求并按量摊分）。这一笔的成本量级
+          是 0.02%，方向也明确（maker 一定比 taker 便宜）—— 为第 4 位
+          小数再加一次网络往返不值得。日志里会写明它是估算值。
+        """
+        try:
+            _is_spot = bool(getattr(self.tcfg, "is_spot", False))
+            _rate = float(self.tcfg.fee_maker_for(_is_spot))
+        except Exception:                                # noqa: BLE001
+            _rate = 0.0002
+        return abs(float(qty) * float(px) * _rate)
+
+    async def _book_system_target_fill(self, cid: str, px: float, got: float,
+                                       why: str = "") -> bool:
+        """限价止盈单**成交了** → 按交易所回报的成交价立刻关账。返回 True。
+
+        ★ 为什么必须当场记账、不能等 5 分钟对账：
+          对账看到的是「交易所有平、库里还开着」，归因时
+          `_resolve_closed_slot_price` 会把**我方单**成交的那一笔判成
+          `PROV_OURS`（"我们自己平了却没记账"）→ `guard.position_mismatch`
+          → **硬停交易**。也就是说：止盈正常兑现会被记成一次故障。
+          而止盈是这套策略 44% 的出场方式 —— 不能每笔止盈都硬停一次。
+        """
+        pos = self.pos
+        if not pos:
+            self._system_target = {}
+            return False
+        pos_qty = abs(float(pos.get("qty") or 0.0))
+        if px <= 0:
+            logger.error("[止盈单] %s 已成交但拿不到成交价（%s）", cid, why or "-")
+            try:
+                self.db.log_risk("pending_target_fill_noprice",
+                                 "%s: %s" % (cid, why or "-"))
+            except Exception:                            # noqa: BLE001
+                pass
+            return False
+        if got > 0 and got + 1e-9 < pos_qty:
+            # 只成交了一部分：仓位还在，账不能关（reduceOnly 部分成交极罕见，
+            # 真出现就留给人看，不许拿半仓当整仓关掉）。
+            logger.warning("[止盈单] %s 只成交 %.6f/%.6f（%s）—— 仓位还在，不关账",
+                           cid, got, pos_qty, why or "-")
+            return False
+        fee = self._est_target_fee(min(got or pos_qty, pos_qty), px)
+        logger.warning("[止盈单] %s 限价止盈成交 %.6f @ %.2f（%s）→ 立刻关账，"
+                       "手续费按 maker 估算 %.6fU",
+                       cid, got or pos_qty, px, why or "-", fee)
+        try:
+            self._system_target = {}
+            await self._book_pending_exit(
+                str(pos.get("thesis_id") or ""), pos, pos_qty, px, fee,
+                "挂单策略止盈（交易所限价单 %s）" % cid)
+        except Exception as e:                           # noqa: BLE001
+            logger.error("[止盈单] %s 成交后关账失败：%s", cid, e, exc_info=True)
+            try:
+                self.db.log_risk("pending_target_book_error",
+                                 "%s: %s" % (cid, str(e)[:180]))
+            except Exception:                            # noqa: BLE001
+                pass
+            return False
+        return True
+
+    async def _reap_system_target_fill(self, why: str = "", cid: str = "") -> bool:
+        """问交易所：那张限价止盈单成交了没有？成交了就**就地记账**。
+
+        Returns:
+            True = 这次调用把这笔仓关掉了（调用方不许再走市价平仓）。
+        """
+        pos = self.pos
+        if not pos:
+            return False
+        cid = cid or str(self._system_target_state().get("cid") or "") \
+            or _system_target_cid(pos.get("entry_ts"))
+        try:
+            order = await self._query_system_target_order(cid)
+        except Exception as e:                           # noqa: BLE001
+            logger.warning("[止盈单] 查 %s 失败（%s）：%s", cid, why or "-", e)
+            return False
+        if order is None:
+            return False
+        if str(getattr(order, "status", "") or "").upper() != "FILLED":
+            return False
+        px = float(getattr(order, "avg_price", 0.0) or 0.0) \
+            or float(getattr(order, "price", 0.0) or 0.0)
+        got = float(getattr(order, "executed_qty", 0.0) or 0.0)
+        return await self._book_system_target_fill(cid, px, got, why)
+
+    async def _cancel_system_target_order(self, why: str = "") -> None:
+        """撤掉那张限价止盈单。不抛（reduceOnly 单开不出反向仓）。
+
+        ★ 与 `_cancel_system_stop_order` 同一条纪律：必须分辨「撤掉了」和
+          「已经成交了」。限价单成交之后 DELETE 一定失败，若当成"撤单失败"
+          清掉本地记录就走，会留下「仓位已经平了、账还开着」—— 随后对账
+          按"我方单成交、回报丢了"硬停。
+        """
+        st = self._system_target_state()
+        oid = str(st.get("oid") or "")
+        cid = str(st.get("cid") or "")
+        if not oid and not cid:
+            self._system_target = {}
+            return
+
+        rep = None
+        err = ""
+        fn = getattr(self.ex, "cancel_order_report", None)
+        try:
+            if fn is not None:
+                rep = await fn(order_id=oid, client_id=cid)
+            else:
+                # 执行器没有三态接口（纸面/替身）：退回 bool，但**不许**
+                # 假装知道它有没有成交。
+                c = getattr(self.ex, "cancel_order", None)
+                if c is None:
+                    err = "执行器不支持撤单"
+                elif not bool(await c(order_id=oid)):
+                    err = "撤单返回失败"
+        except Exception as e:                               # noqa: BLE001
+            err = str(e)[:180]
+        self._system_target = {}
+
+        if rep is not None and getattr(rep, "filled", False):
+            fq = float(getattr(rep, "filled_qty", 0.0) or 0.0)
+            fp = float(getattr(rep, "avg_price", 0.0) or 0.0)
+            logger.critical(
+                "[止盈单] ★ 限价止盈单 %s **已经成交**（量=%s 均价=%s，%s）"
+                "—— 仓位已变动，立刻记账", oid or cid, fq, fp, why or "-")
+            try:
+                self.db.log_risk(
+                    "pending_target_filled_on_cancel",
+                    "oid=%s qty=%s avg=%s why=%s" % (oid or cid, fq, fp, why or "-"))
+            except Exception:                                # noqa: BLE001
+                pass
+            if self.pos and fp > 0:
+                await self._book_system_target_fill(
+                    oid or cid, fp, fq, "撤单时发现已成交")
+            else:
+                # 仓已经没了：价格由对账用成交流水还原（不在这里编）。
+                self._force_reconcile_now = True
+            self._push(
+                "⚠ 限价止盈单已成交（账已同步）",
+                "单 %s 成交 量=%s 均价=%s\n触发场景：%s"
+                % (oid or cid, fq, fp, why or "-"),
+                key="target_filled:%s" % (oid or cid), min_gap_s=600)
+            return
+
+        ok = bool(getattr(rep, "ok", False)) if rep is not None else (err == "")
+        if ok:
+            logger.info("[止盈单] 已撤掉交易所侧限价止盈单 %s（%s）",
+                        oid or cid, why or "-")
+        else:
+            logger.warning("[止盈单] 撤止盈单失败 %s（%s）：%s", oid or cid, why,
+                           err or getattr(rep, "detail", "") or "未知")
+        # 无论成败都清本地记录：下一轮按现状收敛（失败 → 重挂，而不是卡在旧 id）
+
+    async def _maintain_system_target(self, price: float) -> None:
+        """确保策略仓在交易所侧有一张**躺在目标价上的 reduceOnly 限价止盈单**。
+
+        收敛规则（与地板单同构，只是结论是"该走 maker 了"）：
+          · 非实盘 / 非挂单策略       → 什么都不做（纸面没有真实撮合）
+          · 已无策略仓                → 撤单
+          · 止盈位或手数无效          → 撤单
+          · 目标价已被现价穿过        → 撤单（挂上去只会立刻 taker 成交）
+          · 与本地记录一致            → 什么都不做（3 秒一轮，不许发请求）
+          · 否则                      → 撤旧挂新
+
+        ★ 为什么放在 3 秒链路里、而不是只挂在 `_pending_book_fill` 后面：
+          成交落账只在「状态机认定成交」那一刻发生一次，而**维修那张单**
+          是另一件事：重启后内存是空的、加仓后目标价收紧了、仓位被系统外
+          平掉了 —— 这三种都与落账无关。写成"落账后挂一次"会漏掉全部三种。
+          收敛循环能覆盖所有状态，代价是最坏 3 秒的延迟。
+        """
+        if str(getattr(self.ex, "name", "") or "") != "live":
+            return
+        if not self._is_pending():
+            return
+        pos = self.pos
+        st = self._system_target_state()
+        if not pos:
+            if st.get("oid") or st.get("cid"):
+                await self._cancel_system_target_order("已无策略仓")
+            return
+
+        target = float(pos.get("target") or 0.0)
+        qty = abs(float(pos.get("qty") or 0.0))
+        step = float(self._qty_step() or 0.0)
+        if step > 0:
+            qty = round(float(int(qty / step + 1e-9)) * step, 12)
+        if target <= 0 or qty <= 0 or (step > 0 and qty < step - 1e-12):
+            await self._cancel_system_target_order(
+                "止盈位或手数无效（target=%.4f qty=%.6f）" % (target, qty))
+            return
+
+        is_long = self._norm_side(pos.get("side")) == "long"
+        close_side = "SELL" if is_long else "BUY"
+        cid = _system_target_cid(pos.get("entry_ts"))
+
+        # ① 先问交易所：这张单在不在、成交了没有。
+        order = await self._query_system_target_order(cid)
+        status = (str(getattr(order, "status", "") or "").upper()
+                  if order is not None else "")
+        if order is not None and status == "FILLED":
+            await self._book_system_target_fill(
+                cid,
+                float(getattr(order, "avg_price", 0.0) or 0.0)
+                or float(getattr(order, "price", 0.0) or 0.0),
+                float(getattr(order, "executed_qty", 0.0) or 0.0),
+                "3 秒链路")
+            return
+        if order is not None and status in ("NEW", "PARTIALLY_FILLED"):
+            # ★ 认回交易所上那张单（重启后内存是空的）：不认回来就会重挂，
+            #   而币安对重复的 newClientOrderId 直接 -4116 拒单。
+            self._system_target = {
+                "oid": str(getattr(order, "order_id", "") or ""),
+                "cid": cid,
+                "px": float(getattr(order, "price", 0.0) or 0.0),
+                "qty": float(getattr(order, "qty", 0.0) or 0.0),
+            }
+        else:
+            # 没挂过 / 已撤 / 已过期：清记录，下面按现状重挂
+            self._system_target = {}
+
+        st = self._system_target_state()
+        # ② 目标价已被现价穿过：不挂。这一瞬间挂限价单会立刻吃掉对手盘
+        #    （taker，与本地市价平仓同价），却多出一张单要管；而本地
+        #    `_pending_close` 在同一根 K 上就会把仓位平掉。
+        if price > 0 and ((is_long and price >= target)
+                          or ((not is_long) and price <= target)):
+            if st.get("oid"):
+                await self._cancel_system_target_order("目标价已被穿过")
+            return
+
+        # ③ 价格量化：交易所按 tickSize 取整。不量化的话「挂完记录的价」
+        #    和「查回来的价」永远差一个 tick → 每 3 秒撤旧挂新（11-29 实录）。
+        target_q = target
+        _rp = getattr(self.ex, "round_price", None)
+        if _rp is not None:
+            try:
+                target_q = float(await _rp(target))
+            except Exception:                 # noqa: BLE001
+                target_q = target
+
+        if (st.get("oid") and st.get("cid") == cid
+                and abs(float(st.get("px") or 0.0) - target_q) < 1e-9
+                and abs(float(st.get("qty") or 0.0) - qty) < 1e-12):
+            return                                    # 已对齐，不发请求
+
+        place_fn = getattr(self.ex, "place_order", None)
+        if place_fn is None:
+            return
+        if st.get("oid"):
+            await self._cancel_system_target_order(
+                "止盈价/手数变化 %.4f→%.4f / %.6f→%.6f"
+                % (float(st.get("px") or 0.0), target,
+                   float(st.get("qty") or 0.0), qty))
+
+        # ★ reduce_only + 反方向 = 双保险：这张单在任何情况下都只能减仓。
+        try:
+            order, err = await place_fn(
+                close_side, qty, order_type="LIMIT", price=target_q,
+                reduce_only=True, client_id=cid)
+        except Exception as e:                           # noqa: BLE001
+            order, err = None, str(e)[:200]
+        oid = str(getattr(order, "order_id", "") or "") if order else ""
+        if err or not oid:
+            logger.error("[止盈单] 挂限价止盈单失败（%s %.6f @ %.2f）：%s",
+                         close_side, qty, target_q, err or "无返回 id")
+            # 失败**必须**重试（下一 tick 还会来），但记录要退避，否则 3 秒一条。
+            self._stop_fail_once("pending_target_order_failed",
+                                 "%.6f @ %.2f：%s"
+                                 % (qty, target_q, err or "无返回 id"))
+            # ★ 不许静默退化：挂不上时止盈只剩本地市价那一条路（taker），
+            #   净期望的改善直接归零，而这件事必须在手机上看得见。
+            self._push(
+                "⚠ 限价止盈单挂失败（这一笔退回 taker）",
+                "%s %s %.6f @ %.2f\n原因：%s\n"
+                "本地市价平仓仍在（不会没有出场），但这一笔的费按 taker 计。"
+                % (self.tcfg.symbol, close_side, qty, target_q,
+                   err or "无返回 id"),
+                key="target_order_failed", min_gap_s=600)
+            self._system_target = {}
+            return
+
+        self._system_target = {"oid": oid, "cid": cid,
+                               "px": target_q, "qty": qty}
+        logger.warning("[止盈单] 交易所侧限价止盈单已挂 %s %s %.6f @ %.2f（%s）",
+                       oid, close_side, qty, target_q, cid)
+        try:
+            self.db.log_risk("pending_target_ordered",
+                             "%s %s %.6f @ %.2f（%s）"
+                             % (oid, close_side, qty, target_q, cid))
         except Exception:                                # noqa: BLE001
             pass
 

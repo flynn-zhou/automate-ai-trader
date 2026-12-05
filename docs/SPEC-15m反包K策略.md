@@ -89,16 +89,22 @@ stop_price = l − 1 × tick        # tick = 0.1（BTCUSDT 价格精度）
 
 ### 2.3 止盈（限价，maker）
 
-> ⚠️ **本节「挂限价卖单」已作废（2026-11-29 核对生产代码）**。
+> ✅ **本节「挂限价卖单」于 2026-12-05 重新成立（T153 落地）**。
 >
-> 生产实际行为：**没有止盈限价单**。止盈由引擎按 `target_price`
-> 判定后走 `market_order(reduce_only=True)` 市价平仓（taker）；
-> 止损由交易所地板单 `AI-SLP-<entry_ts>`（`STOP_MARKET`，taker）执行。
+> 中间状态（2026-11-29 ~ 12-05）：生产**没有**止盈限价单，止盈由引擎按
+> `target_price` 判定后走 `market_order(reduce_only=True)` 市价平仓（taker）。
 >
-> 影响：手续费口径不同。本节隐含「止盈走 maker 0.0002」，
-> 而实际是 taker 0.0005 —— 对反包K 这种「限价入场 + 市价出场」的形态，
-> 往返是 **0.0007**（碰巧与旧回测硬编码一致）；但若按本节实现
-> 止盈限价单，往返会变成 0.0004，那是另一个策略。
+> 现在：成交落账后 3 秒内，引擎在**交易所侧挂一张 reduceOnly 限价单**
+> （`AI-TPT-<entry_ts>`，价格 = `target_price`），价格回到目标价时以
+> **maker 0.0002** 成交；本地市价平仓路径**保留**做兜底（挂不上、只差一个
+> tick 没成交、或跳空时仍由它出场，那种情况按 taker）。
+>
+> 依据：`docs/REPORT-跌破支撑策略.md` 第十/十一节、`tools/bt_maker_exit_15m.py`。
+> 15m n=470：净期望 **+0.0509R → +0.1014R**，毛期望与胜率**完全不变**
+> （+0.3257 / 44.3%）—— 变的只有那 44% 的 target 出场费率；
+> 选参段 +0.1325 / 留出段 +0.0289，本策略首个两段同正的配置。
+> 止损侧**不动**：仍然 `AI-SLP-<entry_ts>` STOP_MARKET（taker），
+> 因为「止损也改限价」每一档都输给「只改止盈」（③ 最好 +0.0778 vs ② +0.1014）。
 >
 > `target_price` 的**计算**口径（`0.60 × amp`）仍然有效，未变。
 
@@ -106,7 +112,8 @@ stop_price = l − 1 × tick        # tick = 0.1（BTCUSDT 价格精度）
 target_price = entry_price + 0.60 × amp
 ```
 
-- ~~挂**限价卖单**在 `target_price`。~~（见上方作废说明）
+- 挂**限价卖单**在 `target_price`（`AI-TPT-<entry_ts>`，reduceOnly，
+  由 `_maintain_system_target` 每 3 秒收敛一次）。
 - 用 `amp`（振幅）为基数，**不是** `c − l`（收盘−最低）。
   现有代码 `engulf.py:261/297` 用的正是 `c − l`，需改。
 

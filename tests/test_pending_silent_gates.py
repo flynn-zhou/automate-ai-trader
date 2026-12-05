@@ -501,6 +501,11 @@ def _close_env(pos):
     _bind(st, "_pending_close", "_push", "_system_stop_state",
           # BOOK-1：平仓分笔结算
           "_settle_close", "_lots_of", "_push_lot", "_pending_fill_bar_ts",
+          # T153：平仓记账收口 + 平仓前确认限价止盈单是否已成交。
+          "_book_pending_exit", "_reap_system_target_fill",
+          "_system_target_state", "_query_system_target_order",
+          "_book_system_target_fill", "_est_target_fee",
+          "_cancel_system_target_order",
           "_cancel_system_stop_order")
     return st
 
@@ -543,10 +548,19 @@ def test_pending_close_without_stop_does_not_fake_a_zero_r():
 
 
 def test_pending_close_calls_set_exit():
-    """结构性兜底（第二道）：源码里必须存在这个调用。"""
-    src = _code_only(E.DecisionEngine._pending_close)
+    """结构性兜底（第二道）：源码里必须存在这个调用。
+
+    ★ 2026-12-05（T153）改：平仓记账搬进了 `_book_pending_exit`
+      （市价平仓 + 交易所限价止盈成交，两个来源共用同一段记账），
+      所以断言点在那边，同时钉住 `_pending_close` **必须委托**给它 ——
+      否则两条记账路径又会分叉，那正是这次重构要消灭的东西。
+    """
+    src = _code_only(E.DecisionEngine._book_pending_exit)
     assert "set_exit(" in src, (
-        "_pending_close 没有调用 set_exit —— net_r 又会永远是 0.0")
+        "_book_pending_exit 没有调用 set_exit —— net_r 又会永远是 0.0")
+    src_close = _code_only(E.DecisionEngine._pending_close)
+    assert "_book_pending_exit(" in src_close, (
+        "_pending_close 没有走 _book_pending_exit —— 平仓记账又分成了两条")
 
 
 def test_expected_brief_does_not_claim_an_order_is_resting():

@@ -111,6 +111,12 @@ def _engine_stub(ex=None, pos=None):
                 "_maintain_system_protection", "_adopted_stop_state",
                 # BOOK-1：平仓分笔结算
                 "_settle_close", "_lots_of", "_push_lot",
+                # T153：平仓记账收口到 `_book_pending_exit`，且平仓前要先问
+                # 交易所那张限价止盈单成交了没有 —— 两个都得是产品真实现。
+                "_book_pending_exit", "_reap_system_target_fill",
+                "_system_target_state", "_query_system_target_order",
+                "_book_system_target_fill", "_est_target_fee",
+                "_cancel_system_target_order",
                 "_cancel_adopted_stop_order", "_maintain_adopted_protection"):
         _raw = E.DecisionEngine.__dict__.get(_n)
         if isinstance(_raw, staticmethod):

@@ -646,6 +646,40 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         # 只保留最近的、有过程可看的那几行（`recent()` 已按"最后有动静"排好）
         rows = rows[:limit]
 
+        # ★★ 2026-12-05：把**下单数量（BTC）**接进执行链路。
+        #
+        # 用户原话：「执行链路看不到做多做空的BTC数量」。
+        # 在此之前这条面板只显示方向/时间/判定/价格，唯独没有「多少张」——
+        # 而「这笔要做多大」是执行链路里最该一眼看到的东西之一。
+        #
+        # 为什么数量不在 `store` 里：`pending_theses` 根本没有 qty 列
+        # （`thesis.py` 里也没有 size 字段）。数量是在挂单那一刻由
+        # 风险预算算出来的，只存在于**交易所那张单**上。所以这里不自己
+        # 推算（推算＝造第二个事实源），而是去账户快照里读交易所的数：
+        #   ① 还没成交 → 按 `AI-pend-<tid>` 的 client_id 找那张挂单；
+        #   ② 已成交   → 按方向找持仓数量。
+        _qty_by_cid, _qty_by_side = {}, {}
+        _acct = current_app.config.get("ACCOUNT")
+        if _acct is not None:
+            try:
+                from ..trading.engine import pending_client_id as _pcd
+            except Exception:                  # noqa: BLE001
+                _pcd = None
+            try:
+                _snap = dict((_acct.snapshot() or {}))
+                for _o in (_snap.get("orders") or []):
+                    _cid = str(_o.get("client_id") or "")
+                    _q = abs(float(_o.get("qty") or 0.0))
+                    if _cid and _q > 0:
+                        _qty_by_cid[_cid] = _q
+                for _p in (_snap.get("positions") or []):
+                    _sd = str(_p.get("side") or "").upper()
+                    _q = abs(float(_p.get("qty") or 0.0))
+                    if _sd and _q > 0:
+                        _qty_by_side[_sd] = _q
+            except Exception:                  # noqa: BLE001
+                logger.debug("[执行链路] 取数量失败，按未知处理", exc_info=True)
+
         items = []
         for r in rows:
             tid = str(r.get("thesis_id") or "")
@@ -653,8 +687,26 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
                 acts = store.actions(tid) or []
             except Exception:                  # noqa: BLE001
                 acts = []
-            items.append(_exec_flow_one(tid, r, acts, risks, now,
-                                        MAX_PLACE_ATTEMPTS))
+            it = _exec_flow_one(tid, r, acts, risks, now,
+                                MAX_PLACE_ATTEMPTS)
+            # 数量：先按挂单 client_id 精确匹配，再按方向退回持仓数量。
+            _q = 0.0
+            if _pcd is not None:
+                try:
+                    _q = _qty_by_cid.get(_pcd(tid), 0.0)
+                except Exception:              # noqa: BLE001
+                    _q = 0.0
+            if _q <= 0:
+                _dir = str(r.get("direction") or "").lower()
+                # direction 是策略口径（up/down；或 long/short），
+                # 交易所口径是 LONG/SHORT。两边都认，但**不做猜谜**：
+                # 认不出来就留 0，由前端显示「—」。
+                if _dir in ("up", "long"):
+                    _q = _qty_by_side.get("LONG", 0.0)
+                elif _dir in ("down", "short"):
+                    _q = _qty_by_side.get("SHORT", 0.0)
+            it["qty"] = round(_q, 6)
+            items.append(it)
         return jsonify({"items": items, "now": now,
                         "max_attempts": MAX_PLACE_ATTEMPTS})
 

@@ -91,19 +91,30 @@
     return !!(openSet && openSet[id]);
   }
 
+  /* 数量（BTC）。0 表示「不知道」，显示 — 而不是 0 —— 未知不等于零。 */
+  function fmtQty(v) {
+    var q = Number(v);
+    if (!isFinite(q) || q <= 0) return "—";
+    /* 币安 BTC 永续最小单位 0.001，但用 6 位能同时表达 0.001 与小仓，
+       末尾多余的 0 去掉，避免 0.020000 这种读起来像精度的噪声。 */
+    return q.toFixed(6).replace(/0+$/, "").replace(/\.$/, "") + " BTC";
+  }
+
   function cardHtml(it, isLive) {
     var v = it.verdict_code || "waiting";
     var sideChar = it.side === "做多" ? "多" : (it.side === "做空" ? "空" : "?");
     var open = isOpen(it.id);
 
-    /* ★ 头行是**读数线**：方向 → 时间 → 判定。
-       用户原话「要优先显示：方向，时间」—— 所以这两样在头行，
-       形态名单独一行，不和它们抢宽度。 */
+    /* ★ 头行是**读数线**：方向 → 数量 → 时间 → 判定。
+       ★ 2026-12-05：用户「执行链路看不到做多做空的BTC数量」——
+         数量进头行，紧跟方向之后，因为它和方向共同定义「这一笔是什么」。 */
     var head =
       '<button type="button" class="xf-head" data-toggle="' + esc(it.id) + '"' +
         ' aria-expanded="' + (open ? "true" : "false") + '">' +
         '<span class="xf-caret">▶</span>' +
         '<span class="xf-side" data-s="' + sideChar + '">' + esc(it.side || "?") + '</span>' +
+        '<span class="xf-qty" title="下单数量（来自交易所那张单/持仓）">' +
+          esc(fmtQty(it.qty)) + '</span>' +
         '<span class="xf-time">' + esc(it.signal_at && it.signal_at !== "--" ? it.signal_at : "--") + '</span>' +
         '<span class="xf-verdict">' + esc(VERDICT_LABEL[v] || v) + '</span>' +
       '</button>' +

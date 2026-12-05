@@ -937,6 +937,54 @@ def _trusted_fill_anchor(tid, anchor, booked_now, prog, pos) -> int:
     return 0
 
 
+async def pending_own_order_probe(ex, thesis_id) -> Tuple[str, float]:
+    """问交易所：**我这张单**现在是什么状态、成交了多少？
+
+    返回 ``(状态大写, 已成交数量)``；查不到或执行器不支持返回 ``("", 0.0)``。
+
+    ★★ 2026-12-05：为什么需要单独一个「状态」出口。
+       生产实测 09:49:15~09:50:27：本地状态机把
+       `15m反包K|down|1796430600000|44622.8800` 判成 **FILLED**，
+       而交易所这张单的状态是 **NEW**，于是每 12 秒刷一条
+       `状态机判定成交，但交易所这张单状态是 'NEW'`，共 23 条后自停。
+
+       根因是「同一事实两个来源」（本仓库的老毛病）：
+       **状态机判成交的依据是 5m/15m 收盘价是否触及挂单价**，
+       而这根 K 里挂单是**中途才下出去的** —— 下单之前那段价格动作
+       同样被算进了「是否触及」，于是状态机认为成交了，交易所知道没有。
+
+       旧代码只把这个矛盾**记一条日志**就完事：两边永远不一致，
+       每次都重新发现同一个矛盾，于是刷屏。刷屏本身就是故障
+       —— 它把真正的告警淹掉。所以这里把状态交出去，由调用方
+       **用交易所的答案纠正本地状态机**。
+
+    ★ 为什么不能顺手清掉 `filled_ts`：那可能是更早一次**真实**成交留下的
+      锚点（EXIT-1 依赖它）。纠正状态与抹掉成交事实是两件事，只做前者。
+    """
+    q = getattr(ex, "query_order", None)
+    if q is None:
+        return "", 0.0
+    try:
+        od = await q(client_id=pending_client_id(thesis_id))
+    except Exception as e:
+        logger.error("[挂单] %s 查单失败：%s", thesis_id, e)
+        return "", 0.0
+    if od is None:
+        return "", 0.0
+    st = str(getattr(od, "status", "") or "").upper()
+    got = abs(float(getattr(od, "executed_qty", 0.0) or 0.0))
+    return st, got
+
+
+def _is_open_status(status: str) -> bool:
+    """交易所说这张单**还开着、没成交**。
+
+    ★ 只认明确「还在挂」的状态。空串（查不到）不算 —— 查不到不等于没成交，
+      那是「不知道」，不许拿它去改本地状态机。
+    """
+    return str(status or "").upper() in ("NEW", "PENDING", "PENDING_NEW")
+
+
 async def pending_own_filled_qty(ex, thesis_id) -> Optional[float]:
     """问交易所：**我这张单**成交了多少？返回已成交数量，未成交/查不到返回 None。
 
@@ -953,25 +1001,19 @@ async def pending_own_filled_qty(ex, thesis_id) -> Optional[float]:
       记成自己的 —— 后者会让 `_pending_close` 得到一个错误的"归属权"，
       进而把用户的仓卖掉。方向必须选保守的那一边。
     """
-    q = getattr(ex, "query_order", None)
-    if q is None:
+    st, got = await pending_own_order_probe(ex, thesis_id)
+    if not st:
         # 执行器不支持查单 → 无法证明归属。挂单策略在 live 才需要它，
         # paper/测试桩可能没有；此时按「无法证明即不接管」处理。
-        logger.warning("[挂单] %s 执行器不支持 query_order，无法确认成交归属",
-                       thesis_id)
+        if getattr(ex, "query_order", None) is None:
+            logger.warning("[挂单] %s 执行器不支持 query_order，无法确认成交归属",
+                           thesis_id)
         return None
-    try:
-        od = await q(client_id=pending_client_id(thesis_id))
-    except Exception as e:
-        logger.error("[挂单] %s 查单失败：%s", thesis_id, e)
+    if st not in _FILLED_STATES:
+        # ★ 这里不再刷 WARNING（原来每 12 秒一条，实测 23 条）。
+        #   矛盾由调用方用交易所状态纠正，日志在纠正处留一条。
+        logger.debug("[挂单] %s 交易所状态 %r，未成交", thesis_id, st)
         return None
-    if od is None:
-        return None
-    if str(getattr(od, "status", "") or "").upper() not in _FILLED_STATES:
-        logger.warning("[挂单] %s 状态机判定成交，但交易所这张单状态是 %r",
-                       thesis_id, getattr(od, "status", ""))
-        return None
-    got = abs(float(getattr(od, "executed_qty", 0.0) or 0.0))
     return got if got > 0 else None
 
 
@@ -7654,6 +7696,66 @@ class DecisionEngine:
         except Exception:
             return ""
 
+    def _correct_false_fill(self, tid: str, row, ex_status: str) -> None:
+        """把「状态机误判成交」的那条预期改回 ARMED。
+
+        ★★ 2026-12-05 新建。生产实测：状态机把
+          `15m反包K|down|1796430600000|44622.8800` 判成 FILLED，
+          交易所这张单状态是 NEW，`对账` 每 12 秒发现一次同一个矛盾，
+          刷了 23 条 WARNING 然后自停 —— **矛盾没有被解决，只是没人再喊**。
+
+        ★ 只改 `state`，**不动 `filled_ts`**：
+          那可能是更早一次真实成交留下的锚点（EXIT-1 依赖它）。
+          纠正「现在是不是成交了」与抹掉「曾经成交过」是两件事。
+
+        ★ 只认交易所明确说「还在挂」（NEW/PENDING）才改；
+          查不到（空状态）不改 —— 不知道不等于没成交。
+
+        ★ 只改**没有成交记录**（`filled_ts=0`）的那些行。有成交记录时的
+          状态机/交易所差异归 `_phantom_outcome` 管，那条路刻意选择「不动」，
+          因为它担心把真实成交写成不可逆的 CANCELLED。这里做的是另一件事：
+          只把**信念**从 FILLED 改回 ARMED，不终结这一行，不写任何成交事实，
+          所以不会造成那种不可逆损伤。
+
+        ★ 为什么不会来回抖：状态机判成交只在 `armed_at_sub_ts` **之后**的子根上
+          做（`thesis.py` 用时间戳锚点，已判过的子根不会重判），所以改回 ARMED
+          之后它会正常等下一根真成交，不会在同一根上再判一次。
+
+        ★ 落一条风险事件 + 一条推送（节流 1 小时）：
+          状态机误判成交是**危险**的（会凭空给一个不存在的仓位挂保护单），
+          必须留痕，不能只是悄悄改回去。
+        """
+        try:
+            row = dict(row)
+            row["state"] = "ARMED"
+            row["fill_bar_ts"] = 0
+            row["updated_ts"] = int(time.time() * 1000)
+            row["note"] = ("%s | 2026-12-05 对账纠正：状态机误判成交，"
+                           "交易所状态 %s" % (row.get("note") or "",
+                                             ex_status))[:500]
+            self.pending.upsert_thesis(row)
+        except Exception as e:
+            logger.error("[对账] 纠正 %s 误判成交失败：%s", tid, e, exc_info=True)
+            return
+        logger.warning(
+            "[对账] %s 状态机误判成交（交易所状态 %r）→ 已改回 ARMED。"
+            "原因：状态机用整根 K 判是否触及挂单价，而挂单是这根 K 中途下的",
+            tid, ex_status)
+        try:
+            self.db.log_risk("pending_false_fill_corrected",
+                             "%s: 状态机判定成交，交易所 %s" % (tid, ex_status))
+        except Exception:
+            pass
+        try:
+            self._push("【纠正误判成交】%s" % tid,
+                       "状态机判定成交，但交易所这张单还是 %s。\n"
+                       "已把本地状态改回 ARMED（未成交）。\n"
+                       "原因：状态机用整根 K 判断是否触及挂单价，"
+                       "而挂单是这根 K 中途才下的。" % ex_status,
+                       key="pending_false_fill", min_gap_s=3600)
+        except Exception:
+            pass
+
     async def _attribute_own_fills(self) -> int:
         """把「我方挂单已成交但还没落账」的量落成策略仓，返回落账条数。
 
@@ -7703,6 +7805,34 @@ class DecisionEngine:
                 logger.warning("[对账] 查 %s 的成交失败（跳过）：%s", tid, e)
                 continue
             if not q or q <= 0:
+                # ★★ 2026-12-05 纠正本地状态机。
+                #   状态机说 FILLED、交易所说这张单还挂在那里（NEW）——
+                #   两边不一致时必须服从交易所，否则每一轮都会重新发现
+                #   同一个矛盾（实测刷了 23 条告警然后自停，因为状态机
+                #   后来自己走到别的状态去了，矛盾并没有被解决）。
+                #
+                #   根因：状态机用整根 K 的价格判「是否触及挂单价」，
+                #   而这根 K 里挂单是中途才下的 —— 下单之前的价格动作
+                #   也被算进去了。
+                #
+                #   ★ 为什么这里要多问一次交易所：`pending_own_filled_qty`
+                #     对「没成交」和「查不到」都返回 None，两者必须区分 ——
+                #     查不到不等于没成交，拿它去改状态机就是拿未知当事实。
+                #     只有拿到明确的状态才继续。这一次多问只发生在
+                #     「本来就要报警」的路径上，不是热路径。
+                try:
+                    _st, _q2 = await pending_own_order_probe(self.ex, tid)
+                except Exception:              # noqa: BLE001
+                    _st, _q2 = "", 0.0
+                if _q2 > 0:
+                    # 两次答案不一致，以「有成交量」为准，交给下一轮落账。
+                    continue
+                if str(row.get("state") or "") == "FILLED" and _is_open_status(_st):
+                    # ★ 只在**没有任何成交记录**时才纠正（filled_ts=0）。
+                    #   有 filled_ts 说明这单真成交过，那时「状态机 vs 交易所」
+                    #   的差异要去 `_phantom_outcome` 那条路走，不在这里改。
+                    if not int(row.get("filled_ts") or 0):
+                        self._correct_false_fill(tid, row, _st)
                 continue
             logger.warning(
                 "[对账] %s 我方单已成交 %.6f 但本地账里没有 → 先按策略仓落账", tid, q)

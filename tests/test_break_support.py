@@ -404,3 +404,70 @@ def test_容差是振幅的比例不是价格比例():
     ts = int(bars[65].ts)
     p = [x for x in plans if int(x.bar_ts) == ts][0]
     assert p.evidence["retr_abs"] == pytest.approx(1953.5 * 0.10, abs=0.01)
+
+
+# ---------------------------------------------------------------- 成交价（前视）
+
+#: 做空的干净夹具：最高 99 < 挂单价 100，所以后续根不会自己成交。
+_FLAT_SHORT = [(100.0, 99.0, 98.0, 98.5)]
+_FLAT_LONG = [(100.0, 102.0, 101.0, 101.5)]
+
+
+def _plan(bar_ts, level, direction, rng=10.0, tol=0.5, wait=3):
+    class _P(object):
+        pass
+    p = _P()
+    p.bar_ts = int(bar_ts)
+    p.order_price = float(level)
+    p.direction = direction
+    p.evidence = {"breakout_range": float(rng), "tol": float(tol),
+                  "wait_bars": int(wait)}
+    return p
+
+
+def test_容差成交必须用真实可得的价格而不是挂单价():
+    """★★ 这是我自己制造过的一次前视 bug，必须钉死。
+
+    做空挂卖单在 100，下一根最高只到 96（容差带 5 → 允许成交）。
+    能拿到的最好价格是 **96**，不许记账成 100。记成 100 等于在跌势里凭空
+    卖在更高位 —— 实际跑出过 87.2% 胜率 / 毛 +2.49R / t=+11.47。
+    """
+    bars = _mk(_FLAT_SHORT * 6)
+    bars[3] = _B(bars[3].ts, 99.0, 96.0, 95.0, 95.5)      # 最高只到 96
+    got = B.fill_at(_plan(bars[2].ts, 100.0, B.DOWN), bars)
+    assert got is not None
+    idx, price = got
+    assert idx == 3
+    assert price == pytest.approx(96.0), (
+        "容差成交价必须是当根最高价 96，不许是挂单价 100（前视）")
+
+
+def test_真到过挂单价时按挂单价成交():
+    bars = _mk(_FLAT_SHORT * 6)
+    bars[3] = _B(bars[3].ts, 100.0, 100.5, 99.0, 99.5)    # 冲到 100.5 > 100
+    got = B.fill_at(_plan(bars[2].ts, 100.0, B.DOWN), bars)
+    assert got is not None and got[1] == pytest.approx(100.0)
+
+
+def test_做多容差成交价必须用当根最低价():
+    bars = _mk(_FLAT_LONG * 6)
+    bars[3] = _B(bars[3].ts, 100.0, 101.0, 104.0, 104.5)  # 回踩只到 104
+    got = B.fill_at(_plan(bars[2].ts, 100.0, B.UP), bars)
+    assert got is not None
+    assert got[0] == 3 and got[1] == pytest.approx(104.0)
+
+
+def test_容差为0时没到挂单价就不成交():
+    bars = _mk(_FLAT_SHORT * 6)
+    bars[3] = _B(bars[3].ts, 99.0, 99.9, 95.0, 95.5)      # 差 0.1 没到
+    assert B.fill_at(_plan(bars[2].ts, 100.0, B.DOWN, tol=0.0),
+                     bars) is None
+
+
+def test_成交价与是否成交是两个不同的问题():
+    """fill_check 只答「成没成」，fill_at 才答「什么价」。"""
+    bars = _mk(_FLAT_SHORT * 6)
+    bars[3] = _B(bars[3].ts, 99.0, 96.0, 95.0, 95.5)
+    p = _plan(bars[2].ts, 100.0, B.DOWN)
+    assert B.fill_check(p, bars) == 3
+    assert B.fill_at(p, bars)[1] == pytest.approx(96.0)

@@ -328,11 +328,21 @@ def detect(bars: Sequence[Any],
     return out
 
 
-def fill_check(plan: Any, bars: Sequence[Any], params=None) -> Optional[int]:
-    """限价单是否在 ``wait`` 根内被触及。返回成交根下标，否则 None。
+def fill_at(plan: Any, bars: Sequence[Any], params=None):
+    """限价单是否在 ``wait`` 根内成交。返回 ``(成交根下标, 成交价)`` 或 ``None``。
 
-    ★ 容差用突破 K 振幅的 ``tol`` 倍，不是价格的百分比 —— 因为「差多少算到」
-      是相对这根 K 的波动说的，振幅小的 K 不该同样宽容。
+    ★★ 成交价必须取**真实可得的价**，不许直接返回挂单价。
+
+       容差 ``tol`` 的含义是「差一点也算到」—— 那就等于**接受一个更差的价**。
+       做空挂卖单在 ``level``：价格冲上 ``level`` 才会按 ``level`` 成交；
+       若只冲到 ``level - band``，你能拿到的最好价格就是那根 K 的**最高价**，
+       而不是 ``level``。
+
+       我第一版两者都返回 ``level``。后果极其严重：``retr=0.85, tol=0.40``
+       时挂单价在突破 K 的 85% 位置、容差覆盖到 45% 位置，于是「成交」记在
+       从未触及的高价上，止损又在突破 K 高点（只有 0.15×振幅），
+       结果 87.2% 胜率、毛 +2.49R、t=+11.47 —— **好到不真实就是有 bug**。
+       这是纯粹的前视：在跌势里假装在高位卖出。修正后容差只会让成交价变差。
     """
     p = params or BreakSupportParams()
     ts_list = [_ts(b) for b in bars]
@@ -344,9 +354,22 @@ def fill_check(plan: Any, bars: Sequence[Any], params=None) -> Optional[int]:
     band = rng * float(ev.get("tol", p.tol))
     level = float(plan.order_price)
     short = str(plan.direction).lower() == DOWN
-    for j in range(i + 1, min(len(bars), i + 1 + p.wait)):
-        if short and _h(bars[j]) >= level - band:
-            return j
-        if (not short) and _l(bars[j]) <= level + band:
-            return j
+    wait = int(ev.get("wait_bars", p.wait))
+    for j in range(i + 1, min(len(bars), i + 1 + wait)):
+        if short:
+            if _h(bars[j]) >= level:
+                return j, level                  # 真到过挂单价
+            if _h(bars[j]) >= level - band:
+                return j, _h(bars[j])            # 容差内：按当根最高价成交
+        else:
+            if _l(bars[j]) <= level:
+                return j, level
+            if _l(bars[j]) <= level + band:
+                return j, _l(bars[j])            # 容差内：按当根最低价成交
     return None
+
+
+def fill_check(plan: Any, bars: Sequence[Any], params=None) -> Optional[int]:
+    """只看「有没有成交」，返回成交根下标。成交价请用 :func:`fill_at`。"""
+    got = fill_at(plan, bars, params)
+    return None if got is None else got[0]

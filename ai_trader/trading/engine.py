@@ -4028,6 +4028,14 @@ class DecisionEngine:
         except Exception as e:                           # noqa: BLE001
             logger.error("[止盈单] 维护失败（下一 tick 重试）：%s", e)
 
+        # ★★ 无仓清扫：**独立**于上面两条维护链路。
+        #   上面两条都以「有本策略仓」为前提；而这里要处理的恰恰是
+        #   「仓没了、单还在」。2026-12-06 用户报告的事故正是这个空档。
+        try:
+            await self._sweep_orphan_exit_orders()
+        except Exception as e:                           # noqa: BLE001
+            logger.error("[清场] 清扫残留出场单失败（下一 tick 重试）：%s", e)
+
         if self._is_adopted():
             # ★★ 2026-11-25（用户裁决）保护单必须在**接管那一刻**就存在，
             #    不能等「接管之后第一根已收盘 15m」。
@@ -11257,6 +11265,134 @@ class DecisionEngine:
         got = float(getattr(order, "executed_qty", 0.0) or 0.0)
         return await self._book_system_target_fill(cid, px, got, why)
 
+    async def _sweep_orphan_exit_orders(self) -> None:
+        """无策略仓时，把交易所上**残留的出场单**全部撤掉（不看内存记录）。
+
+        ★★ 2026-12-06 生产事故（用户报告）：止损已经把仓位平掉，挂在目标价上
+           的那张 reduceOnly 限价止盈单**没有被撤**。仓位一旦归零，这张单就
+           不再是"止盈"，只剩两种结局：
+             · 币安把它 EXPIRED / -2022 掉（这次恰好是这个）；
+             · 或者它躺在那里，等价格回来成交 —— 那时它守护的仓位早已不存在，
+               成交就是**开出一个新的反向仓**。
+           用户的原话：「本来目的是止盈，现在变成开空」。
+
+        ★ 为什么必须有这个函数，而不是靠 _maintain_system_target 里那句
+           if not pos: 撤单 —— 那句话的前提是 st.get("oid") or st.get("cid")，
+           **内存里得记着**。而重启之后内存是空的。于是「重启 + 已平仓」
+           这个组合下，交易所上的残留出场单**永远不会被撤**，只能等币安自己收掉。
+           我们 12-05 14:33 恰好重启过一次，正好踩在这个组合上。
+
+        ★ 为什么不看 self.pos 就返回：那正是要清扫的场景。
+
+        归属判定走 provenance.classify（唯一权威载体，见
+        tests/test_account_single_source.py），不自己写 startswith。
+        """
+        if str(getattr(self.ex, "name", "") or "") != "live":
+            return
+        if self.pos:
+            return                               # 有仓时由各自的维护链路处理
+        fn = getattr(self.ex, "open_orders", None)
+        if fn is None:
+            return
+        try:
+            rows = await fn()
+        except Exception as e:                   # noqa: BLE001
+            logger.warning("[清场] 拉未成交单失败（下一 tick 重试）：%s", e)
+            return
+        from ..account import provenance as _prov
+        killed = 0
+        for o in rows or []:
+            cid = str(getattr(o, "client_id", "") or "")
+            oid = str(getattr(o, "order_id", "") or "")
+            if not cid and not oid:
+                continue
+            # 只清**出场类**前缀。开仓单（AI-pend-）不归这里管 ——
+            # 那是"还没有仓的时候挂的入场单"，撤了会改变策略意图。
+            # ★ 归属判定一律走 provenance.classify（唯一权威载体）。
+            #   这里不许自己写 startswith —— 项目有条硬性测试钉的就是这件事
+            #   （tests/test_account_single_source.py），它同样禁止
+            #   「用非字面量参数判断归属」，所以前缀写字面量。
+            if (_prov.classify(cid, set(), prefix="AI-TPT-") != _prov.SYSTEM
+                    and _prov.classify(cid, set(), prefix="AI-SLP-") != _prov.SYSTEM):
+                continue                         # 不是出场单，或不是我们的单
+            # ★ 优先用三态接口 cancel_order_report：它能分辨「撤掉了」和
+            #   「其实已经成交了」。清场时这一点尤其重要 —— 若那张单在
+            #   "无仓"的判定之后、撤单之前成交了，我们刚刚开出了一个真实仓位，
+            #   必须立刻对账，而不是当成"撤单成功、什么都没发生"。
+            try:
+                rep = None
+                fn_rep = getattr(self.ex, "cancel_order_report", None)
+                fn = getattr(self.ex, "cancel_order", None)
+                if fn_rep is not None:
+                    rep = await fn_rep(order_id=oid, client_id=cid)
+                elif fn is not None:
+                    await fn(order_id=oid, client_id=cid)
+                else:
+                    continue
+                # ★ 按 state 分流，不是看 ok / filled：CancelReport 的契约是
+                #   「state == FILLED 表示仓位已经变了」（见 exchange/base.py）。
+                if rep is not None and str(getattr(rep, "state", "")) == "FILLED":
+                    logger.critical(
+                        "[清场] ★ 残留出场单 %s 在撤单时发现**已成交**"
+                        "（量=%s 均价=%s）—— 仓位已变动，立刻对账", oid or cid,
+                        getattr(rep, "filled_qty", 0.0),
+                        getattr(rep, "avg_price", 0.0))
+                    try:
+                        self.db.log_risk(
+                            "orphan_exit_filled_on_cancel",
+                            "oid=%s 无仓状态下成交通=%s 均价=%s"
+                            % (oid or cid, getattr(rep, "filled_qty", 0.0),
+                               getattr(rep, "avg_price", 0.0)))
+                    except Exception:            # noqa: BLE001
+                        pass
+                    self._force_reconcile_now = True
+                    killed += 1
+                    continue
+            except Exception as e:               # noqa: BLE001
+                logger.warning("[清场] 撤残留出场单失败 %s：%s", oid or cid, e)
+                continue
+            killed += 1
+            logger.warning("[清场] ★ 已撤掉无仓状态下的残留出场单 %s（%s %s %s）",
+                           oid or cid, cid, getattr(o, "side", ""),
+                           getattr(o, "qty", ""))
+        if killed:
+            self._system_target = {}
+            try:
+                self.db.log_risk(
+                    "orphan_exit_orders_cancelled",
+                    "无策略仓，撤掉 %d 张残留出场单（防止成交后变成开仓）" % killed)
+            except Exception:                    # noqa: BLE001
+                pass
+            self._push(
+                "★ 已撤 %d 张残留出场单" % killed,
+                "当时**没有仓位**，这些单若成交会直接开出一个反向仓。\n"
+                "已全部撤掉。若反复出现，说明平仓与撤单之间有窗口没接上。",
+                key="orphan_exit_swept", min_gap_s=300)
+
+    async def _verify_reduce_only(self, oid: str) -> bool:
+        """回读交易所，确认这张单真的是 reduceOnly。
+
+        ★ 为什么值得多打一次接口（2026-12-06 用户报告的事故）：
+          "止盈"与"开仓"的区别，在交易所侧**只由 reduceOnly 这一位决定**。
+          这张单挂在目标价上，可能躺几十分钟；期间仓位随时可能被别的东西
+          平掉（止损、对账、人工）。那一刻它就从"止盈单"变成"开仓单"。
+          少验一次，等于把"仓位会不会被意外翻向"压在参数传递不出错上。
+
+        ★ 查不到时返回 True（不阻断）：查询失败是**网络问题**，不是
+          "这张单不安全"。把它当不安全会导致剧烈行情下退化成 taker，
+          而那正是 T153 想避免的。真正的安全网是 _sweep_orphan_exit_orders。
+        """
+        if not oid:
+            return False
+        try:
+            order = await self._query_system_target_order(oid=oid)
+        except Exception as e:                           # noqa: BLE001
+            logger.debug("[止盈单] 回读 reduceOnly 失败（按通过处理）：%s", e)
+            return True
+        if order is None:
+            return True
+        return bool(getattr(order, "reduce_only", False))
+
     async def _cancel_system_target_order(self, why: str = "") -> None:
         """撤掉那张限价止盈单。不抛（reduceOnly 单开不出反向仓）。
 
@@ -11348,8 +11484,15 @@ class DecisionEngine:
         pos = self.pos
         st = self._system_target_state()
         if not pos:
+            # ★★ 2026-12-06：这里原来是
+            #      if st.get("oid") or st.get("cid"): 撤单
+            #   —— 内存里没记录（重启后）就**什么也不做**，交易所上的残留
+            #   止盈单于是永远留着。仓位归零之后它不再守护任何东西，
+            #   成交就是开出一个反向仓。现在改成：无仓就**扫交易所**清干净，
+            #   不看内存。内存里那张单无论如何也要清掉记录。
             if st.get("oid") or st.get("cid"):
                 await self._cancel_system_target_order("已无策略仓")
+            await self._sweep_orphan_exit_orders()
             return
 
         target = float(pos.get("target") or 0.0)
@@ -11474,6 +11617,40 @@ class DecisionEngine:
 
         self._system_target = {"oid": oid, "cid": cid,
                                "px": target_q, "qty": qty}
+        # ★★ 挂上之后**必须回读一遍 reduceOnly**（2026-12-06 事故）。
+        #   出场的名义是"减仓"，但只要 reduceOnly 这一位没落到交易所上，
+        #   它就只是一张普通的限价单 —— 仓位一归零，成交即开新仓。
+        #   交易所回报里本来就带这个字段（PendingOrder.reduce_only），
+        #   不验等于把"是不是防守单"交给运气。
+        ro_ok = await self._verify_reduce_only(oid)
+        if not ro_ok:
+            logger.critical("[止盈单] ★ 交易所回报的 reduceOnly 不是 true，"
+                            "立刻撤单 %s（%s）", oid, cid)
+            try:
+                self.db.log_risk(
+                    "target_order_not_reduce_only",
+                    "oid=%s cid=%s 交易所回报 reduceOnly != true，已撤单" % (oid, cid))
+            except Exception:                            # noqa: BLE001
+                pass
+            # 撤单走三态接口：若它在"挂上"和"验 reduceOnly"之间就成交了，
+            # 那是**已经发生的事实**，必须交给对账，不能当成没发生。
+            try:
+                rep = None
+                fn_rep = getattr(self.ex, "cancel_order_report", None)
+                if fn_rep is not None:
+                    rep = await fn_rep(order_id=oid, client_id=cid)
+                elif getattr(self.ex, "cancel_order", None) is not None:
+                    await self.ex.cancel_order(order_id=oid, client_id=cid)
+                if rep is not None and getattr(rep, "filled", False):
+                    self._force_reconcile_now = True
+            except Exception:                            # noqa: BLE001
+                pass
+            self._system_target = {}
+            self._push("⚠ 限价止盈单不是 reduceOnly，已撤",
+                       "这张单若留在交易所上，仓位平掉之后成交就会开出一个反向仓。\n"
+                       "已撤单并退回本地市价止盈。请查执行器的 reduceOnly 参数。",
+                       key="target_not_reduce_only", min_gap_s=600)
+            return
         logger.warning("[止盈单] 交易所侧限价止盈单已挂 %s %s %.6f @ %.2f（%s）",
                        oid, close_side, qty, target_q, cid)
         try:

@@ -43,7 +43,9 @@ class _Order(object):
     """交易所回报的单子形状（与 exchange/base.PendingOrder 字段对齐）。"""
 
     def __init__(self, oid="888", status="NEW", price=0.0, qty=0.0,
-                 avg=0.0, executed=None, cid="", side="SELL", otype="LIMIT"):
+                 avg=0.0, executed=None, cid="", side="SELL", otype="LIMIT",
+                 reduce_only=True):
+        self.reduce_only = reduce_only
         self.order_id = oid
         self.status = status
         self.price = price
@@ -71,7 +73,8 @@ class _Ex(object):
         if self._place_err:
             return None, self._place_err
         o = _Order(price=kw.get("price") or 0.0, qty=qty,
-                   cid=kw.get("client_id") or "", side=side)
+                   cid=kw.get("client_id") or "", side=side,
+                   reduce_only=bool(kw.get("reduce_only", False)))
         # 交易所的挂单簿：挂上去就查得到（幂等/认回靠的就是这一步）
         self._existing = o
         return o, ""
@@ -144,6 +147,7 @@ class _DB(object):
 
 _BIND = ("_system_target_state", "_maintain_system_target", "_is_pending",
          "_query_system_target_order", "_find_system_target_on_exchange",
+         "_verify_reduce_only", "_sweep_orphan_exit_orders",
          "_book_system_target_fill",
          "_reap_system_target_fill", "_cancel_system_target_order",
          "_est_target_fee", "_book_pending_exit", "_settle_close",
@@ -549,3 +553,178 @@ def test_maker_share_is_none_when_there_is_no_sample():
     assert r["maker_share"] is None
     assert r["maker"] == 0 and r["taker"] == 0
 
+
+# ================================================= 10. 残留出场单清场（2026-12-06）
+
+class _ExOrphan(_Ex):
+    """挂单簿里躺着几张**上一笔仓留下的**出场单。"""
+
+    def __init__(self, orders=None, **kw):
+        super().__init__(**kw)
+        self._open = list(orders or [])
+
+    async def open_orders(self, symbol=None):
+        return list(self._open)
+
+    async def cancel_order(self, order_id="", client_id=""):
+        self.cancelled.append((order_id, client_id))
+        self._open = [o for o in self._open
+                      if not (str(getattr(o, "order_id", "")) == order_id
+                              or (client_id
+                                  and str(getattr(o, "client_id", "")) == client_id))]
+        return True
+
+
+def test_无仓时残留的止盈单必须被撤掉():
+    """★★ 2026-12-06 生产事故回归（用户报告）。
+
+    止损把仓位平掉之后，挂在目标价上的 reduceOnly 限价止盈单没有被撤。
+    仓位归零，这张单就不再是止盈 —— 成交就是开出一个反向仓。
+    用户原话：「本来目的是止盈，现在变成开空」。
+    """
+    orphan = _Order(oid="501", status="NEW", price=120.0, qty=0.052,
+                    cid="AI-TPT-1796449815341", side="BUY")
+    st = _st(pos=None, ex=_ExOrphan([orphan]))
+    _run(E.DecisionEngine._sweep_orphan_exit_orders(st))
+    assert len(st.ex.cancelled) == 1, "残留止盈单没被撤：%r" % (st.ex.cancelled,)
+    assert st.ex.cancelled[0][1] == "AI-TPT-1796449815341"
+    assert "orphan_exit_orders_cancelled" in st.db.risk_kinds()
+
+
+def test_无仓时残留的地板单也必须被撤掉():
+    orphan = _Order(oid="502", status="NEW", price=0.0, qty=0.052,
+                    cid="AI-SLP-1796449815341", side="BUY", otype="STOP_MARKET")
+    st = _st(pos=None, ex=_ExOrphan([orphan]))
+    _run(E.DecisionEngine._sweep_orphan_exit_orders(st))
+    assert len(st.ex.cancelled) == 1
+
+
+def test_清场不许碰开仓单():
+    """AI-pend-（入场单）不归清场管：撤了会改变策略意图。"""
+    entry = _Order(oid="503", status="NEW", price=100.0, qty=0.026,
+                   cid="AI-pend-6c5d9a5f6f5aaf1c", side="SELL")
+    st = _st(pos=None, ex=_ExOrphan([entry]))
+    _run(E.DecisionEngine._sweep_orphan_exit_orders(st))
+    assert st.ex.cancelled == [], "开仓单被误撤：%r" % (st.ex.cancelled,)
+
+
+def test_清场不许碰别人的单():
+    """人工单（aos_ / stToAg_）与交易所原生单，一张都不许动。"""
+    others = [
+        _Order(oid="601", cid="aos_coin_Xk0HhRh14AFawBgrjJA2", status="NEW"),
+        _Order(oid="602", cid="stToAg_OTO_668721473_2", status="NEW"),
+        _Order(oid="603", cid="", status="NEW"),
+    ]
+    st = _st(pos=None, ex=_ExOrphan(others))
+    _run(E.DecisionEngine._sweep_orphan_exit_orders(st))
+    assert st.ex.cancelled == [], "碰了不该碰的单：%r" % (st.ex.cancelled,)
+
+
+def test_有仓时清场什么都不做():
+    """有仓时残留单由各自的维护链路处理，清场不许插手。"""
+    orphan = _Order(oid="504", cid="AI-TPT-1796449815341", status="NEW")
+    st = _st(pos=_pos(), ex=_ExOrphan([orphan]))
+    _run(E.DecisionEngine._sweep_orphan_exit_orders(st))
+    assert st.ex.cancelled == []
+
+
+def test_无仓且内存为空时仍然要清场():
+    """★★ 这是事故的真正入口。
+
+    原实现：_maintain_system_target 里 if not pos: 只有在
+    st.get("oid") or st.get("cid") 成立时才撤单 —— 重启后内存是空的，
+    于是「重启 + 已平仓」这个组合下，残留单永远不会被撤。
+    """
+    orphan = _Order(oid="505", cid="AI-TPT-1796449815341", status="NEW")
+    st = _st(pos=None, ex=_ExOrphan([orphan]))
+    st._system_target = {}                   # 重启后内存为空
+    _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    assert len(st.ex.cancelled) == 1, "内存为空时残留单被漏掉了：%r" % (
+        st.ex.cancelled,)
+
+
+def test_挂单后reduceOnly不是true必须立刻撤掉():
+    """★ 出场的名义是"减仓"，但只有 reduceOnly 这一位落到交易所才算数。
+
+    替身让交易所回报 reduceOnly=False（模拟参数没生效），
+    引擎必须立刻撤单并推一条告警 —— 否则这张单成交就是开仓。
+    """
+    class _ExNoRO(_Ex):
+        async def place_order(self, side, qty, **kw):
+            o, err = await super().place_order(side, qty, **kw)
+            o.reduce_only = False
+            return o, err
+
+    st = _st(pos=_pos(), ex=_ExNoRO())
+    _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    assert len(st.ex.placed) == 1
+    assert len(st.ex.cancelled) == 1, "reduceOnly 为假却没撤单：%r" % (
+        st.ex.cancelled,)
+    assert "target_order_not_reduce_only" in st.db.risk_kinds()
+    assert st._system_target == {}, "撤单后还留着本地记录：%r" % (st._system_target,)
+
+
+def test_retry_after_reduce_only_failure_does_not_leave_orphan():
+    """reduceOnly 校验失败撤单之后，下一 tick 不许被判成"已对齐"。"""
+    class _ExNoRO(_Ex):
+        async def place_order(self, side, qty, **kw):
+            o, err = await super().place_order(side, qty, **kw)
+            o.reduce_only = False
+            return o, err
+
+    st = _st(pos=_pos(), ex=_ExNoRO())
+    _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    # 每个 tick 都会重新挂一次并再撤一次 —— 但我们要求**不许**出现
+    # 「以为挂着、其实没有」的静默状态：撤单后记录必须清空。
+    assert st._system_target == {}
+
+def test_无仓且交易所上已经没有那张单时_内存记录也必须清掉():
+    """★ 只有内存记录、交易所上其实没单 —— 记录也必须清。
+
+    这条用来钉住「清内存」那一步：清扫函数在交易所找不到东西时什么都不会做，
+    于是「记录」是唯一需要单独清掉的东西。留着它，下一轮就会按旧 oid
+    收敛到一张不存在的单，把真实仓位误判成"止盈单还挂着"。
+    """
+    st = _st(pos=None, ex=_ExOrphan([]))          # 交易所：一张都没有
+    st._system_target = {"oid": "709", "cid": "AI-TPT-1796449815341",
+                         "px": 120.0, "qty": 0.026}
+    _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    assert st._system_target == {}, "内存记录没清：%r" % (st._system_target,)
+
+
+def test_无仓时内存里的止盈单记录必须清掉():
+    """★ 无仓 + 内存里还记着那张单：记录必须清、单必须撤。
+
+    只清记录不撤单 → 交易所上的残留出场单成交即开反向仓；
+    只撤单不清记录 → 下一轮又按旧 oid 收敛，同样留着风险。
+    """
+    orphan = _Order(oid="701", cid="AI-TPT-1796449815341", status="NEW")
+    st = _st(pos=None, ex=_ExOrphan([orphan]))
+    st._system_target = {"oid": "701", "cid": "AI-TPT-1796449815341",
+                         "px": 120.0, "qty": 0.026}
+    _run(E.DecisionEngine._maintain_system_target(st, 110.0))
+    assert st._system_target == {}, "记录没清：%r" % (st._system_target,)
+    assert st.ex.cancelled, "残留单没撤：%r" % (st.ex.cancelled,)
+
+
+def test_清场撤单时发现已成交必须立刻对账():
+    """★★ 最危险的窗口：判定「无仓」之后、撤单之前，那张单成交了。
+
+    这时已经不是"残留单"，而是一笔**真实的新开仓位**。
+    当成撤单成功就静默了 —— 账本不知道、守卫不知道、手机也不知道。
+    """
+    from ai_trader.exchange.base import CancelReport
+
+    class _ExFilled(_ExOrphan):
+        async def cancel_order_report(self, order_id="", client_id=""):
+            self.cancelled.append((order_id, client_id))
+            return CancelReport(state="FILLED", filled_qty=0.052,
+                                avg_price=44138.30)
+
+    orphan = _Order(oid="702", cid="AI-TPT-1796449815341", status="NEW")
+    st = _st(pos=None, ex=_ExFilled([orphan]))
+    _run(E.DecisionEngine._sweep_orphan_exit_orders(st))
+    assert getattr(st, "_force_reconcile_now", False) is True, \
+        "撤单发现已成交却没人去对账 —— 仓位凭空出现"
+    assert "orphan_exit_filled_on_cancel" in st.db.risk_kinds()

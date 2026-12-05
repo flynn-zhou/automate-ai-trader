@@ -208,3 +208,85 @@ async def test_撤了人工单必须推送():
     assert "aos_user_a" in pushes[0][1]
     # 撤销不该被节流：节流会让「撤了三张只报一张」变成新的静默。
     assert pushes[0][2].get("min_gap_s") == 0
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-05：「不差钱」判据放错了路径
+# ---------------------------------------------------------------------------
+#
+# 判据 1 的触发条件是 short = need − avail <= 0，而**保证金路径只在
+# avail < need 时才会调用 judge()** —— 所以 short 恒大于 0，判据 1 在那条
+# 路径上永远不可达。它唯一能走到的地方是降杠杆路径，而那里它答的是个
+# 无关的问题：
+#
+#   判据 1 问「这笔新单缺不缺钱」→ 可用 137.27U ≥ 需要 41.30U → 不缺；
+#   但挡住降杠杆的是**交易所拒绝在挂单占用保证金时下调杠杆**
+#   （live.py 的 skipped_orders），跟新单缺不缺钱没关系。
+#
+# 后果（生产实测 12-05 08:45:07 / 09:00:11，计划
+# 15m反包K|down|1796430600000|44622.8800）：系统说「不差钱：没有理由撤
+# 人工单」，紧接着把这笔真实交易丢掉（「挂单未成功 → 丢弃本批剩…」
+# 「本根未成功挂出 → 状态退…」）。
+#
+# 正确口径是用户 2026-11-28 的裁决：
+#   「没有持仓时，以系统优先，合约金额和杠杆不对的时候，可以撤掉之前的
+#     限价挂单，调整杠杆到系统要求的杠杆倍数，再下单」
+# 即：空仓时降杠杆是已授权动作，判据 1 不该拦。
+
+#: 12-05 那笔单的真实数字（不差钱：可用 137.27 ≥ 需要 41.30）。
+_LEV_REAL = dict(
+    thesis_id="15m反包K|down|1796430600000|44622.8800",
+    purpose="降杠杆到 21.0 倍（为挂单腾起始保证金）",
+    need_margin=41.30,
+    avail_margin=137.27,
+    risk_u=5.0,
+    risk_cap_u=8.0,
+)
+
+
+def test_降杠杆路径不许拿不差钱当借口_用12_05真实数字():
+    """★★ 这条红过：修之前 granted=False，于是真实交易被丢弃。"""
+    w = judge(path="leverage", **_LEV_REAL)
+    assert w.granted, (
+        "空仓降杠杆是用户 2026-11-28 授权过的动作，"
+        "「不差钱」拦在这里等于白丢一笔交易：%s" % w.deny_reason)
+    assert w.deny_reason == ""
+
+
+def test_同一组数字在保证金路径上仍然是不撤():
+    """两条路径的差异必须是**有意的**，不是把判据 1 整个删掉。"""
+    w = judge(**_LEV_REAL)
+    assert not w.granted
+    assert "不差钱" in w.deny_reason
+
+
+def test_降杠杆路径仍受风险未知红线约束():
+    """★ 摘掉判据 1 不许把红线一起摘掉，否则就是给自己开后门。"""
+    w = judge(path="leverage", **dict(_LEV_REAL, risk_u=0.0,
+                                       risk_cap_u=0.0))
+    assert not w.granted
+    assert "未知不等于安全" in w.deny_reason
+
+
+def test_降杠杆路径仍受风险超标红线约束():
+    w = judge(path="leverage", **dict(_LEV_REAL, risk_u=19.3,
+                                       risk_cap_u=8.0))
+    assert not w.granted
+    assert "该拦的是这笔单" in w.deny_reason
+
+
+def test_默认路径必须是保证金路径():
+    """默认值保守：调用方忘了传 path 时，判据 1 仍然生效。"""
+    import inspect
+    sig = inspect.signature(judge)
+    assert sig.parameters["path"].default == "margin"
+
+
+def test_未知的_path_值按保证金路径处理():
+    """传错字符串不许意外放开判据 1。"""
+    w = judge(path="", **_LEV_REAL)
+    assert not w.granted
+    assert "不差钱" in w.deny_reason
+    w2 = judge(path="leverage ", **_LEV_REAL)     # 带空格也不算
+    assert not w2.granted
+

@@ -9223,15 +9223,27 @@ class DecisionEngine:
                     avail_margin=float(ctx.get("avail_margin") or 0.0),
                     risk_u=float(ctx.get("risk_actual") or 0.0),
                     risk_cap_u=float(ctx.get("risk_cap") or 0.0),
+                    # ★ 2026-12-05：降杠杆路径必须跳过「不差钱」判据。
+                    #   那条判据问的是「这笔新单缺不缺钱」，而挡住降杠杆的是
+                    #   「交易所拒绝在挂单占用保证金时下调杠杆」。语义错位的
+                    #   后果是：系统说「不差钱」然后**把真实交易丢掉**。
+                    #   用户 2026-11-28 已裁决空仓时降杠杆要撤占位单。
+                    path="leverage",
                 )
                 if status == "skipped_orders":
                     if not _cw_lev.granted:
-                        logger.error("[挂单] %s 不撤人工单降杠杆：%s",
-                                     tid, _cw_lev.deny_reason)
+                        # ★ 后果必须写清楚：不是「不撤单」，是**这笔交易没了**。
+                        #   原来只写「不撤人工单降杠杆」，读日志的人会以为
+                        #   只是留在原杠杆继续跑，实际是整笔丢弃。
+                        logger.error(
+                            "[挂单] %s 杠杆无法降到 %.1f 倍且不许撤人工单"
+                            " → 放弃开仓：%s", tid, lev,
+                            _cw_lev.deny_reason)
                         self.db.log_risk("cancel_warrant_denied",
                                          "%s: %s" % (tid, _cw_lev.deny_reason))
-                        self._push("【不撤单】%s" % _cw_lev.purpose,
-                                   "%s\n%s" % (tid, _cw_lev.deny_reason),
+                        self._push("【放弃开仓】%s" % _cw_lev.purpose,
+                                   "%s\n\n后果：这笔交易被丢弃，不是在原杠杆继续"
+                                   % (tid, _cw_lev.deny_reason),
                                    key="cancel_warrant_denied", min_gap_s=3600)
                         return False, None, _cw_lev.deny_reason
                     n = await self._clear_foreign_orders(tid, warrant=_cw_lev)

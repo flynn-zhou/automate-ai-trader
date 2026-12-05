@@ -52,10 +52,20 @@ MUTATIONS = [
     (
         "凭证_不差钱也撤_多余动作",
         "ai_trader/trading/cancel_warrant.py",
-        "    if short <= 1e-9:\n",
+        '    if path != "leverage" and short <= 1e-9:\n',
         "    if False:\n",
         "「够用就不许动我的单」失效 → 不差钱也照样撤，"
         "而用户的原话正是「不差钱就不撤手工单」",
+        "tests/test_cancel_warrant.py",
+    ),
+    (
+        "凭证_降杠杆不许拿不差钱当借口",
+        "ai_trader/trading/cancel_warrant.py",
+        '    if path != "leverage" and short <= 1e-9:\n',
+        "    if short <= 1e-9:\n",
+        "降杠杆路径又被「不差钱」拦住 → 空仓时无法降杠杆，"
+        "真实交易被丢弃（2026-12-05 08:45 计划 "
+        "15m反包K|down|1796430600000 就是这么没的）",
         "tests/test_cancel_warrant.py",
     ),
     (

@@ -74,7 +74,7 @@ class CancelWarrant:
 
 def judge(thesis_id: str, purpose: str, need_margin: float,
           avail_margin: float, risk_u: float, risk_cap_u: float,
-          ) -> CancelWarrant:
+          path: str = "margin") -> CancelWarrant:
     """判定「这一笔允不允许为了挂单去撤人工单」。
 
     ★ 判据只有三条，顺序即优先级：
@@ -85,6 +85,35 @@ def judge(thesis_id: str, purpose: str, need_margin: float,
     ★ 为什么「不差钱」要单独成一条：`_reclaim_margin` 只在不够时才被调用，
       但降杠杆那条路径（`_clear_foreign_orders`）不检查这个 —— 它一旦
       被触发就是「全清」。两条路径共用这个函数，才能保证同一条纪律。
+
+    ★★ 2026-12-05 修复：**判据 1 只对保证金路径成立，降杠杆路径必须跳过它。**
+
+       证据：判据 1 触发的条件是 `short = need − avail <= 0`，而保证金路径
+       （`engine.py` 约 8909）**只在 `avail < need` 时才会走到这里** ——
+       也就是说 `short` 恒大于 0，判据 1 在那条路径上**永远不可能被触发**。
+       它唯一能被走到的地方就是降杠杆路径，而那里它答的是个无关的问题：
+
+           判据 1 问的是「这笔新单缺不缺钱」，日志实测 可用 137.27U ≥
+           需要 41.30U，答案是「不缺」；
+           但挡住降杠杆的不是新单缺钱，而是**交易所拒绝在挂单占用保证金
+           时下调杠杆**（`live.py` 约 480-508 的 `skipped_orders`）。
+
+       于是产生了一句自相矛盾的话：系统说「不差钱：没有理由撤人工单」，
+       紧接着**把这笔真实交易丢掉**（实测 12-05 08:45:07、09:00:11 各一次，
+       计划 `15m反包K|down|1796430600000|44622.8800`，日志随后
+       「挂单未成功 → 丢弃本批剩…」「本根未成功挂出 → 状态退…」）。
+
+       正确口径来自用户 2026-11-28 的裁决（原话）：
+       「没有持仓时，以系统优先，合约金额和杠杆不对的时候，可以撤掉之前的
+         限价挂单，调整杠杆到系统要求的杠杆倍数，再下单」
+       —— **空仓时降杠杆是已授权的动作**，判据 1 不该拦。
+
+       所以降杠杆路径只保留判据 2、3（风险未知 / 已超标）。红线不动，
+       那句「同一结论两条路径都只能拿它」的纪律也不动 —— 只是把一条
+       **语义错位**的判据从它不该管的路径上摘掉。
+
+    :param path: ``"margin"``（差钱就撤）或 ``"leverage"``（降杠杆腾保证金）。
+        ``"leverage"`` 时跳过判据 1。
     """
     try:
         need = float(need_margin or 0.0)
@@ -99,7 +128,7 @@ def judge(thesis_id: str, purpose: str, need_margin: float,
                 need_margin=need, avail_margin=avail,
                 shortfall=short, risk_u=r, risk_cap_u=cap)
 
-    if short <= 1e-9:
+    if path != "leverage" and short <= 1e-9:
         return CancelWarrant(
             granted=False,
             deny_reason=("不差钱：可用 %.2fU ≥ 需要 %.2fU，没有理由撤人工单"

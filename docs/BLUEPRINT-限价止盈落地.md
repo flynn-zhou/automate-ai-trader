@@ -124,3 +124,38 @@ order, err = await place_fn(
 | 全库 pytest | **4109 passed / 2 skipped**（基线 4091 + 新增 17 条 + 其他） |
 | 口径闸 `tools/diag_caliber_audit.py` | **24 通过 / 0 违规** |
 | 变异闸 `tools/diag_mutation_gate.py` | **166 抓住 / 0 存活 / 0 无效**（新增 10 条止盈单锚点） |
+
+---
+
+## 部署记录（2026-12-05 12:53 北京时间）
+
+| 步骤 | 结果 |
+|---|---|
+| 生产 engine.py 与仓库 HEAD~1（4a8d16a）逐字符比对 | **完全一致**（先确认服务器上没有 git 之外的hotfix，才敢覆盖）|
+| 备份 | `ai_trader/trading/engine.py.bak-t153`（回滚就 `cp` 回来 + restart） |
+| 上传 + 双向 md5 | `f80772a1cc17c84c6b01874e694b76fe` 两边一致 |
+| 服务端导入自检 | `IMPORT_OK`；`SYSTEM_TARGET_CID_PREFIX = AI-TPT-`、`_maintain_system_target` 存在 |
+| 重启前持仓 | **空仓**（10:15:06 那笔已平），重启不会留下无人管的仓 |
+| `systemctl restart ai-trader` | active（SSH 会掉一次，是文档里写明的现象）|
+| 重启后日志 | 实盘对账通过（持仓 0 与库一致）、5 条不变量自检通过、**ERROR/CRITICAL 0 条**、POLL_STALE 0 条 |
+| 生产 venv 里跑真实代码路径（替身执行器，不发单） | 挂出 `LIMIT reduce_only BUY 0.021 @ 44109.50, cid=AI-TPT-1796430600000`（目标价量化到 tick）；模拟成交后按 44109.46 关账，毛 +10.78 / 费 0.372（开仓 0.187 + maker 0.185）/ 净 +10.41 —— **两段路径都跑通** |
+| 新观测工具 `tools/check_target_maker_share.py` | 已部署并跑出**上线前基线**：最近 7 天 42 笔已平，target 出场 maker **0** / taker **5**（净 −4.11U），其它 37 笔 |
+
+### 上线后必须盯的两个数
+
+1. **maker 占比**：`python tools/check_target_maker_share.py --days 7`。
+   第一次出现 `target 出场 · maker` 且占比 > 0，才算这条改造在生产上真的生效了。
+   改善量 ≈ `0.0505R × 占比`，低于 90% 要回去查 `pending_target_order_failed`。
+2. **`pending_target_ordered` 风险事件**（每挂一张单一条）与
+   `[止盈单] 交易所侧限价止盈单已挂` 日志行：这是"单子真的躺在交易所上"的直接证据。
+
+### 回滚
+
+```bash
+cd /home/cryptobot/ai-trader
+cp -a ai_trader/trading/engine.py.bak-t153 ai_trader/trading/engine.py
+systemctl restart ai-trader
+```
+回滚后止盈回到「本地判断 + 市价平仓（taker）」，与 12-05 之前的线上行为一致；
+交易所上**已挂出的 AI-TPT- 单**不会被自动撤，需要手工撤一次
+（或用回滚前先跑一遍维护让仓位消失分支去撤）—— 它们都是 reduceOnly，不会开新仓。

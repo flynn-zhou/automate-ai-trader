@@ -83,8 +83,8 @@ TAKER = 0.0005
 
 def settle_fee_aware(plan, bars, hold, target_r, wait,
                      tp_maker=False, tp_trigger_frac=0.80,
-                     sl_maker=False, sl_maker_gap=0.02,
-                     sl_trigger_gap=0.02):
+                     sl_maker=False, sl_maker_gap=0.28,
+                     sl_trigger_gap=0.20):
     """按出场方式各自记账的回测。
 
     参数
@@ -129,26 +129,45 @@ def settle_fee_aware(plan, bars, hold, target_r, wait,
     tp_trigger = entry + (target - entry) * float(tp_trigger_frac)
     tp_live_from = None            # 从哪一根 K 起限价单才算挂着
 
-    # ---- 止损的 maker 抢单：开仓时就挂着 ----
+    # ---- 止损的 maker 抢单 ----
+    #
+    # ★★★ 2026-12-05 第二次修正。第一版把几何写反了，判成「470 笔全部
+    #   立刻在抢单价成交」，于是毛 −0.96、胜率 0%，看上去像「机制不成立」。
+    #   那是我算错了，不是这条路不通。用户 2026-12-05 亲自纠正：
+    #
+    #     「本来 95 止损，再挂一个 95.5 触发的 95.7 的限价卖单，
+    #       相当于止损近一点……不同的方向不是简单的镜像！」
+    #
+    #   正确结构（做多，出场 = 卖出）：
+    #     止损线 95    ← 市价兜底（taker，保证成交）
+    #     触发点 95.5  ← 比止损线**更靠近入场**（更早认错）
+    #     限价单 95.7  ← 挂在触发点**上方**（对我们更有利）
+    #   卖单在现价之上 → 不可成交、只能挂着 → 回抽到 95.7 才成交 = **maker**。
+    #   价格若不回抽而直接击穿 → 95.7 永不成交 → 95 市价止损兜底（taker）。
+    #
+    #   做空（出场 = 买入）**不是镜像**：触发点在止损**下方**（104.5），
+    #   限价单挂在触发点**下方**（104.3）—— 买单在现价之下才挂得住。
+    #
+    #   ⇒ 两边唯一的共同点：**限价单挂在「对我们有利」的那一侧**，
+    #     也就是比触发点更靠近入场价。这是它成为 maker 的唯一原因。
     if sl_maker:
-        # ★★ 几何必须按方向分开算，不能合并 —— 2026-12-05 第一次实现把
-        #   两个分支写反了，做空的「抢单价」算到了入场价**下方**，
-        #   等于凭空记一笔盈利：胜率 78%、t=+11.64、净 +0.2259，全是假的。
-        #   正确几何：
-        #     做多：止损在突破K**低点**，抢单价比它**高** → bar.l + gap*rng
-        #     做空：止损在突破K**高点**，抢单价比它**低** → bar.h - gap*rng
-        #   两边都必须落在「入场价 与 止损价 之间」，亏损小于 1R 但仍是亏损。
         if short:
-            sl_px = float(bar.h) - rng * float(sl_maker_gap)
+            sl_trigger = stop - rng * float(sl_trigger_gap)
+            sl_px = stop - rng * float(sl_maker_gap)
+            # 做空：止损在上方，触发点与限价依次往下收 → entry < 限价 < 触发 < 止损
+            _geom_ok = (entry < sl_px < sl_trigger < stop)
         else:
-            sl_px = float(bar.l) + rng * float(sl_maker_gap)
-        # 抢单价必须严格在入场价与止损价之间，否则它不是「抢」而是造事实。
-        if not (min(entry, stop) < sl_px < max(entry, stop)):
-            sl_px = None
-        sl_live_from = j
+            sl_trigger = stop + rng * float(sl_trigger_gap)
+            sl_px = stop + rng * float(sl_maker_gap)
+            # 做多：止损在下方，触发点与限价依次往上收 → 止损 < 触发 < 限价 < entry
+            _geom_ok = (stop < sl_trigger < sl_px < entry)
+        if not _geom_ok:
+            # 几何不成立（偏移量超出了「入场↔止损」这段距离）就作废，
+            # 不许硬算 —— 硬算就是造一个市场上不存在的价位。
+            sl_trigger = sl_px = None
     else:
-        sl_px = None
-        sl_live_from = None
+        sl_trigger = sl_px = None
+    sl_fired_at = None          # 触发发生在第几根（None = 还没触发）
 
     for k in range(j, min(len(bars), j + int(hold))):
         b = bars[k]
@@ -169,19 +188,26 @@ def settle_fee_aware(plan, bars, hold, target_r, wait,
             tp_ok = (b.l <= target) if short else (b.h >= target)
         hit_tgt = tp_ok
 
-        # ---- 止损 ----
-        if sl_maker and sl_px is not None and k >= sl_live_from:
-            # 限价单挂在 sl_px：做多要涨回到 sl_px 才成交（价格上行时），
-            # 做空要跌回到 sl_px。注意这比止损线**更好**，所以价格必须
-            # 先经过 sl_px 才可能到止损线。
-            hit_sl_maker = ((b.h >= sl_px) if not short else (b.l <= sl_px))
-        else:
-            hit_sl_maker = False
+        # ---- 止损：触发 → 挂限价 → 回抽成交 ----
+        #
+        # ★ 不许用「价格走到限价」直接判成交 —— 限价单在**触发之前
+        #   根本不存在**。必须先等触发，且**触发那一根不算限价成交**
+        #   （同根内的先后无法确定，按对交易者不利的方向取：那一根只
+        #   可能打到市价止损）。
+        hit_sl_maker = False
+        if sl_px is not None:
+            if sl_fired_at is None:
+                _trig = ((b.h >= sl_trigger) if short
+                         else (b.l <= sl_trigger))
+                if _trig:
+                    sl_fired_at = k
+            elif k > sl_fired_at:
+                hit_sl_maker = ((b.l <= sl_px) if short
+                                else (b.h >= sl_px))
         hit_stop = (b.h >= stop) if short else (b.l <= stop)
 
-        # ★ 同一根内顺序：限价抢单价更靠近入场，价格朝不利方向走时**先**碰到
-        #   它；止损线在更远处。但不许假设限价一定成交 —— 这就是兜底的意义。
         if hit_sl_maker:
+            # 限价单成交 = maker 两侧都是 maker
             r = ((entry - sl_px) if short else (sl_px - entry)) / risk
             return r, risk_pct, "sl_maker", MAKER, MAKER
         if hit_stop:
@@ -234,7 +260,8 @@ def main(argv=None):
     ap.add_argument("--hold", type=int, default=192)
     ap.add_argument("--train-frac", type=float, default=0.70)
     ap.add_argument("--tp-trigger-frac", type=float, default=0.80)
-    ap.add_argument("--sl-maker-gap", type=float, default=0.02)
+    ap.add_argument("--sl-maker-gap", type=float, default=0.28)
+    ap.add_argument("--sl-trigger-gap", type=float, default=0.20)
     args = ap.parse_args(argv)
 
     bars = B15.load_15m(args.db)
@@ -250,7 +277,13 @@ def main(argv=None):
     cases = [
         ("① 现状：止盈/止损都 MARKET", {}),
         ("② 只改止盈 → 触发限价 maker", {"tp_maker": True}),
-        # ★★ ③ 已验证**不可实现**，保留一行让后来的人别再试一遍：\n        #   实测毛 -0.9626、胜率 0%%、470 笔全部在 sl_maker 出场。\n        #   原因不是参数没调好，是**机制上不成立**：多头要平仓只能卖出，\n        #   而「比止损线更好」的卖单价格在现价**之下** —— 这种单挂上去\n        #   立刻就是可成交的（marketable），成交价就是市价，费率仍是\n        #   taker。它根本不会「挂着等」，所谓「抢 maker 价」拿不到。\n        #   做空同理（买单在现价之上立刻成交）。\n        #   ⇒ 止损不可能用限价单做成 maker。用户那条「止损也要省费」的\n        #     想法在这条路上走不通，止盈那条走通了（见 ②）。\n        ("③ 止盈 maker + 止损限价抢单（不可实现，见源码注释）",\n         {"tp_maker": True, "sl_maker": True}),
+        # ③ 用户 2026-12-05 的「两单」方案：市价止损兜底 + 更早触发的
+        #    maker 抢单。默认几何：止损 100% 深度、触发 80%、限价 72%
+        #    （都在「入场↔止损」之间，且限价更靠入场）。
+        ("③ 止盈 maker + 止损双单（抢 maker）",
+         {"tp_maker": True, "sl_maker": True,
+          "sl_trigger_gap": args.sl_trigger_gap,
+          "sl_maker_gap": args.sl_maker_gap}),
     ]
     keep = {}
     for name, kw in cases:

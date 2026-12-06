@@ -14,14 +14,17 @@
 同时钉住三个容易写错、错了又不报错的点：
   · 字段名不同（algoId/clientAlgoId/orderType/triggerPrice/algoStatus）
   · 条件单**不在** `/fapi/v1/openOrders` 里（两个挂单簿分开）
-  · 没有单张查询条件单的接口 → 只能拉列表按 clientAlgoId 匹配
+  · 条件单**撤销之后**会从 openAlgoOrders 消失，必须靠
+    GET /fapi/v1/algoOrder?clientAlgoId= 才能查清终态
+    （2026-12-06 实测该端点可用。此前这里写的是「没有单张查询接口」，
+    那条是错的 —— 正是 T158 账本状态永远停在 NEW 的原因）
 """
 import asyncio
 from types import SimpleNamespace
 
 import pytest
 
-from ai_trader.exchange.live import LiveExecutor
+from ai_trader.exchange.live import LiveError, LiveExecutor
 
 
 def _run(coro):
@@ -231,3 +234,86 @@ def test_closed_order_lookup_returns_none_rather_than_guessing():
               ("GET", "/fapi/v1/openAlgoOrders"): []})
     assert _run(ex.closed_order_by_client_id("AI-SLP-nope")) is None, (
         "查不到就必须返回 None —— 猜一个价会把真实亏损记成别的数")
+
+# ============================================ T158：条件单终态必须查得清
+
+def test_条件单被撤之后仍能查清终态():
+    """★★ 2026-12-06 生产事故回归。
+
+    交易所事实：AI-SLP-1796449815341 在交易所侧 algoStatus=CANCELED
+    （algoId=3000002500005544，updateTime 14:37:44），而本地账本一直是 NEW。
+
+    链路：条件单撤销后从 openAlgoOrders 消失 → 普通 /fapi/v1/order 不认识它
+    → 没有第三层兜底 → query_order 返回 None → _resolve_vanished 按
+    「查不到就不猜」保持 LOST → 账本永远停在 NEW。
+
+    于是：「账本说止损还在，交易所说已经没了」，双源确认永远差一边。
+    """
+    ex = _Ex({
+        # 普通订单端点：不认识 algo 单
+        ("GET", "/fapi/v1/order"): LiveError("code=-2013 Order does not exist."),
+        # 未触发条件单列表：已经撤掉的单**不在这里**
+        ("GET", "/fapi/v1/openAlgoOrders"): [],
+        # ★ 单张条件单查询：这才是唯一能拿到终态的地方
+        ("GET", "/fapi/v1/algoOrder"): {
+            "algoId": 3000002500005544,
+            "clientAlgoId": "AI-SLP-1796449815341",
+            "orderType": "STOP_MARKET", "side": "BUY",
+            "quantity": "0.052", "triggerPrice": "45050.40",
+            "algoStatus": "CANCELED", "reduceOnly": True,
+            "updateTime": 1796452664974,
+        },
+    })
+    o = _run(ex.query_order(client_id="AI-SLP-1796449815341"))
+    assert o is not None, (
+        "条件单撤销后查不到终态 → 账本永远停在 NEW"
+        "（这就是 T158：账本说止损还在，交易所说已经没了）")
+    assert o.status == "CANCELED", "终态读错了：%r" % (o.status,)
+    assert o.order_id == "3000002500005544"
+    assert o.stop_price == 45050.40
+    assert o.qty == 0.052
+
+
+def test_单查条件单也不可用时返回None而不是乱猜():
+    """第三层也失败时必须返回 None（调用方据此保持 LOST，不改写成 CANCELED）。
+
+    把「不知道」写成「已撤销」是这里最容易犯的错 —— 它会让一张可能
+    已经成交的单从此消失。
+    """
+    ex = _Ex({
+        ("GET", "/fapi/v1/order"): LiveError("code=-2013 Order does not exist."),
+        ("GET", "/fapi/v1/openAlgoOrders"): [],
+        ("GET", "/fapi/v1/algoOrder"): LiveError("code=-2013 Order does not exist."),
+    })
+    assert _run(ex.query_order(client_id="AI-SLP-1790000000000")) is None
+
+
+def test_普通挂单查得到时不许去问条件单端点():
+    """层次顺序不能反：普通单优先，免得每张普通单都多打一次接口。"""
+    ex = _Ex({
+        ("GET", "/fapi/v1/order"): {
+            "orderId": 1222032055914, "clientOrderId": "AI-pend-abc",
+            "status": "FILLED", "origQty": "0.026", "executedQty": "0.026",
+            "avgPrice": "44510.40", "side": "SELL", "type": "LIMIT",
+            "price": "44509.10", "stopPrice": "0", "reduceOnly": False,
+            "updateTime": 1796449815000, "symbol": "BTCUSDT"},
+    })
+    o = _run(ex.query_order(client_id="AI-pend-abc"))
+    assert o is not None and o.status == "FILLED"
+    assert not [c for c in ex.calls if c[1] == "/fapi/v1/algoOrder"], \
+        "普通单查到了还要去问条件单端点 —— 每张单都多打一次接口"
+
+def test_单查条件单返回空字典时也必须返回None():
+    """端点能通、但返回空 → 同样是「不知道」，不是一个结论。
+
+    这条钉住 if not d 那一行：写成 PendingOrder(status="CANCELED") 就会
+    把一张可能已经成交的单判成已撤销 —— 账面上凭空少一笔真实平仓。
+    """
+    from ai_trader.exchange.live import LiveError
+
+    ex = _Ex({
+        ("GET", "/fapi/v1/order"): LiveError("code=-2013 Order does not exist."),
+        ("GET", "/fapi/v1/openAlgoOrders"): [],
+        ("GET", "/fapi/v1/algoOrder"): {},
+    })
+    assert _run(ex.query_order(client_id="AI-SLP-1790000000001")) is None

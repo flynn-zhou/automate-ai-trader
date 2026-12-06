@@ -244,6 +244,46 @@ class AccountStore:
             self._conn.commit()
             return int(cur.rowcount or 0) > 0
 
+    def ledger_unsettled(self, limit: int = 200) -> List[Dict[str, Any]]:
+        """账本里**还自称活着**的单（SENDING / NEW / PARTIALLY_FILLED）。
+
+        ★ 2026-12-06（T158）：这个查询存在的唯一理由是发现
+          「账本说活、交易所说没了」。
+
+          实测事故：AI-SLP-1796449815341 在交易所侧已经
+          algoStatus=CANCELED（14:37:44 撤销），而 order_ledger 一直到
+          第二天上午还显示 NEW，持续近 17 小时。
+
+          为什么之前发现不了：
+            · 账本状态只有**推流**会回写（service._writeback_order_status）；
+            · algo 条件单撤销**不保证**发 ORDER_TRADE_UPDATE；
+            · trading 侧的对账只看自己那份 working_orders，
+              order_ledger 完全在它的视野外。
+          于是"谁都不看"—— 而项目里已经吃过一次这个亏
+          （第 9 类：计数但没人看 = 没有计数）。
+
+        ★ 只取 SYSTEM：外来单不该被我们改写状态。
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT client_id, origin, purpose, side, otype, qty, price,"
+                " stop_price, reduce_only, status, created_ts, updated_ts"
+                " FROM order_ledger"
+                " WHERE origin='SYSTEM' AND status IN"
+                " ('SENDING','NEW','PARTIALLY_FILLED')"
+                " ORDER BY updated_ts ASC LIMIT ?", (int(limit),)
+            ).fetchall()
+        out = []
+        for r in rows:
+            out.append({"client_id": r[0], "origin": r[1], "purpose": r[2],
+                        "side": r[3], "otype": r[4], "qty": float(r[5] or 0.0),
+                        "price": float(r[6] or 0.0),
+                        "stop_price": float(r[7] or 0.0),
+                        "reduce_only": bool(r[8]), "status": r[9],
+                        "created_ts": int(r[10] or 0),
+                        "updated_ts": int(r[11] or 0)})
+        return out
+
     def ledger_upsert(self, client_id: str, *, origin: str = "SYSTEM",
                       purpose: str = "", thesis_id: str = "", symbol: str = "",
                       side: str = "", otype: str = "", qty: float = 0.0,

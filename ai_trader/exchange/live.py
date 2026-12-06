@@ -1513,7 +1513,27 @@ class LiveExecutor(Executor):
                     return o
         except LiveError:
             return None
-        return None
+        # ★★ 2026-12-06（T158 生产事故）：条件单**撤销/过期之后**会从
+        #   openAlgoOrders 里消失，而普通 /fapi/v1/order 根本不认识它 ——
+        #   于是这张单的"真实终态"永远查不清，本地账本停在 NEW。
+        #
+        #   实测（不是推测）：AI-SLP-1796449815341 在交易所侧
+        #   algoStatus=CANCELED（algoId=3000002500005544，updateTime 14:37:44），
+        #   而本地账本一直显示 NEW，于是「账本说止损还在、交易所说已经没了」
+        #   这个双源差异永远差一边。
+        #
+        #   上面 docstring 那句「没有单张查询条件单的接口、一律 -2013」
+        #   是**错的**（2026-12-06 实测 GET /fapi/v1/algoOrder?clientAlgoId=
+        #   返回完整记录，含 algoStatus 与 updateTime）。已就地改正。
+        try:
+            d = await self._req("GET", "/fapi/v1/algoOrder",
+                                {"clientAlgoId": client_id})
+        except LiveError as e:
+            logger.debug("[实盘] 单查条件单也不可用 %s（%s）", client_id, e)
+            return None
+        if not d:
+            return None
+        return self._as_algo_pending(d, client_id)
 
     async def closed_order_by_client_id(self, client_id: str,
                                         symbol: Optional[str] = None

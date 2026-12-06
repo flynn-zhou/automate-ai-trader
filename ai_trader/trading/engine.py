@@ -4036,6 +4036,16 @@ class DecisionEngine:
         except Exception as e:                           # noqa: BLE001
             logger.error("[清场] 清扫残留出场单失败（下一 tick 重试）：%s", e)
 
+        # ★★ 账本终态核对（2026-12-06 T158）。
+        #   为什么放在这里而不是账户服务的守卫里：守卫只管「两个循环还活着」，
+        #   而这里要的是「账本上的每一张单，交易所还认不认」。
+        #   决策循环每 3 秒一次、且是整个系统唯一确定在跑的东西，
+        #   把观察挂在这里最不容易静默失效。
+        try:
+            await self._settle_order_ledger()
+        except Exception as e:                           # noqa: BLE001
+            logger.error("[账本核对] 本轮失败（下一 tick 重试）：%s", e)
+
         if self._is_adopted():
             # ★★ 2026-11-25（用户裁决）保护单必须在**接管那一刻**就存在，
             #    不能等「接管之后第一根已收盘 15m」。
@@ -11264,6 +11274,68 @@ class DecisionEngine:
             or float(getattr(order, "price", 0.0) or 0.0)
         got = float(getattr(order, "executed_qty", 0.0) or 0.0)
         return await self._book_system_target_fill(cid, px, got, why)
+
+    async def _settle_order_ledger(self) -> None:
+        """把「账本说活、交易所说没了」变成一条可见的差异（T158，2026-12-06）。
+
+        生产实测：AI-SLP-1796449815341 在交易所侧早就 CANCELED，
+        order_ledger 却停在 NEW **近 17 小时**。根因是四条链路各管一段，
+        交界处谁都不管（见 account/ledger_settler.py 的模块文档）。
+
+        ★ 为什么这张单必须有人盯：
+          它是**止损单**。账本说"止损还挂着"、实际交易所上已经没了，
+          意思就是「仓位以为自己在保护里，其实在裸奔」。
+          这比幽灵持仓更危险 —— 幽灵持仓至少还知道自己有仓。
+
+        ★ 延迟构造：核对器只在实盘且拿到账户 store 时才有意义。
+          纸面模式没有账本，构造出来也只是空转。
+        """
+        if str(getattr(self, "_ex_name", "") or
+               getattr(self.ex, "name", "") or "") != "live":
+            return
+        # ★ store 的唯一来源是账户服务（main.py 把它挂在 engine.account 上）。
+        #   不去猜路径、不去自己开库：账本只有**一个**读写点（store.py 的
+        #   docstring 明确写了这一点），第二个连接就会变成"同一事实两个来源"。
+        acct = getattr(self, "account", None)
+        store = getattr(acct, "store", None) if acct is not None else None
+        if store is None:
+            return
+        settler = getattr(self, "_ledger_settler", None)
+        if settler is None:
+            from ..account.ledger_settler import LedgerSettler
+            settler = LedgerSettler(store, self.ex, on_diff=self._on_ledger_diff)
+            self._ledger_settler = settler
+        await settler.tick()
+
+    def _on_ledger_diff(self, d) -> None:
+        """账本与交易所不一致时：留痕 + 推一条手机上看得见的话。
+
+        ★ 为什么不推送每一条：一张单撤了也会产生差异，天天推会让人关掉推送。
+          只对**出场单**（止损/止盈）推送 —— 它们消失意味着保护没了。
+        """
+        cid = str(d.get("client_id") or "")
+        otype = str(d.get("otype") or "")
+        try:
+            self.db.log_risk(
+                "ledger_status_diff",
+                "%s 账本 %s → 交易所 %s（%s %s qty=%s）"
+                % (cid, d.get("old_status"), d.get("new_status"),
+                   d.get("side"), otype, d.get("qty")))
+        except Exception:                                # noqa: BLE001
+            pass
+        # ★ 只看**订单类型**判断"这是不是保护单"，不看 cid 前缀 ——
+        #   前缀判归属必须走 provenance.classify（项目硬性测试钉的）。
+        #   而这里本来也不需要判归属：能进这个方法的一定是账本里的
+        #   SYSTEM 行（ledger_unsettled 只取 origin='SYSTEM'）。
+        if otype in ("STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET",
+                     "TAKE_PROFIT"):
+            self._push(
+                "⚠ 止损单在交易所上已经 %s" % d.get("new_status"),
+                "账本里 %s 还记着它是 %s，交易所侧实际已经是 %s。\n"
+                "意思是这段时间**这张单并没有在保护仓位**。\n"
+                "已把账本改成交易所的真实状态；请确认当时仓位是否还有别的出场路径。"
+                % (cid, d.get("old_status"), d.get("new_status")),
+                key="ledger_diff_sl_%s" % cid, min_gap_s=600)
 
     async def _sweep_orphan_exit_orders(self) -> None:
         """无策略仓时，把交易所上**残留的出场单**全部撤掉（不看内存记录）。

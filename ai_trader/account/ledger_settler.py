@@ -92,7 +92,9 @@ class LedgerSettler:
             cid = str(row.get("client_id") or "")
             if not cid:
                 continue
-            if False:
+            # ★ 同一张单两次核对之间必须隔开：3 秒一轮，账本里几十张未结单
+            #   会把这个接口打成限频。
+            if not self._due(cid, now):
                 continue
             self._last_check[cid] = now
             self.stats["checked"] = int(self.stats.get("checked", 0)) + 1

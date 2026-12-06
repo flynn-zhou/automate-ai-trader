@@ -1908,11 +1908,55 @@ def _verdict(rc: int, out: str):
     return "无效", "未知 rc=%d" % rc
 
 
+_MUTANT_MARKERS = ("if False:", "while False:")
+
+
+def _scan_mutants() -> list:
+    """扫一遍所有会被变异的目标文件，看有没有**上几轮残留的变异体**。
+
+    ★★ 2026-12-06：这一条是被事故逼出来的。变异闸把源码改坏后靠 finally
+      还原，而 finally 挡不住 SIGKILL —— 我那天连跑几轮、中途被杀，
+      ai_trader/account/ledger_settler.py 里就留着 if False:，
+      而我只看闸门的结论（「全部抓住」），把它提交并部署到了生产。
+      所以：开机先自检，发现残留直接拒绝运行，并给出人话指令。
+    """
+    found = []
+    targets = sorted({m[1] for m in MUTATIONS})
+    for rel in targets:
+        full = os.path.join(ROOT, rel)
+        try:
+            with open(full, encoding="utf-8") as f:
+                src = f.read()
+        except OSError:
+            continue
+        for line in src.splitlines():
+            s = line.strip()
+            for mk in _MUTANT_MARKERS:
+                if s.startswith(mk):
+                    found.append("%s: %s" % (rel, s))
+                    break
+    return found
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", default="", help="只为这个测试文件跑全部变异")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+
+    # ★★ 开机自检：上几轮被强杀时可能把变异体留在源码里（2026-12-06 事故）。
+    #   发现了就直接拒绝运行 —— 在变异体上跑变异测试，结论全是假的，
+    #   而且它可能已经被提交/部署出去了。
+    _leftovers = _scan_mutants()
+    if _leftovers:
+        print("❌ 源码里发现变异体残留，拒绝运行：")
+        for _x in _leftovers:
+            print("   · %s" % _x)
+        print("")
+        print("   多半是上一次变异闸被中途杀掉、还原没执行。请先执行：")
+        print("     git checkout -- <上面列出的文件>")
+        print("   然后确认这些文件没有被 commit / 部署过。")
+        return 2
 
     # 先确认基线是绿的：基线不绿时所有「抓住」结论都不可信
     print("=" * 78)
@@ -1959,6 +2003,22 @@ def main() -> int:
             with open(full, "w", encoding="utf-8") as f:
                 f.write(backup)
             _purge_pycache()
+            # ★★ 2026-12-06 事故：finally 挡不住**进程被强杀**。
+            #   那天几轮闸门被中途杀掉，还原没执行，变异体（if False:）留在了
+            #   ai_trader/account/ledger_settler.py 里 —— 而我只看了「全部抓住」，
+            #   于是把它**提交进 HEAD 并部署到生产**。
+            #   还原之后必须自己验一遍：文件真的回到原样了吗？
+            try:
+                with open(full, encoding="utf-8") as f:
+                    now_src = f.read()
+            except OSError:
+                now_src = None
+            if now_src != backup:
+                print("")
+                print("❌ 还原失败：%s 的内容与变异前不一致。" % path)
+                print("   变异体可能还在代码里 —— 请立刻 git checkout 该文件，"
+                      "并检查有没有提交/部署过。")
+                return 2
 
         results.append((name, kind, detail))
         mark = {"抓住": "✅ 抓住", "存活": "❌ 存活", "无效": "⚠ 无效"}[kind]

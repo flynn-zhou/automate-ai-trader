@@ -1864,6 +1864,38 @@ MUTATIONS = [
         "查询失败（网络抖动）被当成「单子没了」→ 保护单还在交易所上，账本却记成已撤销",
         "tests/test_ledger_settler.py",
     ),
+    (
+        "身份_平仓复用开仓前缀",
+        "ai_trader/trading/engine.py",
+        "    return _close_client_id(\"cls\", thesis_id)",
+        "    return _close_client_id(\"pend\", thesis_id)",
+        "平仓单用 AI-pend- 前缀 → 与开仓单同哈希只差截断长度，按 cid 查会串到方向相反那张（T159）",
+        "tests/test_order_identity.py",
+    ),
+    (
+        "身份_用途表漏掉真实前缀",
+        "ai_trader/account/provenance.py",
+        "    (\"AI-SLP-\", \"止损\"),\n    (\"AI-SLT-\", \"止损\"),\n    (\"AI-TPT-\", \"止盈\"),",
+        "    (\"AI-SL-\", \"止损\"),",
+        "前缀表只有 AI-SL-/AI-TP- 而引擎发 AI-SLP-/AI-TPT- → 系统自己的止损单在账本里被记成「人工」",
+        "tests/test_order_identity.py",
+    ),
+    (
+        "身份_状态不统一大小写",
+        "ai_trader/account/store.py",
+        "                 1 if reduce_only else 0, str(status or \"\").upper(),",
+        "                 1 if reduce_only else 0, status,",
+        "FILLED 与 filled 并存 → 同一个事实两种写法，任何精确比较都会漏掉一半",
+        "tests/test_order_identity.py",
+    ),
+    (
+        "身份_未结单查询漏掉小写",
+        "ai_trader/account/store.py",
+        "                \" WHERE origin='SYSTEM' AND UPPER(status) IN\"",
+        "                \" WHERE origin='SYSTEM' AND status IN\"",
+        "老的小写 new 被漏扫 → 这张单永远不会被账本核对器发现（17 小时假象的来源）",
+        "tests/test_order_identity.py",
+    ),
 ]
 
 

@@ -239,8 +239,11 @@ class AccountStore:
             cur = self._conn.execute(
                 "UPDATE order_ledger SET status=?, updated_ts=?"
                 " WHERE client_id=?",
-                (str(status), int(ts or 0) or int(time.time() * 1000),
-                 str(client_id)))
+                # ★ 统一大写落库（2026-12-06）：账本里同时存在 FILLED 与
+                #   filled、REJECTED 与 rejected —— 同一个事实两种写法，
+                #   任何按字符串精确比较的地方都会漏掉一半。
+                (str(status or "").upper(),
+                 int(ts or 0) or int(time.time() * 1000), str(client_id)))
             self._conn.commit()
             return int(cur.rowcount or 0) > 0
 
@@ -269,7 +272,12 @@ class AccountStore:
                 "SELECT client_id, origin, purpose, side, otype, qty, price,"
                 " stop_price, reduce_only, status, created_ts, updated_ts"
                 " FROM order_ledger"
-                " WHERE origin='SYSTEM' AND status IN"
+                # ★ 用 UPPER(status) 比较，不是裸比较：账本里历史遗留了
+                #   小写状态（filled / rejected），而**同一个事实两种写法**
+                #   会让任何精确比较漏掉一半。写入侧已统一转大写
+                #   （见 ledger_upsert / ledger_set_status），这里再兜一层，
+                #   免得老数据被漏扫。
+                " WHERE origin='SYSTEM' AND UPPER(status) IN"
                 " ('SENDING','NEW','PARTIALLY_FILLED')"
                 " ORDER BY updated_ts ASC LIMIT ?", (int(limit),)
             ).fetchall()
@@ -303,7 +311,11 @@ class AccountStore:
                 "   price=excluded.price, updated_ts=excluded.updated_ts",
                 (client_id, origin, purpose, thesis_id, symbol, side, otype,
                  float(qty or 0), float(price or 0), float(stop_price or 0),
-                 1 if reduce_only else 0, status, int(ts or 0),
+                 # ★ 统一大写落库（2026-12-06）：账本里同时存在 FILLED 与
+                 #   filled、REJECTED 与 rejected —— 同一个事实两种写法，
+                 #   任何按字符串精确比较的地方都会漏掉一半。
+                 1 if reduce_only else 0, str(status or "").upper(),
+                 int(ts or 0),
                  int(ts or 0) if origin == "MANUAL" else 0, int(ts or 0),
                  json.dumps(raw or {}, ensure_ascii=False)))
             self._conn.commit()

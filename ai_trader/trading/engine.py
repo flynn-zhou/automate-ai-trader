@@ -548,6 +548,28 @@ def pending_client_id(thesis_id) -> str:
     return cid
 
 
+def pending_close_client_id(thesis_id) -> str:
+    """挂单策略**平仓**市价单的 clientOrderId：AI-cls-<12 位哈希>。
+
+    ★★ 2026-12-06（T159 生产事故）：这里原来写的是 _close_client_id("pend", tid)，
+      于是平仓单的 cid 是 AI-pend-<sha1(tid)[:12]>，而**开仓单**是
+      AI-pend-<sha1(tid)[:16]> —— 同一个哈希，只差截断长度，前 12 位完全相同。
+
+      实测证据（12-05 14:30:08）：
+        开仓  SELL LIMIT  cid=AI-pend-6c5d9a5f6f5aaf1c
+        平仓  BUY  MARKET cid=AI-pend-6c5d9a5f6f5a
+      按 cid 查、按前缀分类时，这张**方向相反**的平仓单会被当成开仓单。
+      与 T153「按 id 查回来的不一定是当前那一个」同一根因。
+
+    ★ 为什么抽成独立函数而不是就地写 _close_client_id("cls", tid)：
+      就地写没法单测 —— 要测就得把 _pending_close 的整条链路（持仓、
+      交易所、账本）都假起来，而真正要钉住的只是「前缀是 cls 不是 pend」。
+      纯函数能直接断言，变异闸也才抓得住（就地写的那版，把 cls 改回 pend
+      测试仍然全绿 —— 这正是它逃过一整个版本的原因）。
+    """
+    return _close_client_id("cls", thesis_id)
+
+
 def _close_client_id(kind: str, key: str) -> str:
     """平仓/止损市价单的 clientOrderId：`AI-<kind>-<12 位哈希>`。
 
@@ -9798,9 +9820,23 @@ class DecisionEngine:
         #   也就是说**挂单策略从来平不掉仓**。一天里唯一的证伪机会就是真成交一笔。
         #   平仓的专用入口一直是 `market_order(reduce_only=True)`（_open/_close 都走它，
         #   而且它会对 reduce_only 放行熔断）。
+        # ★★ 2026-12-06（T159 生产事故）：这里原来是 "pend"，于是平仓单的
+        #   clientOrderId 是 AI-pend-<sha1(tid)[:12]>，而**开仓单**是
+        #   AI-pend-<sha1(tid)[:16]> —— 同一个哈希，只差截断长度，
+        #   前 12 位完全相同。
+        #
+        #   实测证据（12-05 14:30:08）：
+        #     开仓  SELL LIMIT  cid=AI-pend-6c5d9a5f6f5aaf1c
+        #     平仓  BUY  MARKET cid=AI-pend-6c5d9a5f6f5a
+        #   按 cid 查/按前缀分类时，这张**方向相反**的平仓单会被当成开仓单
+        #   —— 与 T153（"按 id 查回来的不一定是当前那一个"）同一根因，
+        #   也正是这次"平仓被记成开仓"的观感来源。
+        #
+        #   修法：平仓走**自己的前缀** AI-cls-。前缀的唯一职责就是让人和代码
+        #   一眼分清"这是入场还是出场"，复用进场前缀等于把这个信息扔掉。
         fill = await self.ex.market_order(
             side, qty, reason=("挂单平仓 %s" % tid), reduce_only=True,
-            client_id=_close_client_id("pend", tid))
+            client_id=pending_close_client_id(tid))
         if not getattr(fill, "ok", False):
             err = str(getattr(fill, "reason", "") or "未知原因")
             logger.error("[挂单] %s 平仓失败：%s", tid, err)

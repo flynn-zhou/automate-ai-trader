@@ -1896,6 +1896,102 @@ MUTATIONS = [
         "老的小写 new 被漏扫 → 这张单永远不会被账本核对器发现（17 小时假象的来源）",
         "tests/test_order_identity.py",
     ),
+    (
+        "去重_不带fill_key就不用OR_IGNORE",
+        "ai_trader/trade_db.py",
+        "                        (\"INSERT OR IGNORE\" if _fk else \"INSERT\") +",
+        "                        \"INSERT\" +",
+        "永远不走 OR IGNORE → 同一笔成交记两次都不拦，0.052 那个错会再发生",
+        "tests/test_trade_dedup.py",
+    ),
+    (
+        "去重_重复了也不留痕",
+        "ai_trader/trade_db.py",
+        "                    if _fk and int(cur.rowcount or 0) == 0:",
+        "                    if False:",
+        "重复被静默吞掉 → 又会以为「从来没重复过」，事故就是这样没人发现的",
+        "tests/test_trade_dedup.py",
+    ),
+    (
+        "去重_唯一索引不建",
+        "ai_trader/trade_db.py",
+        "                \"CREATE UNIQUE INDEX IF NOT EXISTS idx_trade_fill\"",
+        "                \"SELECT 1 FROM trades WHERE 1 AND 0\" +",
+        "索引没建 → 这道闸是关着的（空跑的门禁比没有更危险）",
+        "tests/test_trade_dedup.py",
+    ),
+    (
+        "去重_挂单填键截断跟本体无关",
+        "ai_trader/trading/engine.py",
+        "    return (\"P|%s\" % (thesis_id or \"\"))[:120]",
+        "    return (\"P|%s\" % (thesis_id or \"\"))[:6]",
+        "填键截太短 → 不同 thesis 撞成同一个键，真两笔会被误判成重复",
+        "tests/test_trade_dedup.py",
+    ),
+    (
+        "出场价_默认值又变成可信",
+        "ai_trader/trade_db.py",
+        "     \"ALTER TABLE trades ADD COLUMN exit_price_known INTEGER DEFAULT 0\"),",
+        "     \"ALTER TABLE trades ADD COLUMN exit_price_known INTEGER DEFAULT 1\"),",
+        "默认 1 = 「没说就可信」→ 占位价天然带谎",
+        "tests/test_exit_price_known.py",
+    ),
+    (
+        "出场价_平仓不回写不可信",
+        "ai_trader/trade_db.py",
+        "                    if _k is None:\n                        _k = 1 if d.get(\"exit_price\") else 0",
+        "                    if _k is None:\n                        _k = 1",
+        "平仓时把「价未知」写回成「可信」→ 真实亏损看起来像打平",
+        "tests/test_exit_price_known.py",
+    ),
+    (
+        "出场价_没写这一列_按id",
+        "ai_trader/trade_db.py",
+        "                            \" stop_price=?, target_price=?, exit_price_known=? WHERE id=?\",",
+        "                            \" stop_price=?, target_price=? WHERE id=?\",",
+        "UPDATE 不写这一列 → 开仓默认值一直留着，平仓改不动它（原来的 bug）",
+        "tests/test_exit_price_known.py",
+    ),
+    (
+        "钳位_本地超量照挂",
+        "ai_trader/trading/engine.py",
+        "    if float(qty) > real + 1e-12:",
+        "    if False:",
+        "本地量超过真实持仓也照挂 → algo 条件单不被裁剪，保护单数量错（T163 事故）",
+        "tests/test_protection_qty_clamp.py",
+    ),
+    (
+        "钳位_不向下取整",
+        "ai_trader/trading/engine.py",
+        "            clamped = round(float(int(real / step + 1e-9)) * step, 12)",
+        "            clamped = real",
+        "不按步长向下取整 → 碎量被交易所拒单，保护单挂不上去",
+        "tests/test_protection_qty_clamp.py",
+    ),
+    (
+        "钳位_留痕失败就崩",
+        "ai_trader/trading/engine.py",
+        "            log_risk(\n                \"protection_qty_clamped\",",
+        "            raise RuntimeError(\"boom\")\n            log_risk(\n                \"protection_qty_clamped\",",
+        "留痕抛异常会打断下单流程 → 保护单反而没挂出去",
+        "tests/test_protection_qty_clamp.py",
+    ),
+    (
+        "钳位_地板单调用点没接",
+        "ai_trader/trading/engine.py",
+        "        qty = await _clamp_qty_to_real_pos(\n            self.ex, self.db.log_risk, qty, \"地板单\", step)",
+        "        pass",
+        "地板单下单前没钳位 → 本地 0.052 就挂 0.052",
+        "tests/test_system_stop_floor.py",
+    ),
+    (
+        "钳位_止盈单调用点没接",
+        "ai_trader/trading/engine.py",
+        "        qty = await _clamp_qty_to_real_pos(\n            self.ex, self.db.log_risk, qty, \"止盈单\", step)",
+        "        pass",
+        "止盈单下单前没钳位 → 依赖交易所裁剪，本地账与交易所长期不一致",
+        "tests/test_system_stop_floor.py",
+    ),
 ]
 
 
@@ -2065,6 +2161,15 @@ def main() -> int:
     invalid = [r for r in results if r[1] == "无效"]
     print("抓住 %d / 存活 %d / 无效 %d（共 %d）"
           % (len(caught), len(alive), len(invalid), len(results)))
+    # ★★ 2026-12-06（T163 时撞见）：指定 --target 却没有匹配的锚点时，
+    #   结果是「共 0」，而下面的判据只看 alive/invalid —— 于是打印
+    #   「✅ 全部变异都被抓住」。那是**空跑的门禁**：什么都没测，报全绿。
+    #   这正是交接文档第 6 类，也是这个仓库反复吃亏的类型。
+    if not results:
+        print("❌ 选中 0 个变异（--target=%s）：什么都没测，不能算通过"
+              % (args.target or "全部"))
+        print("   多半是锚点里的 test_file 写错、或这个文件还没有锚点。")
+        return 1
     if alive:
         print("❌ 存活 = 这些代码没有测试在守：")
         for name, _, detail in alive:

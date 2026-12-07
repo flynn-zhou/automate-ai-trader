@@ -208,9 +208,38 @@ CREATE TABLE IF NOT EXISTS trades (
     -- 与 open_reason 正交：open_reason 记「怎么进的本地账」，
     -- origin 记「谁下的单」。系统仓被接管后 open_reason 会变成接管，
     -- 但 origin 不变 —— 看板据此区分「系统·接管」与「人工·接管」。
-    origin       TEXT DEFAULT ''
+    origin       TEXT DEFAULT '',
+    -- ★ T162：出场价可信吗？0 = 价未知（按入场价占位，盈亏不可信）。
+    --   默认 0 而不是 1 —— 默认值就是声明，声明必须取保守的那个。
+    exit_price_known INTEGER DEFAULT 0,
+    -- ★★ T161（2026-12-06）：这一行账对应**哪一笔真实成交**的唯一标识。
+    --
+    --   事故：12-05 同一笔真实持仓（交易所 0.026）在 trades 里被记了两行
+    --   （id 93 entry_ts 13:50:15 / id 94 entry_ts 14:00:15，各 0.026，
+    --   exit_ts/stop/target/pnl 逐字相同）。引擎把两行相加得 0.052，
+    --   于是止盈单要求 0.052（交易所按真实仓位裁成 0.026），
+    --   而**止损条件单不裁剪**，带着 0.052 挂到了交易所上。
+    --   用户看到的"0.052 止盈单"、"平仓被 -2022 拒"、"交易所比本地少 0.026"
+    --   全都是这一个重复记账的下游。
+    --
+    --   为什么必须新加一列而不是给已有列建唯一索引：
+    --     · entry_ts 不能当标识 —— 那两行差 10 分钟（重挂单的时刻），
+    --       按 entry_ts 去重根本拦不住；
+    --     · (symbol,side,qty,entry_price) 更不行 —— 同一策略同价位连续两单
+    --       是合法的，加了唯一索引会把真两笔当成重复，那比原来的 bug 更严重。
+    --   真实成交的标识只有交易所给得出：挂单策略用它自己那份 thesis
+    --   （一个 thesis 只允许有一笔真实持仓），趋势策略用入场单的 order_id。
+    --
+    --   空串 = 老数据/未接线，不参与唯一约束（否则一次迁移就会撞死）。
+    fill_key     TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_trade_entry ON trades(entry_ts);
+
+-- ★ T161 的唯一索引**不在这里建**：老库的 trades 表早就存在，
+--   CREATE TABLE IF NOT EXISTS 不会给它加 fill_key 列，
+--   于是这条 CREATE INDEX 会以 "no such column: fill_key" 失败
+--   （实测：tests/test_schema_migration.py 6 条当场红）。
+--   索引统一放在 _migrate() 里建，那里列已经迁移完。
 
 CREATE TABLE IF NOT EXISTS equity (
     ts           INTEGER PRIMARY KEY,
@@ -633,9 +662,20 @@ class TradeDB:
     #   那天 #76 的 exit_price 等于 entry_price、pnl_gross 记 0，
     #   真实是亏是赚没人知道，可统计照单全收 —— 因为「这是占位价」
     #   只写在 close_reason 的自由文本里，任何 SQL 都筛不出来。
+    #
+    # ★★ T162（2026-12-06）：默认值改成 **0**（不可信）。
+    #   事故：trades 93/94 的 close_reason 写着「价未知，按入场价占位」，
+    #   exit_price 只是抄了一遍入场价、pnl_gross 记 0，而这一列却是 **1**。
+    #   于是真实的 -7.33（含费 -7.91）在账面上和「真打平」一模一样。
+    #
+    #   机制两层，都得堵：
+    #     ① 默认 1 = 「没说就可信」，而开仓 INSERT 与 trade_close UPDATE
+    #        都没写这一列 → 占位价天然带上了「可信」标记；
+    #     ② trade_close 的 UPDATE 语句压根没列这一列，改不了它。
+    #   现在：默认 0（要显式证明），平仓时一定写入。
     #   1 = 真实成交价；0 = 价未知（按入场价占位，盈亏不可信）。
     ("trades", "exit_price_known",
-     "ALTER TABLE trades ADD COLUMN exit_price_known INTEGER DEFAULT 1"),
+     "ALTER TABLE trades ADD COLUMN exit_price_known INTEGER DEFAULT 0"),
 
         ("equity", "paper", "ALTER TABLE equity ADD COLUMN paper INTEGER DEFAULT 1"),
         # 第 127 轮。guard_state 是第 123 轮才建的表，线上那个库现在是【老表】，
@@ -663,6 +703,14 @@ class TradeDB:
         # 旧数据原样保留，可追溯。
         ("guard_state", "baseline_ts",
          "ALTER TABLE guard_state ADD COLUMN baseline_ts INTEGER DEFAULT 0"),
+        # ★★ T161（2026-12-06）：同一笔真实成交只许记一行。
+        #   起因是 12-05 那笔空仓被记了两次（id 93/94），本地仓量因此变成
+        #   0.052 而交易所只有 0.026 —— 用户看到的"0.052 止盈单"就是这个。
+        #   线上那个库早就有 trades 表，CREATE TABLE IF NOT EXISTS 不会给它
+        #   加这一列（上面 guard_state 那条注释已经吃过一次同样的亏）。
+        #   唯一索引不放在这里，在 _migrate 后面单独建：列必须先存在。
+        ("trades", "fill_key",
+         "ALTER TABLE trades ADD COLUMN fill_key TEXT DEFAULT ''"),
     )
 
     def _migrate(self) -> None:
@@ -671,6 +719,30 @@ class TradeDB:
             if column not in cols:
                 self._conn.execute(ddl)
                 logger.warning("数据库迁移：%s 表新增 %s 列", table, column)
+        # ★ T161：唯一索引必须等 fill_key 列迁移完再建，所以放在这里而不是
+        #   _MIGRATIONS 里。IF NOT EXISTS 让它可重复执行。
+        #
+        #   ★ 建索引可能失败：如果库里已经有重复的 fill_key（理论上不该有，
+        #     但手工插过数据就会），CREATE UNIQUE INDEX 会抛 IntegrityError。
+        #     这时**必须响亮地报出来而不是让进程起不来** —— 建索引失败意味着
+        #     "重复记账"这道闸现在是关着的，那是要人处理的事，不是重启能解决的。
+        #     所以：报 ERROR + 留一条 risk 记录，然后继续跑。
+        try:
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_trade_fill"
+                " ON trades(fill_key) WHERE fill_key <> ''")
+            self._conn.commit()
+        except Exception as e:
+            logger.error(
+                "trades.fill_key 唯一索引建不起来（重复记账这道闸现在是关着的）：%s", e)
+            try:
+                self._conn.execute(
+                    "INSERT INTO risk(ts,kind,detail) VALUES(?,?,?)",
+                    (int(time.time() * 1000), "trade_fill_index_missing",
+                     str(e)[:200]))
+                self._conn.commit()
+            except Exception:
+                pass
 
     def stop(self) -> None:
         self._stop.set()
@@ -694,6 +766,14 @@ class TradeDB:
         self._put(("fill", f))
 
     def log_trade(self, t: dict) -> None:
+        """记一笔交易。**调用方应当带 fill_key**（同一笔真实成交的唯一标识）。
+
+        ★★ T161（2026-12-06）：不带 fill_key 的行不参与唯一约束 ——
+          那个口子必须留着（老数据、还没接线的策略），但它同时意味着
+          "这一行不受重复记账保护"。所以新接线的地方一律要带：
+            · 挂单策略："P|" + thesis_id（一个 thesis 只许有一笔真实持仓）
+            · 趋势策略："T|" + 入场单的 order_id（交易所给的成交身份）
+        """
         self._put(("trade", t))
 
     def close_trade(self, t: dict) -> None:
@@ -874,19 +954,50 @@ class TradeDB:
                         (d.get("order_id"), d["ts"], d["symbol"], d["side"], d["price"],
                          d["qty"], d.get("fee", 0), d.get("fee_asset"), int(d.get("paper", 1))))
                 elif kind == "trade":
-                    c.execute(
-                        "INSERT INTO trades(symbol,side,qty,entry_ts,entry_price,exit_ts,exit_price,"
-                        "stop_price,target_price,pnl_gross,fee,pnl_net,mfe,mae,open_reason,"
-                        "close_reason,decision_id,max_hold_bars,paper,strategy,origin)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (d["symbol"], d["side"], d["qty"], d["entry_ts"], d["entry_price"],
-                         d.get("exit_ts"), d.get("exit_price"), d.get("stop_price"),
-                         d.get("target_price"), d.get("pnl_gross"), d.get("fee", 0),
-                         d.get("pnl_net"), d.get("mfe"), d.get("mae"),
-                         d.get("open_reason"), d.get("close_reason"),
-                         d.get("decision_id"), d.get("max_hold_bars"),
-                         int(d.get("paper", 1)), d.get("strategy", ""),
-                         d.get("origin", "")))
+                    # ★★ T161：同一笔真实成交只许记一行。
+                    #
+                    #   有 fill_key 时用 INSERT OR IGNORE —— 靠**唯一索引**拦，
+                    #   不靠"先查再插"（先查后插在重放/并发时有窗口，
+                    #   而且这里运行在单写线程里，查一次再插一次也不必更安全）。
+                    #   rowcount == 0 说明撞了唯一索引：那是**又想把同一笔成交
+                    #   记第二遍**，必须留痕，不能静默吞掉（否则我们会以为
+                    #   "从来没有重复"，就像这次一样没人发现）。
+                    _fk = str(d.get("fill_key") or "")
+                    cur = c.execute(
+                        ("INSERT OR IGNORE" if _fk else "INSERT") +
+                        " INTO trades(symbol,side,qty,entry_ts,entry_price,"
+                        "exit_ts,exit_price,stop_price,target_price,pnl_gross,"
+                        "fee,pnl_net,mfe,mae,open_reason,close_reason,decision_id,"
+                        "max_hold_bars,paper,strategy,origin,fill_key)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (d["symbol"], d["side"], d["qty"], d["entry_ts"],
+                         d["entry_price"], d.get("exit_ts"), d.get("exit_price"),
+                         d.get("stop_price"), d.get("target_price"),
+                         d.get("pnl_gross"), d.get("fee", 0), d.get("pnl_net"),
+                         d.get("mfe"), d.get("mae"), d.get("open_reason"),
+                         d.get("close_reason"), d.get("decision_id"),
+                         d.get("max_hold_bars"), int(d.get("paper", 1)),
+                         d.get("strategy", ""), d.get("origin", ""), _fk))
+                    if _fk and int(cur.rowcount or 0) == 0:
+                        # 拦下一次重复记账。写进 risk 表是为了**可审计**：
+                        # 这是"真实成交被记了两遍"的原始证据，比日志活得更久。
+                        logger.error(
+                            "重复记账被拦下：fill_key=%s（同一笔真实成交已有账目）",
+                            _fk)
+                        # ★ 留痕失败绝不能把整批记账回滚掉：_flush 是一个
+                        #   事务，这里抛出去的话，**连本该记的那一行也会丢**。
+                        #   为了报告错误而丢数据，比不报告更糟。
+                        try:
+                            c.execute(
+                                "INSERT INTO risk_events(ts,kind,detail)"
+                                " VALUES(?,?,?)",
+                                (int(time.time() * 1000),
+                                 "trade_duplicate_blocked",
+                                 ("fill_key=%s side=%s qty=%s entry_ts=%s"
+                                  % (_fk, d.get("side"), d.get("qty"),
+                                     d.get("entry_ts")))[:300]))
+                        except Exception as _e:
+                            logger.error("重复记账留痕失败：%s", _e)
                 elif kind == "trade_close":
                     # 按 entry_ts + side 精确定位那一笔未平仓，更新而不是插入。
                     #
@@ -914,22 +1025,35 @@ class TradeDB:
                     #   直接 c.rowcount 会抛 AttributeError，而它在 flush 线程里，
                     #   表现成"平仓了但库里没有已平记录"——比不报错更吓人。
                     _cur = c.cursor()
+                    # ★★ T162（2026-12-06）：这一列**必须显式写**。
+                    #   原来两条 UPDATE 都没有它 → 占位平仓（exit_price 抄入场价、
+                    #   盈亏记 0）会保留开仓时的默认值，于是 close_reason 写「价未知」
+                    #   而 exit_price_known=1，真实亏损在账面上看起来像打平。
+                    #
+                    #   ★ 单一来源：这个值的唯一依据是 **exit_price 本身**
+                    #     （0/None = 价未知，按入场价占位）。调用方传了就用它；
+                    #     没传就由 exit_price 推，绝不从 close_reason 的文案反推
+                    #     —— 自由文本不能当判据（那正是 12-04 改这一列的原因）。
+                    _k = d.get("exit_price_known")
+                    if _k is None:
+                        _k = 1 if d.get("exit_price") else 0
+                    _k = 1 if int(_k) else 0
                     if _tid:
                         _cur.execute(
                             "UPDATE trades SET exit_ts=?, exit_price=?, qty=?, pnl_gross=?,"
                             " fee=?, pnl_net=?, mfe=?, mae=?, close_reason=?,"
-                            " stop_price=?, target_price=? WHERE id=?",
+                            " stop_price=?, target_price=?, exit_price_known=? WHERE id=?",
                             (d.get("exit_ts"), d.get("exit_price"), d.get("qty"),
                              d.get("pnl_gross"),
                              d.get("fee", 0), d.get("pnl_net"), d.get("mfe"),
                              d.get("mae"),
                              d.get("close_reason"), d.get("stop_price"),
-                             d.get("target_price"), int(_tid)))
+                             d.get("target_price"), _k, int(_tid)))
                     else:
                         _cur.execute(
                             "UPDATE trades SET exit_ts=?, exit_price=?, qty=?, pnl_gross=?,"
                             " fee=?, pnl_net=?, mfe=?, mae=?, close_reason=?,"
-                            " stop_price=?, target_price=?"
+                            " stop_price=?, target_price=?, exit_price_known=?"
                             " WHERE id=(SELECT id FROM trades WHERE entry_ts=? AND side=?"
                             "            AND exit_ts IS NULL ORDER BY id DESC LIMIT 1)",
                             (d.get("exit_ts"), d.get("exit_price"), d.get("qty"),
@@ -937,7 +1061,7 @@ class TradeDB:
                              d.get("fee", 0), d.get("pnl_net"), d.get("mfe"),
                              d.get("mae"),
                              d.get("close_reason"), d.get("stop_price"),
-                             d.get("target_price"),
+                             d.get("target_price"), _k,
                              d["entry_ts"], d["side"]))
                     if _cur.rowcount == 0:
                         # 不是异常，但必须留痕：说明这一次平仓没有落到任何

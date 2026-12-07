@@ -49,11 +49,18 @@ class _Order(object):
 class _Ex(object):
     name = "live"
 
-    def __init__(self, existing=None, place_err=""):
+    def __init__(self, existing=None, place_err="", real_qty=None):
         self.placed = []
         self.cancelled = []
         self._existing = existing
         self._place_err = place_err
+        # T163：交易所**真实**持仓量。None = 不提供 position() 接口。
+        self._real_qty = real_qty
+
+    async def position(self):
+        if self._real_qty is None:
+            raise RuntimeError("no position")
+        return {"qty": self._real_qty}
 
     async def place_order(self, side, qty, **kw):
         self.placed.append(dict(kw, side=side, qty=qty))
@@ -306,3 +313,55 @@ def test_unpriced_close_is_not_silent():
     src = inspect.getsource(E.DecisionEngine._reconcile_positions)
     assert "position_closed_unpriced" in src, (
         "按入场价占位记账时没有留痕 —— 那笔交易的盈亏会静默变成 0")
+
+# ------------------------------------------- 3. 数量必须按真实持仓钳位（T163）
+
+def test_地板单数量按交易所真实持仓钳位():
+    """★★ T163 事故回归：algo 条件单**不会被交易所裁剪**。
+
+    实测（12-05）：本地账把同一笔仓位记了两次 → 本地 0.052，
+    交易所真实 0.026。止盈单（普通 LIMIT）被交易所裁成 0.026，
+    而地板单（STOP_MARKET，走 Algo 端点）**照单全收挂着 0.052**。
+    所以挂之前必须自己 min()。
+    """
+    ex = _Ex(real_qty=0.026)
+    st = _st(pos=_pos(qty=0.052), ex=ex)
+    _run(st._maintain_system_protection(100.0))
+    stops = [p for p in ex.placed if p.get("order_type") == "STOP_MARKET"]
+    assert stops, "地板单根本没挂出去"
+    assert stops[-1]["qty"] == pytest.approx(0.026), (
+        "地板单按本地量 %.6f 挂了，而交易所真实只有 0.026 —— "
+        "algo 单不会被裁剪，这就是那张数量错的保护单"
+        % stops[-1]["qty"])
+    assert "protection_qty_clamped" in [k for k, _ in st.db.risks], \
+        "钳位发生了却没留痕"
+
+
+def test_策略仓止盈单数量也按真实持仓钳位():
+    """止盈单交易所会裁剪，但依赖对方兜底会让本地账与交易所长期不一致。"""
+    ex = _Ex(real_qty=0.026)
+    st = _st(pos=_pos(qty=0.052), ex=ex)
+    raw = E.DecisionEngine.__dict__.get("_maintain_system_target")
+    setattr(st, "_maintain_system_target",
+            lambda *a: raw(st, *a))
+    st._is_pending = lambda: True
+    st._system_target_state = lambda: {}
+    st._query_system_target_order = None
+    st._book_system_target_fill = lambda *a, **kw: None
+    st._cancel_system_target_order = lambda *a, **kw: None
+    st._sweep_orphan_exit_orders = lambda *a, **kw: None
+    async def _none(*a, **kw):
+        return None
+
+    async def _ro_ok(*a, **kw):
+        return True
+    st._verify_reduce_only = _ro_ok
+    st._find_system_target_on_exchange = _none
+    st._cancel_system_target_order = _none
+    st._sweep_orphan_exit_orders = _none
+    st._book_system_target_fill = _none
+    _run(st._maintain_system_target(100.0))
+    lim = [p for p in ex.placed if p.get("order_type") == "LIMIT"]
+    assert lim, "止盈单根本没挂出去"
+    assert lim[-1]["qty"] == pytest.approx(0.026), (
+        "止盈单按本地量 %.6f 挂了，而交易所真实只有 0.026" % lim[-1]["qty"])

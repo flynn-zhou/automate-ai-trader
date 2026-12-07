@@ -548,6 +548,97 @@ def pending_client_id(thesis_id) -> str:
     return cid
 
 
+async def _clamp_qty_to_real_pos(ex, log_risk, qty: float, what: str,
+                                 step: float = 0.0) -> float:
+    """下单前用**交易所真实持仓**钳住数量。
+
+    ★★ T163（2026-12-06 事故）：同一个 reduceOnly 参数，两个端点行为不同。
+
+      实测证据（12-05）：本地账把一笔仓位记了两次（trades 93/94，各 0.026），
+      于是本地仓量是 0.052，而交易所真实只有 0.026：
+        · 普通 LIMIT reduceOnly 止盈单 → 交易所按真实仓位**裁剪**成 0.026
+          （475 张 AI-TPT-* 全是 0.026，没有一张是 0.052）
+        · Algo 条件单 STOP_MARKET  → 交易所**照单全收**，地板单挂着 0.052
+          （AI-SLP-1796449815341 = algoId 3000002500005544，quantity 0.052）
+
+      以为"反正交易所会兜"就会在 algo 侧挂出一张数量错的保护单。
+      所以：**自己先 min()**，不指望交易所帮我们兜底。
+
+    ★ 查不清（网络失败 / 没有 position 接口）时返回原值而不是 0：
+      不挂保护单比数量偏大危险得多 —— 但必须**明确记一条 WARNING**，
+      让"这次数量没经过核对"在日志里可查。静默放过就是第 5 类
+      （失败被吞掉，看起来一切正常）。
+
+    ★ 为什么是模块级函数而不是 self 的方法：本仓库的测试用 SimpleNamespace
+      冒充 self 来直接测这些维护函数，加一个 self 方法就要改十几个测试的
+      绑定表；而这个逻辑本来就不依赖引擎状态（只要 ex / step / 日志）。
+      纯函数也才测得住。
+    """
+    try:
+        pfn = getattr(ex, "position", None)
+        if pfn is None:
+            return float(qty)
+        pos = await pfn()
+        real = abs(float((pos or {}).get("qty") or 0.0))
+    except Exception as e:                                  # noqa: BLE001
+        logger.warning(
+            "[%s] 取不到交易所真实持仓（%s）→ 数量 %.6f **未经核对**",
+            what, str(e)[:80], float(qty))
+        return float(qty)
+    if real <= 0:
+        # 交易所上已经没有仓位：交给调用方的"无仓"分支去撤单，
+        # 这里不改数量（改了也没意义，下一轮自己会收敛）。
+        return float(qty)
+    if float(qty) > real + 1e-12:
+        clamped = real
+        if step > 0:
+            # 向下取整到步长：宁可少一个步长，也不许超量。
+            clamped = round(float(int(real / step + 1e-9)) * step, 12)
+        if clamped <= 0:
+            clamped = real
+        logger.warning(
+            "[%s] 本地手数 %.6f > 交易所真实持仓 %.6f → 按真实持仓挂 %.6f",
+            what, float(qty), real, float(clamped))
+        try:
+            log_risk(
+                "protection_qty_clamped",
+                "%s: 本地 %.6f → 真实 %.6f（本地账与交易所不一致，已按真实值挂单）"
+                % (what, float(qty), real))
+        except Exception:                                   # noqa: BLE001
+            pass
+        return float(clamped)
+    return float(qty)
+
+
+def _trend_fill_key(fill, symbol: str, side_txt: str, now_ms: int) -> str:
+    """趋势仓的「这笔真实成交」身份：优先交易所给的 order_id。
+
+    ★★ T161（2026-12-06）：同一笔真实成交只许记一行。趋势路径没有 thesis
+      可依，交易所的 order_id 就是最硬的成交身份。
+
+    ★ 拿不到 order_id 时（模拟盘、老执行器）退化成 symbol|side|entry_ts：
+      仍然是「这笔入场」的身份，不会把同一笔记成两行。退化的代价只是
+      「同一毫秒、同向的两个理论仓位会被判成重复」—— 实际不可能发生，
+      而另一条路（干脆不给 fill_key）等于把这些行放进不受保护的口子，
+      那正是我们要堵的东西。
+    """
+    oid = str(getattr(fill, "order_id", "") or "")
+    if oid:
+        key = "T|" + oid
+    else:
+        key = "T|%s|%s|%d" % (symbol, side_txt, int(now_ms or 0))
+    return key[:120]
+
+
+def _pending_fill_key(thesis_id) -> str:
+    """挂单策略的「这笔真实成交」身份：它自己那份 thesis。
+
+    ★★ T161：一个 thesis 至多对应一笔真实持仓。12-05 那笔空仓被记了两次
+      （id 93/94），两次 entry_ts 差 10 分钟（重挂单时刻）—— 按时间戳去重
+      拦不住，只有 thesis 身份拦得住。
+    """
+    return ("P|%s" % (thesis_id or ""))[:120]
+
 def pending_close_client_id(thesis_id) -> str:
     """挂单策略**平仓**市价单的 clientOrderId：AI-cls-<12 位哈希>。
 
@@ -8181,6 +8272,12 @@ class DecisionEngine:
                 "stop_price": stop, "target_price": target,
                 "fee": open_fee, "open_reason": PENDING_FILL_REASON, "paper": 0,
                 "strategy": self.tcfg.strategy, "origin": "system",
+                # ★★ T161：同一笔真实成交只许记一行。
+                #   挂单策略的身份是**它自己那份 thesis**：一个 thesis 至多
+                #   对应一笔真实持仓。12-05 那笔空仓被记了两次（id 93/94），
+                #   两次的 entry_ts 差 10 分钟（重挂单时刻）—— 所以按时间戳
+                #   去重根本拦不住，只有 thesis 身份拦得住。
+                "fill_key": ("P|%s" % th.thesis_id)[:120],
                 "max_hold_bars": self.tcfg.max_hold_bars})
         except Exception as e:
             logger.error("[挂单] %s 成交落账失败：%s", th.thesis_id, e, exc_info=True)
@@ -10264,7 +10361,14 @@ class DecisionEngine:
                            "max_hold_bars": plan.max_hold_bars or self.tcfg.max_hold_bars,
                            "open_reason": sig["reason"][:300], "fee": fill.fee,
                            "paper": 1 if self.ex.name == "paper" else 0,
-                           "strategy": self.tcfg.strategy, "origin": "system"})
+                           "strategy": self.tcfg.strategy, "origin": "system",
+                           # ★★ T161：趋势仓的身份是**入场单的交易所 order_id**。
+                           #   拿不到 order_id（模拟盘/老执行器）就退化成
+                           #   symbol|side|entry_ts —— 仍然是"这笔入场"的身份，
+                           #   不会把同一笔记成两行；而退化的代价只是同毫秒同向
+                           #   的两个理论仓位会被判成重复，实际不可能发生。
+                           "fill_key": _trend_fill_key(
+                               fill, self.tcfg.symbol, side_txt, now_ms)})
         # 启动对账到这里才算兑现。不在这里清掉的话，标志会一直挂着：
         # 这笔仓一旦靠熔断止损平掉而价格仍在均线上方，就会立刻无条件补回，
         # 绕过"必须等下一根 4h 才能重入"的规则。
@@ -10996,6 +11100,8 @@ class DecisionEngine:
                    (self.pos or {}).get("qty") or "?"),
                 key="close_now_failed", min_gap_s=60)
 
+
+
     async def _maintain_system_protection(self, price: float) -> None:
         """确保**策略仓**在交易所侧有一张地板单。幂等，失败只记事件不抛。
 
@@ -11116,6 +11222,14 @@ class DecisionEngine:
                     return
                 if st2.get("oid"):
                     await self._cancel_system_stop_order("重启后参数已变")
+
+        # ★★ T163：algo 条件单**不会被交易所裁剪**（实测 AI-SLP 挂着 0.052
+        #   而真实持仓 0.026），所以必须自己先按真实持仓钳住。
+        qty = await _clamp_qty_to_real_pos(
+            self.ex, self.db.log_risk, qty, "地板单", step)
+        if qty <= 0:
+            await self._cancel_system_stop_order("按真实持仓钳位后手数不足")
+            return
 
         try:
             order, err = await place_fn(
@@ -11697,6 +11811,16 @@ class DecisionEngine:
         self._target_seq = int(getattr(self, "_target_seq", 0) or 0) + 1
         if int(self._target_seq) > 1:
             cid = "%s-%d" % (base_cid, int(self._target_seq))
+        # ★★ T163：与地板单同理 —— 下单前按**交易所真实持仓**钳住数量。
+        #   止盈单（普通 LIMIT）交易所确实会裁剪，但依赖对方兜底意味着
+        #   "本地记录的量"与"交易所上的量"长期不一致，而这个不一致正是
+        #   12-05 那次事故的根。自己先 min()，账和交易所才对得上。
+        qty = await _clamp_qty_to_real_pos(
+            self.ex, self.db.log_risk, qty, "止盈单", step)
+        if qty <= 0:
+            await self._cancel_system_target_order("按真实持仓钳位后手数不足")
+            return
+
         try:
             order, err = await place_fn(
                 close_side, qty, order_type="LIMIT", price=target_q,

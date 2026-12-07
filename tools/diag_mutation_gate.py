@@ -400,6 +400,28 @@ MUTATIONS = [
         "tests/test_position_mult.py",
     ),
     (
+        # ★ 2026-12-08：样本模式量能表被误写成常态表 → 「放松闸攒样本」变成
+        #   「什么都没发生」，而模式开关显示是开着的。
+        "样本模式_量能表没放松",
+        "ai_trader/trading/pending_plan.py",
+        "    return dict(SAMPLE_VOL_MULT_BY_TAG if on else WINDOW_VOL_MULT_BY_TAG)",
+        "    return dict(WINDOW_VOL_MULT_BY_TAG)",
+        "样本模式打开了但量能门槛没变松：用户以为在攒样本，实际一笔都没多开，"
+        "而开关、日志、配置页全都显示「已开启」",
+        "tests/test_sample_mode.py",
+    ),
+    (
+        # ★ 2026-12-08：预算打穿后只在内存里关、不写回库 → 重启即复活，
+        #   等于「带预算上限」这个承诺不成立。
+        "样本模式_预算打穿不写回库",
+        "ai_trader/trading/engine.py",
+        "            st.set_sample_mode(False)",
+        "            pass",
+        "预算打穿只写内存 → 重启一次模式复活、预算重新可用："
+        "所谓的「硬上限」变成可以靠重启无限续杯",
+        "tests/test_sample_mode.py",
+    ),
+    (
         # ★ 2026-12-07（死锁）：-2022 说明仓位已不存在，不许计入平仓失败。
         "平仓_2022算作失败",
         "ai_trader/trading/engine.py",

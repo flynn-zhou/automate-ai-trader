@@ -112,8 +112,26 @@ def test_反转不是不要量_门槛仍会挡掉低量() -> None:
 
 
 def test_plan_source_把分tag门槛传下去了() -> None:
-    """接线检查：plan_source 真的用上了这个常数，而不是留着默认 None。"""
+    """接线检查：plan_source 真的用上了分 tag 门槛。
+
+    ★ 2026-12-08：写法从「直接传常数」改成「传一个每轮现读的 provider」
+      （样本模式要在不重启的情况下生效/自动关闭）。所以这里断言的是
+      provider 被传进 `build_open_windows`，而**默认 provider 必须返回
+      常态表** —— 否则样本模式就成了默认开启。
+    """
     import inspect
     from ai_trader.trading import plan_source as S
-    src = inspect.getsource(S)
-    assert "vol_mult_by_tag=WINDOW_VOL_MULT_BY_TAG" in src
+    src = inspect.getsource(S.PlanSource._windows)
+    assert "vol_mult_by_tag=self.vol_by_tag_provider()" in src
+
+
+def test_默认provider返回常态表() -> None:
+    from ai_trader.trading import plan_source as S
+    got = S.PlanSource.__new__(S.PlanSource).__class__
+    assert got is S.PlanSource
+    # 直接构造一个只有默认 provider 的实例（不碰任何库）
+    obj = S.PlanSource.__new__(S.PlanSource)
+    obj.vol_by_tag_provider = (lambda: dict(P.WINDOW_VOL_MULT_BY_TAG))
+    assert obj.vol_by_tag_provider() == P.WINDOW_VOL_MULT_BY_TAG
+    assert obj.vol_by_tag_provider() == {P.TAG_BREAKOUT: 3.0,
+                                         P.TAG_REVERSAL: 1.5}

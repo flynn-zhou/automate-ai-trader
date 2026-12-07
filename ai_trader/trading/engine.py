@@ -354,6 +354,91 @@ def _risk_scale_for(kind: Any) -> float:
     return _E.risk_scale_for(kind)
 
 
+def _P_sample_scale(kind: Any, sample_on: bool) -> float:
+    """形态系数 × 样本模式折数。**唯一算法**，不在调用点各写一遍。
+
+    ★ 抽出来是为了可断言：`position_mult_for(kind) * 0.5` 直接写在
+      `_pending_place` 里，测试只能读源码字符串；抽成纯函数后可以
+      直接喂数值验算「模式关时必须恰好等于形态系数」。
+
+    ★ 第二参数是**布尔**而不是那个折数本身：若按「折数 != 1.0」反推模式
+      是否打开，一旦有人把 `sizing.sample_scale` 配成 1.0（想「只放松量能
+      闸、不缩仓」这种合理组合），模式就会被误判成关。
+    """
+    from . import pending_plan as _P
+    return _P.sample_position_scale(bool(sample_on),
+                                    _P.position_mult_for(kind))
+
+
+def _sample_mode_state(engine: Any) -> Dict[str, Any]:
+    """样本生成模式的**生效状态**（含预算闸）。每轮现算，不缓存。
+
+    Returns:
+        ``{on, scale, vol_by_tag, cum_r, n, budget_r, halted}``。
+        `on` 是**最终生效值**：预算打穿后这里是 False，即使库里的开关
+        还是 1 —— 并且会就地把它写回 0。
+
+    ★★ 为什么「关」要写回库而不是只在内存里：预算打穿是**持久事实**。
+      只放内存的话重启一次模式就复活，等于预算没有上限；用户要的是
+      「带预算上限」，所以它必须活过重启。
+
+    ★ 为什么 cum_r 与 on 必须在同一个函数里算：分开算会出现「计划源按
+      已关的表建窗口、定仓按还开着的系数缩仓」这种半开半关，不报错。
+    """
+    from . import pending_plan as _P
+    st = getattr(engine, "settings", None)
+    off = {"on": False, "scale": 1.0,
+           "vol_by_tag": _P.sample_vol_by_tag(False),
+           "cum_r": 0.0, "n": 0, "budget_r": 0.0, "halted": False}
+    if st is None:
+        return off
+    try:
+        cfg = st.sample_mode()
+    except Exception as e:            # 配置读坏了不许把下单路径打挂
+        logger.warning("样本模式配置读取失败，按关闭处理：%s", str(e)[:120])
+        return off
+    if not cfg.get("on"):
+        return off
+    db = getattr(engine, "db", None)
+    cum_r, n = 0.0, 0
+    if db is not None and hasattr(db, "realized_r_since"):
+        try:
+            cum_r, n = db.realized_r_since(int(cfg.get("start_ts") or 0))
+        except Exception as e:
+            logger.warning("样本模式预算统计失败（按未超预算处理）：%s",
+                           str(e)[:120])
+    budget = float(cfg.get("budget_r") or 0.0)
+    if _P.sample_budget_exhausted(cum_r, budget):
+        try:
+            st.set_sample_mode(False)
+        except Exception as e:
+            logger.error("样本模式预算打穿后写回失败：%s", str(e)[:120])
+        logger.warning("【样本模式】硬预算打穿：累计净 %.2fR（%d 笔）≤ -%.2fR，"
+                       "已自动关闭。要重新打开请同时重置预算。",
+                       cum_r, n, abs(budget))
+        try:
+            db.log_risk("sample_mode_budget_halt",
+                        "cum_r=%.3f n=%d budget=%.2f" % (cum_r, n, budget))
+        except Exception:
+            pass
+        try:
+            engine._push("【样本模式已自动关闭】",
+                         "累计净 %.2fR（%d 笔）打穿硬预算 %.0fR。\n"
+                         "量能门槛与仓位已退回常态；要再开请重置预算。"
+                         % (cum_r, n, abs(budget)),
+                         key="sample_mode_halt", min_gap_s=600)
+        except Exception:
+            pass
+        out = dict(off)
+        out.update({"cum_r": cum_r, "n": n, "budget_r": budget,
+                    "halted": True})
+        return out
+    return {"on": True,
+            "scale": float(cfg.get("scale") or _P.SAMPLE_POSITION_SCALE),
+            "vol_by_tag": _P.sample_vol_by_tag(True),
+            "cum_r": cum_r, "n": n, "budget_r": budget, "halted": False}
+
+
 def _position_mult_for(kind: Any) -> float:
     """按计划形态取**仓位系数**（1.0 = 全额，0.5 = 半仓）。
 
@@ -8963,8 +9048,13 @@ class DecisionEngine:
                 getattr(thesis_obj, "kind", "")),
                 # ★ 仓位系数按 kind 定（三引线/倒V 半仓）。
                 #   与 risk_scale 分开存：那个管档数，这个管预算。
-                "position_mult": _position_mult_for(
-                    getattr(thesis_obj, "kind", "")),
+                # ★★ 再乘样本模式的折数（模式打开时再半仓）。两者**相乘**，
+                #   用 `pending_plan.sample_position_scale` 一处算，
+                #   不在调用点写 `* 0.5` —— 否则「模式关了还在减半」这种
+                #   错要靠日志才能发现。
+                "position_mult": _P_sample_scale(
+                    getattr(thesis_obj, "kind", ""),
+                    bool(_sample_mode_state(self).get("on"))),
                 "min_qty": _min_qty_for(
                     getattr(thesis_obj, "kind", ""),
                     _capital_or_zero(self)),

@@ -149,8 +149,20 @@ class PlanSource:
                  kbar_db: str = DEFAULT_KBAR_DB,
                  range_db: str = DEFAULT_RANGE_DB,
                  symbol: str = "BTCUSDT",
-                 lookback_15m: Optional[int] = LOOKBACK_15M):
+                 lookback_15m: Optional[int] = LOOKBACK_15M,
+                 vol_by_tag_provider=None):
+        """
+        Args:
+            vol_by_tag_provider: ``() -> Dict[str, float]``，每轮现读的
+                量能门槛表。默认返回常态表 `WINDOW_VOL_MULT_BY_TAG`。
+
+                ★ 为什么是**可调用**而不是一个值：样本生成模式会在预算打穿时
+                  **自己关掉**，那个「关」必须能被每轮读到；写成构造时的值
+                  就变成「改完要重启」，而重启会让模式复活。
+        """
         self.book_provider = book_provider
+        self.vol_by_tag_provider = (vol_by_tag_provider
+                                    or (lambda: dict(WINDOW_VOL_MULT_BY_TAG)))
         self.kbar_db = kbar_db
         self.range_db = range_db
         self.symbol = symbol
@@ -289,7 +301,7 @@ class PlanSource:
         return P.build_open_windows(
             [_H1Bar(b, vols) for b in b1h], tag_of, line_of,
             vol_mult=WINDOW_VOL_MULT, vol_win=WINDOW_VOL_WIN,
-            vol_mult_by_tag=WINDOW_VOL_MULT_BY_TAG,
+            vol_mult_by_tag=self.vol_by_tag_provider(),
             extra_bars=P.WINDOW_EXTRA_BARS)
 
     # ------------------------------------------------- break_support（1h）

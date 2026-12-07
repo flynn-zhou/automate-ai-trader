@@ -1189,6 +1189,68 @@ POSITION_MULT: Dict[str, float] = {
 }
 
 
+#: ★★ 样本生成模式（2026-12-08 用户裁决「上带预算上限的版本」）。
+#:
+#: 用户原话：「全部上生产…我们要测生产策略，目前一天开不了几单！」
+#: 目标是**攒样本/跑通路径**，所以要一个能把闸临时放松的开关；
+#: 但放松不能无上限 —— 同时挂一个硬预算，亏到就自动关。
+#:
+#: 放开的档位取自实测（`tools/bt_window_volgate.py`，125 天）：
+#:   量能门槛 3.0（常态）  窗口 36  97 笔  0.78/天  净 +0.047
+#:   量能门槛 1.0（模式）  窗口 58 158 笔  1.27/天  净 +0.042
+#: 也就是说：样本量 +63%，期望基本不变（+0.047 → +0.042 在噪声内）。
+#: ★ 注意这是**单变量**实测（两 tag 同一门槛），不是分别取 1.0 的叠加。
+SAMPLE_VOL_MULT_BY_TAG: Dict[str, float] = {TAG_BREAKOUT: 1.0,
+                                            TAG_REVERSAL: 1.0}
+
+#: 模式打开时所有仓位**再乘**这个系数。
+#: 用户口径是「回测数据不好的减半」，模式本来就是为攒样本而多开单，
+#: 所以再打五折 —— 半仓 × 半仓 = 常态的四分之一风险。
+SAMPLE_POSITION_SCALE = 0.5
+
+#: 硬预算（R）。累计净 R 亏到这个数就自动关模式。
+#: 50R 的含义：按常态 1R ≈ 8U（生产 sizing.risk_pct=8）算约 400U，
+#: 相对 100U 本金是 4 倍 —— 足够跑出几百笔样本，又不至于归零。
+DEFAULT_SAMPLE_BUDGET_R = 50.0
+
+
+def sample_vol_by_tag(on: bool) -> Dict[str, float]:
+    """当前该用哪张量能门槛表。`on=True` → 样本模式（更松）。
+
+    ★ 返回**副本**：调用方（plan_source / web）可能改动它，
+      而模块级常量是唯一来源，不许被就地改。
+    """
+    return dict(SAMPLE_VOL_MULT_BY_TAG if on else WINDOW_VOL_MULT_BY_TAG)
+
+
+def sample_position_scale(on: bool, extra: float = 1.0) -> float:
+    """当前该用的仓位倍数（样本模式下再打五折）。
+
+    Args:
+        on: 样本模式是否生效。
+        extra: 形态系数（`position_mult_for`），两者**相乘**。
+    """
+    base = float(extra if extra and extra > 0 else 1.0)
+    return base * (SAMPLE_POSITION_SCALE if on else 1.0)
+
+
+def sample_budget_exhausted(cum_r: float, budget_r: float) -> bool:
+    """累计净 R 是否已经打穿硬预算。
+
+    ★ 预算 <= 0 视为**不设限**（返回 False），而不是「立刻用完」——
+      把 0 当成「一有亏损就关」会让模式永远开不起来，而配置页上一个空值
+      正是 0。
+    """
+    try:
+        b = float(budget_r)
+        c = float(cum_r)
+    except (TypeError, ValueError):
+        return False
+    if not (b > 0):
+        return False
+    return c <= -abs(b)
+
+
 def position_mult_for(kind: Any) -> float:
     """这条形态的**仓位系数**（1.0 = 全额风险，0.5 = 半仓）。唯一来源。
 

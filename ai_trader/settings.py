@@ -29,7 +29,7 @@ import sqlite3
 import threading
 
 from .dbutil import synchronized
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from .config import DEFAULT_SURPRISE_PTS
 from .trading.sizing import SizingConfig, derive
@@ -64,6 +64,20 @@ K_LEVERAGE = "sizing.leverage"
 #:
 #:   0 = **未设置**，此时反包K 沿用 `K_RISK`（与改动前行为逐字一致）。
 K_RISK_ENGULF = "sizing.risk_pct_engulf"
+
+#: ★★ 样本生成模式（2026-12-08 用户裁决「上带预算上限的版本」）。
+#:
+#: 五个键分开存，而不是塞进一个 JSON —— 这样配置页逐个可见、
+#: 也能单独改（比如只调预算不关模式）。
+K_SAMPLE_MODE = "sizing.sample_mode"          # 0/1
+K_SAMPLE_BUDGET_R = "sizing.sample_budget_r"  # 硬预算（R）
+K_SAMPLE_SCALE = "sizing.sample_scale"        # 模式下的仓位倍数
+K_SAMPLE_VOL_MULT = "sizing.sample_vol_mult"  # 模式下的量能门槛
+K_SAMPLE_START_TS = "sizing.sample_start_ts"  # 预算起算时间（ms）
+
+DEFAULT_SAMPLE_BUDGET_R = 50.0
+DEFAULT_SAMPLE_SCALE = 0.5
+DEFAULT_SAMPLE_VOL_MULT = 1.0
 #: ★ 惊喜K线阈值（点）。用户要求它在 Web 上可改：
 #:   「500 会调整的，放在 web 配置里面」。
 K_SURPRISE = "strategy.surprise_pts"
@@ -159,6 +173,60 @@ class SettingsStore:
         return {K_CAPITAL: float(self.get(K_CAPITAL, DEFAULTS[K_CAPITAL])),
                 K_RISK: float(self.get(K_RISK, DEFAULTS[K_RISK])),
                 K_LEVERAGE: float(self.get(K_LEVERAGE, DEFAULTS[K_LEVERAGE]))}
+
+    # ---------- 样本生成模式（2026-12-08）----------
+    #
+    # ★ 为什么单独一组键而不是并进 sizing()：`sizing()` 的三元组被
+    #   validate() / apply_to() / Web 预览共同依赖，往里加键会牵动校验规则。
+    #   这与 `risk_pct_engulf` 的处理理由相同 —— 只做「读几个可选键」这件事。
+    @synchronized
+    def sample_mode(self) -> Dict[str, Any]:
+        """样本生成模式的当前配置。**只读配置，不判预算**。
+
+        Returns:
+            ``{on, scale, vol_mult, budget_r, start_ts}``。
+            `on` 为 False 时其余字段仍然是**配置值**（不是 1.0）——
+            调用方按 `on` 决定用不用它们，不要在这里抹平。
+        """
+        def _num(key: str, default: float) -> float:
+            try:
+                return float(self.get(key, default))
+            except (TypeError, ValueError):
+                return float(default)
+
+        raw_on = self.get(K_SAMPLE_MODE, 0)
+        try:
+            on = bool(int(raw_on or 0))
+        except (TypeError, ValueError):
+            on = bool(raw_on)
+        return {"on": on,
+                "scale": _num(K_SAMPLE_SCALE, DEFAULT_SAMPLE_SCALE),
+                "vol_mult": _num(K_SAMPLE_VOL_MULT, DEFAULT_SAMPLE_VOL_MULT),
+                "budget_r": _num(K_SAMPLE_BUDGET_R, DEFAULT_SAMPLE_BUDGET_R),
+                "start_ts": int(_num(K_SAMPLE_START_TS, 0.0))}
+
+    @synchronized
+    def set_sample_mode(self, on: bool, now_ms: int = 0,
+                        budget_r: Optional[float] = None,
+                        scale: Optional[float] = None,
+                        vol_mult: Optional[float] = None) -> None:
+        """打开/关闭样本模式。打开时**记下起点时间**（预算从那之后算）。
+
+        ★ 起点时间只在「由关变开」时写入：反复调用不会把预算窗口往后推，
+          否则一个自动重试就能把已亏掉的 R 洗掉。
+        """
+        was_on = bool(self.sample_mode()["on"])
+        self.put(K_SAMPLE_MODE, 1 if on else 0)
+        if budget_r is not None:
+            self.put(K_SAMPLE_BUDGET_R, float(budget_r))
+        if scale is not None:
+            self.put(K_SAMPLE_SCALE, float(scale))
+        if vol_mult is not None:
+            self.put(K_SAMPLE_VOL_MULT, float(vol_mult))
+        if on and not was_on:
+            self.put(K_SAMPLE_START_TS, int(now_ms or 0))
+        if not on:
+            self.put(K_SAMPLE_START_TS, 0)
 
     @synchronized
     def risk_pct_engulf(self) -> float:

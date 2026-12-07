@@ -14,7 +14,7 @@ import queue
 import sqlite3
 import threading
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -1429,6 +1429,56 @@ class TradeDB:
                  "entry_price": r[5], "exit_ts": r[6], "exit_price": r[7], "pnl_gross": r[8],
                  "fee": r[9], "pnl_net": r[10], "close_reason": r[11], "paper": r[12]}
                 for r in rows]
+
+    def realized_r_since(self, since_ts: int = 0) -> Tuple[float, int]:
+        """`since_ts` 之后已平仓交易的**累计净 R** 与笔数（样本模式预算用）。
+
+        R 的定义：`pnl_net / (|entry_price - stop_price| x qty)`，
+        也就是「这笔单实际亏了它是预期风险 R 的几倍」。
+
+        ★★ 两条口径必须写清楚，否则这个数会悄悄骗人：
+
+          1. **`stop_price <= 0` 的行整笔排除**。这类是「实盘对账接管」
+             的用户手工仓位（stop=0、target=0），它们的 R 无定义；
+             把它们按 0 计入会让分母为 0（除零）或让预算被别人的仓位吃掉。
+             排除是刻意的，不是漏了。
+          2. **只算 `since_ts` 之后平仓的**（`exit_ts >= since_ts`）。
+             样本模式的预算从「模式打开那一刻」开始算，
+             不把历史亏损也算进来 —— 否则一开模式就已经超预算。
+             `since_ts=0` = 全历史。
+
+        ⚠ 手续费已经含在 `pnl_net` 里，所以这个 R 是**净** R。
+        """
+        c = self._ro()
+        try:
+            rows = c.execute(
+                "SELECT pnl_net, entry_price, stop_price, qty FROM trades"
+                " WHERE exit_ts IS NOT NULL AND exit_ts >= ?",
+                (int(since_ts or 0),)).fetchall()
+        finally:
+            c.close()
+        total = 0.0
+        n = 0
+        for pnl_net, entry, stop, qty in rows:
+            try:
+                e = float(entry or 0.0)
+                s = float(stop or 0.0)
+                q = float(qty or 0.0)
+                # ★★ `stop_price <= 0` 必须**显式**排除，不能只判 d <= 0。
+                #   接管仓是 stop=0、entry=100 这种组合，
+                #   `|100 - 0| x 0.01 = 1.0 > 0` —— 只判 d<=0 会把它放进来，
+                #   然后那笔 −50U 的浮亏被记成 **−50R**，一次就把预算打穿。
+                #   这个 bug 是被 tests/test_sample_mode.py 抓住的。
+                if s <= 0 or q <= 0:
+                    continue          # 无止损/无数量：R 无定义，整笔排除
+                d = abs(e - s) * q
+                if d <= 0:
+                    continue
+                total += float(pnl_net or 0.0) / d
+                n += 1
+            except (TypeError, ValueError):
+                continue
+        return total, n
 
     def last_equity(self) -> Optional[dict]:
         c = self._ro()

@@ -34,6 +34,7 @@ from .trading.pending_thesis_store import PendingThesisStore
 from .store import Store
 from .trade_db import TradeDB
 from .trading.engine import DecisionEngine
+from .trading import engine as _engine_mod
 from .web.app import create_app
 from .ws_server import BoardServer
 
@@ -97,11 +98,20 @@ def kbar_view_for(cfg):
     return v
 
 
-def pending_source_for(cfg, book_provider):
+def pending_source_for(cfg, book_provider, sample_state=None):
     """计划源；库不存在时返回 None。
 
     没它引擎就永远不会有新计划（它只推进已存在的预期）——
     而「没信号」和「没源头」在事后完全一样。
+
+    Args:
+        sample_state: ``() -> dict``，返回样本模式的**生效状态**
+            （`engine._sample_mode_state`）。只有它给了 `vol_by_tag` 时
+            才用样本模式的量能表。
+
+            ★ 为什么用回调而不是一个布尔：预算打穿时状态会自己变回关闭，
+              而计划源每轮都要看到那个「已关」。传布尔就只能在构造时定一次。
+            ★ 取不到/抛异常时**一律回落常态表**（绝不静默放松）。
     """
     from .trading.plan_source import PlanSource, resolve_range_db
 
@@ -122,8 +132,23 @@ def pending_source_for(cfg, book_provider):
         return None
 
     symbol = str(getattr(cfg.trading, "symbol", "") or "BTCUSDT")
+    # ★★ 样本生成模式：量能门槛表每轮现读，且与定仓用**同一份**生效状态。
+    #   预算打穿时会就地关掉，计划源必须看到那个「已关」，否则会出现
+    #   「窗口按松闸建、仓位按常态缩」的半开半关。
+    def _vol_by_tag():
+        try:
+            if sample_state is not None:
+                v = (sample_state() or {}).get("vol_by_tag")
+                if v:
+                    return v
+        except Exception:                 # 取不到就按常态，绝不静默放松
+            logger.warning("样本模式量能表读取失败，回落常态门槛")
+        from .trading import pending_plan as _P
+        return _P.sample_vol_by_tag(False)
+
     src = PlanSource(book_provider=book_provider, kbar_db=kbar_db,
-                     range_db=range_db, symbol=symbol)
+                     range_db=range_db, symbol=symbol,
+                     vol_by_tag_provider=_vol_by_tag)
 
     # ---- 区间「突破失败·反包」延续（`fbk_continue`）----
     # ★ 为什么是「组合」而不是塞进 `PlanSource.plans`：
@@ -498,7 +523,12 @@ async def run(cfg, seconds: int = 0, with_web: bool = True,
         # ★ S5：K 线演化视图（出场三道闸的输入）
         kbar_view = kbar_view_for(cfg)
         # ★ 计划源（不接就永远不会有新计划）
-        plan_source = pending_source_for(cfg, lines)
+        # ★ engine 此刻还是 None（下一段才构造），但 lambda 在**调用时**求值，
+        #   那时 engine 已经就位。显式判空：早于构造被调用时按常态处理。
+        plan_source = pending_source_for(
+            cfg, lines,
+            sample_state=lambda: (_engine_mod._sample_mode_state(engine)
+                                  if engine is not None else None))
         # ★★ 2026-11-30（INV-3 生产边界）：kill switch 从这里起**真的生效**。
         #
         #   为什么 kill switch 现在就上线、而上限先不上线：

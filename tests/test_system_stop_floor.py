@@ -114,7 +114,9 @@ def _st(pos=None, ex=None):
               "_close_stopped_now",
               "_maintain_system_protection", "_resolve_closed_slot_price",
               "_algo_fill_price", "_stop_fail_once",
-              "_adopted_stop_cid", "_adopted_stop_state"):
+              "_adopted_stop_cid", "_adopted_stop_state",
+              # T170：-2022 之后立刻对账并收口
+              "_reconcile_after_reduce_only"):
         raw = E.DecisionEngine.__dict__.get(n)
         if isinstance(raw, staticmethod):
             setattr(st, n, raw.__func__)
@@ -365,3 +367,54 @@ def test_策略仓止盈单数量也按真实持仓钳位():
     assert lim, "止盈单根本没挂出去"
     assert lim[-1]["qty"] == pytest.approx(0.026), (
         "止盈单按本地量 %.6f 挂了，而交易所真实只有 0.026" % lim[-1]["qty"])
+
+# ------------------------------------- 4. -2022 = 仓位已经没了（T170）
+
+_RO_ERR = 'HTTP 400 /fapi/v1/order: {"code":-2022,"msg":"ReduceOnly Order is rejected."}'
+
+
+def test_地板单遇2022立刻对账且不重试():
+    """★★ T170 事故回归：15:35–15:42 那 31 条「立即平仓未成功」。
+
+    仓位已经被自己地板单平掉，交易所回 -2022。此时继续重试
+    **永远不会成功**，只会每 3 秒烧一次请求。必须立刻对账、确认无仓、
+    清掉本地槽位并收口。
+    """
+    ex = _Ex(place_err=_RO_ERR, real_qty=0.0)
+    st = _st(pos=_pos(), ex=ex)
+    st._is_pending = lambda: True
+    called = {"n": 0}
+
+    async def _rec():
+        called["n"] += 1
+    st.reconcile_live = _rec
+    _run(st._maintain_system_protection(100.0))
+    assert called["n"] == 1, (
+        "收到 -2022 没有**立刻**对账（等 3 分钟周期就是那 7 分钟本身）")
+    assert st._system_stop == {}, "仓位已清空却还留着地板单状态，下一轮又会重试"
+
+
+def test_止盈单遇2022立刻对账且不重试():
+    ex = _Ex(place_err=_RO_ERR, real_qty=0.0)
+    st = _st(pos=_pos(qty=0.052), ex=ex)
+    st._is_pending = lambda: True
+    st._system_target_state = lambda: {}
+    raw = E.DecisionEngine.__dict__.get("_maintain_system_target")
+
+    async def _none(*a, **kw):
+        return None
+
+    async def _rec():
+        _rec.n += 1
+    _rec.n = 0
+    st.reconcile_live = _rec
+    st._verify_reduce_only = _none
+    st._find_system_target_on_exchange = _none
+    st._cancel_system_target_order = _none
+    st._sweep_orphan_exit_orders = _none
+    st._book_system_target_fill = _none
+    setattr(st, "_maintain_system_target", lambda *a: raw(st, *a))
+    _run(st._maintain_system_target(100.0))
+    assert _rec.n == 1, (
+        "止盈单收到 -2022 没立刻对账 → 15:41 那 33 条就是这么来的")
+    assert st._system_target == {}, "仓位已清空却还留着止盈单状态"

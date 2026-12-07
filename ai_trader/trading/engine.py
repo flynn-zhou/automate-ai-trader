@@ -496,6 +496,36 @@ PENDING_PROFIT_TAKE_REASONS = ("target", "panic_bar")
 PENDING_JUDGE_TOL_R = 0.3
 
 
+#: ★★ T170（2026-12-07 15:35–15:42 实盘事故）：`-2022 ReduceOnly Order is rejected`
+#:   的识别标记。
+#:
+#:   为什么值得单独一个判据：这个错误码的含义**只有一种** ——
+#:   「这个仓位已经不存在（或正在被平），没有东西可以减」。
+#:   它不是网络抖动、不是限频、不是参数错，**等一等再试永远不会成功**。
+#:
+#:   事故现场：id=106 多 0.058 @48183.78，地板单 AI-SLP-1796628624461
+#:   在 47961.70 触发，价格直接跳到 47794 穿过，地板单成交在 47945.9，
+#:   亏 -15.75U（这是**正常保护**）。但仓位已经被自己地板单平掉之后，
+#:   引擎仍连续 7 分钟重试挂止盈单/立即平仓，刷了 142 条 ERROR，
+#:   全是这个码。7 分钟里每 3 秒烧一次请求，而且行情若反转，
+#:   这些重试还可能挂出一张本不该存在的单。
+#:
+#:   ★ 与 T163（数量钳位）、问题 C（判定价）同一类病：
+#:     把交易所给出的**确定结论**，当成了「值得等一等再试」。
+REDUCE_ONLY_REJECTED_MARKS = ("-2022", "ReduceOnly", "ReduceOnly Order")
+
+
+def _is_reduce_only_rejected(err) -> bool:
+    """这个下单错误是「没有仓位可减」吗？
+
+    ★ 只认 -2022 / ReduceOnly 字样，不猜别的错误码：
+      猜错的代价是把「其实还能成交」的单当成仓位已没了而放弃，
+      那会让仓位失去出场通道 —— 比多刷几条日志严重得多。
+    """
+    s = str(err or "")
+    return any(m in s for m in REDUCE_ONLY_REJECTED_MARKS)
+
+
 def _system_target_cid(entry_ts) -> str:
     """策略仓限价止盈单的 clientOrderId：`AI-TPT-<entry_ts>`。
 
@@ -11215,6 +11245,14 @@ class DecisionEngine:
             done = False
             logger.error("[地板] 立即平仓抛异常：%s", e)
         if not done:
+            # ★★ T170：平仓失败若是 -2022，那不是「平不掉」，而是
+            #   **仓位已经没了**（通常正是这张地板单自己成交掉的）。
+            #   这时继续每轮重试并拉警报，是把「保护成功」报成「保护失败」——
+            #   15:35–15:42 那 31 条就是这个形状。
+            _last_err = str(getattr(self, "last_error", "") or "")
+            if _is_reduce_only_rejected(_last_err):
+                if await self._reconcile_after_reduce_only("立即平仓", _last_err):
+                    return
             # ★ 不静默：这笔仓位此刻**没有**被平掉，必须让人看见。
             logger.error(
                 "[地板] 立即平仓未成功（stop=%.2f price=%.2f）"
@@ -11238,6 +11276,55 @@ class DecisionEngine:
                    (self.pos or {}).get("qty") or "?"),
                 key="close_now_failed", min_gap_s=60)
 
+
+
+    async def _reconcile_after_reduce_only(self, what: str, err) -> bool:
+        """收到 -2022 之后**立刻**问一次交易所：仓位还在不在。
+
+        为什么必须立刻、而不是等 3 分钟的周期对账（T170 事故）：
+          15:35–15:42 那 7 分钟里，引擎每 3 秒挂一次止盈单、每轮试一次
+          立即平仓，全部被 -2022 拒。等周期对账的代价就是这 142 条 ERROR
+          和一段完全无效的请求风暴。
+
+        ★ 这里**不自己记账**：对账的唯一实现是 `reconcile_live`。
+          我只需要知道「还有没有仓」，记账交给那条路 ——
+          否则又成了「同一事实两个来源」（本仓库吃过 8 次亏的那一类）。
+
+        Returns:
+            True  = 交易所确认**已无仓位** → 调用方应当放弃挂单并收口，
+                    不要再重试（重试永远不会成功）。
+            False = 还有仓，或者查不清 → 调用方按原逻辑继续。
+        """
+        logger.warning("[收口] %s 被 -2022 拒（%s）→ 立刻对账确认仓位",
+                       what, str(err or "")[:90])
+        try:
+            await self.reconcile_live()
+        except Exception as e:                          # noqa: BLE001
+            # 对账失败不是这里的失败：下面还会直接问一次持仓。
+            logger.warning("[收口] %s 触发对账失败（继续查持仓）：%s",
+                           what, str(e)[:80])
+        gone = False
+        try:
+            p = await self.ex.position()
+            q = abs(float((p or {}).get("qty") or 0.0))
+            gone = q <= 0
+        except Exception as e:                          # noqa: BLE001
+            logger.warning("[收口] %s 查持仓失败（按还有仓处理，继续重试）：%s",
+                           what, str(e)[:80])
+            return False
+        try:
+            self.db.log_risk(
+                "reduce_only_rejected_reconciled",
+                "%s: %s → 交易所仓位%s"
+                % (what, str(err or "")[:120],
+                   "已清空（收口，不再重试）" if gone else "仍在（继续重试）"))
+        except Exception:                                # noqa: BLE001
+            pass
+        if gone:
+            logger.warning(
+                "[收口] %s：交易所已无仓位（-2022 是真话）→ 放弃挂单，"
+                "等对账把这一笔记完；不再重试", what)
+        return gone
 
 
     async def _maintain_system_protection(self, price: float) -> None:
@@ -11378,6 +11465,12 @@ class DecisionEngine:
             order, err = None, str(e)[:200]
         oid = str(getattr(order, "order_id", "") or "") if order else ""
         if err or not oid:
+            # ★★ T170：同止盈单 —— -2022 说明交易所已经没有仓可保护，
+            #   继续重试只会烧请求。先对账，确认无仓就收口。
+            if _is_reduce_only_rejected(err):
+                if await self._reconcile_after_reduce_only("地板单", err):
+                    self._system_stop = {}
+                    return
             logger.error("[地板] 挂地板单失败（%.2f / %.6f）：%s",
                          stop, qty, err or "无返回 id")
             self._stop_fail_once("system_stop_order_failed",
@@ -12053,6 +12146,13 @@ class DecisionEngine:
             order, err = None, str(e)[:200]
         oid = str(getattr(order, "order_id", "") or "") if order else ""
         if err or not oid:
+            # ★★ T170：-2022 = 交易所明确说「没有仓位可减」。
+            #   这时等下一轮再试**永远不会成功**，只会每 3 秒烧一次请求
+            #   （15:35–15:42 实测刷了 142 条）。先对账，确认无仓就收口。
+            if _is_reduce_only_rejected(err):
+                if await self._reconcile_after_reduce_only("止盈单", err):
+                    self._system_target = {}
+                    return
             logger.error("[止盈单] 挂限价止盈单失败（%s %.6f @ %.2f）：%s",
                          close_side, qty, target_q, err or "无返回 id")
             # 失败**必须**重试（下一 tick 还会来），但记录要退避，否则 3 秒一条。

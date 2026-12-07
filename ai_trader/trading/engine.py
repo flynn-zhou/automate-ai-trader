@@ -476,6 +476,25 @@ def _system_stop_cid(entry_ts) -> str:
 #:   永远保留（见 `_maintain_system_target` 的 docstring）。
 SYSTEM_TARGET_CID_PREFIX = "AI-TPT-"
 
+#: ★★ T167（2026-12-07 用户裁决 C2）：**止盈类**出场动作。
+#:
+#:   只有这几个 reason 才走「判定价偏差守卫」：它们表达的都是「价格到了目标，
+#:   该兑现利润」。反例（**不许**进这个集合）：
+#:     · stop                 —— 打止损，要的是确定性
+#:     · closed_below_entry   —— 收盘跌破，前提被否，认错走人
+#:     · effective_break      —— 有效跌破
+#:     · breakeven_ratchet    —— 保本棘轮，本质是移动止损
+#:   把它们放进来 = 在亏损扩大时因为「价格不好」而拒绝离场，那不是守卫，
+#:   那是第二个事故。
+PENDING_PROFIT_TAKE_REASONS = ("target", "panic_bar")
+
+#: 判定价偏差守卫的容差，单位是 **R**（= |入场 − 止损| 的价格距离）。
+#:
+#: ★ 为什么用 R 而不是固定点数/百分比：P3 分批止盈的口径就是 R
+#:   （「到 2R 减 1/3」），「差多少算跑远了」天然该用同一把尺子。
+#:   0.3R 以内的偏差视为正常滑点（K 线内摸到目标又回抽一点）。
+PENDING_JUDGE_TOL_R = 0.3
+
 
 def _system_target_cid(entry_ts) -> str:
     """策略仓限价止盈单的 clientOrderId：`AI-TPT-<entry_ts>`。
@@ -5572,6 +5591,14 @@ class DecisionEngine:
         except Exception:                                # noqa: BLE001
             own_stops = []
 
+        # ★★ T168：I3 的连续轮次状态由**引擎持有**（进程内）。
+        #   放在快照里而不是模块全局：模块全局会在测试之间串味，
+        #   而且"上一轮"这个概念本来就属于引擎实例。
+        streak = getattr(self, "_i3_streak", None)
+        if not isinstance(streak, dict):
+            streak = {}
+            self._i3_streak = streak
+
         return _INV.Snapshot(
             adopted=adopted,
             pos=dict(self.pos) if self.pos else None,
@@ -5579,6 +5606,7 @@ class DecisionEngine:
             guard_cfg=self._guard_config_for_observe(),
             own_stop_orders=tuple(own_stops),
             equity=float(getattr(self, "_last_equity", 0.0) or 0.0),
+            i3_streak=streak,
         )
 
     def _check_invariants(self, price: float, now_ms: int) -> None:
@@ -8160,8 +8188,30 @@ class DecisionEngine:
         if qty <= 0:
             # 查不到就**记一笔风险**而不是编一个量：编量会让后面的止损
             # 保护一个不存在的仓，比不记账更危险。
-            logger.error("[挂单] %s 已成交但查不到持仓量，无法落账", th.thesis_id)
-            self.db.log_risk("pending_fill_unbooked", str(th.thesis_id)[:200])
+            #
+            # ★★ T169（2026-12-07）：措辞与级别。**行为一个字没改** ——
+            #   拒绝落账 + 留痕 + 下一轮回读交易所，这套是对的。改的是措辞
+            #   和级别，理由是：
+            #
+            #   原话「已成交但查不到持仓量，无法落账」读起来像**我们弄丢了一笔
+            #   成交**。实际上什么都没丢：这条分支的三种结局都不丢账 ——
+            #     phantom  → 撤回成交信念，本来就没成交
+            #     unknown  → 留一轮自愈，下一轮照样回填
+            #     真成交   → `_phantom_outcome` 不会给它 phantom，不会被重挂
+            #   实测（12-07 12:00:15）：3 秒后对账就判「状态机误判成交
+            #   （交易所状态 NEW）→ 已改回 ARMED」，账没错。
+            #
+            #   ERROR 级别会稀释真 ERROR 的份量（第 ⑨ 类：告警疲劳）。
+            #   全日志只出现 1 次，且每次都自愈 —— 它值得一条 WARN，
+            #   不值得让人在 ERROR 里翻它。
+            logger.warning(
+                "[挂单] %s 状态机判了成交，但交易所查不到这笔仓位 → "
+                "已拒绝落账（不是丢账：不编量、不重挂，交由 `_phantom_outcome` "
+                "回读交易所定论）", th.thesis_id)
+            try:
+                self.db.log_risk("pending_fill_unbooked", str(th.thesis_id)[:200])
+            except Exception:                              # noqa: BLE001
+                pass
             # ★★★ 2026-12-01：不落账时**必须给成交信念一个交代**。
             #
             #   以前这里直接 `return`，库里的 `fill_bar_ts`（成交信念）
@@ -9929,6 +9979,73 @@ class DecisionEngine:
         #   收不到才走下面的市价路径（**兜底永远在**，不许让仓位没有出场）。
         if await self._reap_system_target_fill("平仓前确认止盈单"):
             return
+
+        # ★★ T167（2026-12-07 用户裁决 C2）：止盈类出场的**判定价偏差守卫**。
+        #
+        #   问题（问题 C）：thesis 状态机用**整根 K 线**的极值判「target 已触及」
+        #   （thesis.py:2084「窗口已开：整根 K 线期间回抽单都挂着，碰到就是成交」），
+        #   而这里用**当前市价** taker 成交。判定用的是历史极值，成交用的是现价 ——
+        #   价格在 K 线内摸到目标又走远时，账上写着「止盈出场」，实际是亏损离场。
+        #   而 action 里本来**带着判定价**（thesis.py:2005 `price=thesis.target_price`），
+        #   这里以前一次都没读过。
+        #
+        #   实测（最近 5 笔系统单）：
+        #     id=92 空 @44622.88 → 44800.0   -4.38U  原因「target」
+        #     id=88 空 @50911.63 → 51153.3   -8.05U  原因「closed_below_entry」
+        #   空单 target 在**下方**（pending_plan.py:1470 校验 stop > order > target），
+        #   平在 44800 说明价格反而涨上去了 —— 判定价与成交价彻底脱节。
+        #
+        #   ★ 方向不对称，这是守卫存在的全部理由：
+        #     · 止损类（stop / closed_below_entry / effective_break / breakeven_ratchet）
+        #       要的是**确定性** —— 价格差也要走，市价平，绝不许因为"价格不好"而留着。
+        #     · 止盈类（target / panic_bar）要的是**价格** —— 已经跑掉的目标不值得用
+        #       0.05% 的 taker 去追，那等于把止盈做成亏损。
+        #
+        #   ★ 用户裁决 3：限价止盈单还挂着时，**按当前价重挂目标**，不当场市价平。
+        #     顺带省下 taker 手续费（0.05% vs 0.02%），与 T153 的 maker 口径一致。
+        #
+        #   ★ 容差口径 0.3R：P3 分批止盈本身就按 R 说话（「到 2R 减 1/3」），
+        #     所以「差多少算跑远了」天然该用 R 量。0.3R 以内视为正常滑点。
+        #     取不到 R（没止损）时不启用守卫 —— 没有尺子就别量，照旧市价平。
+        _why = str(getattr(act, "reason", "") or "")
+        if _why in PENDING_PROFIT_TAKE_REASONS:
+            _judge_px = float(getattr(act, "price", 0.0) or 0.0)
+            _entry_px = float(pos.get("entry") or 0.0)
+            _stop_px = float(pos.get("stop") or 0.0)
+            _tol = (abs(_entry_px - _stop_px) * PENDING_JUDGE_TOL_R
+                    if (_entry_px > 0 and _stop_px > 0) else 0.0)
+            _cur_px = 0.0
+            if _judge_px > 0 and _tol > 0:
+                try:
+                    _cur_px = float(await self.ex.mark_price())
+                except Exception as e:                  # noqa: BLE001
+                    _cur_px = 0.0
+                    logger.warning(
+                        "[挂单] %s 取不到现价（%s）→ 判定价守卫跳过，照常市价平",
+                        tid, str(e)[:60])
+            if _judge_px > 0 and _cur_px > 0 and _tol > 0:
+                # 平仓方向：多单 SELL、空单 BUY。「劣化」= 平仓价比判定价差。
+                _worse = ((_judge_px - _cur_px) if side == "SELL"
+                          else (_cur_px - _judge_px))
+                # 取证（用户裁决 C2 的 ①）：无论走不走守卫，偏差都要落库。
+                #   以前这个偏差**根本不存在**于任何表里，事后只能靠猜。
+                try:
+                    self.db.log_risk(
+                        "pending_close_judge_price",
+                        "%s: 判定价 %.2f / 现价 %.2f / 偏差 %+.2f（容差 %.2f）"
+                        % (tid, _judge_px, _cur_px, _worse, _tol))
+                except Exception:                        # noqa: BLE001
+                    pass
+                if _worse > _tol:
+                    logger.warning(
+                        "[挂单] %s 止盈判定价 %.2f 已被跑远（现价 %.2f，劣化 %+.2f > 容差 %.2f）"
+                        "→ 不追市价，按当前价重挂 maker 止盈单",
+                        tid, _judge_px, _cur_px, _worse, _tol)
+                    if await self._replace_system_target_at(tid, pos, qty, side, _cur_px):
+                        return
+                    logger.warning(
+                        "[挂单] %s 重挂 maker 止盈单失败 → 退回市价平（仓位必须有出场）",
+                        tid)
 
         # ★★ 平仓必须用 `market_order`，不能走 `place_order(order_type="MARKET")`。
         #
@@ -11702,6 +11819,92 @@ class DecisionEngine:
             logger.warning("[止盈单] 撤止盈单失败 %s（%s）：%s", oid or cid, why,
                            err or getattr(rep, "detail", "") or "未知")
         # 无论成败都清本地记录：下一轮按现状收敛（失败 → 重挂，而不是卡在旧 id）
+
+    async def _replace_system_target_at(self, tid: str, pos: dict, qty: float,
+                                       side: str, price: float) -> bool:
+        """把限价止盈单**按当前价重挂**（T167 判定价偏差守卫的落地动作）。
+
+        用户裁决 3：止盈判定价已经被跑远时，**不当场市价平**，改为撤掉旧单、
+        按当前价挂一张 maker 限价单。理由：
+          · 止盈要的是价格，taker 追一个已经跑掉的目标 = 把止盈做成亏损；
+          · maker 0.02% vs taker 0.05%，顺带省费（与 T153 的口径一致）。
+
+        ★ 为什么下单用 place_order 而不是 market_order：这里要的就是**挂单**。
+          仓位此刻还在，挂一张 reduceOnly 限价单是安全动作 —— 它要么成交
+          （仓位平掉，随后由 `_reap_system_target_fill` 收成交回报），
+          要么一直挂着（`_maintain_system_target` 每轮会认回并维护）。
+
+        ★ 失败必须**明确返回 False** 让调用方退回市价平：
+          仓位没有出场是最危险的状态，宁可多付 0.03% 手续费。
+
+        Returns:
+            挂单成功返回 True；任何一步失败返回 False（调用方负责兜底）。
+        """
+        place_fn = getattr(self.ex, "place_order", None)
+        if place_fn is None:
+            return False
+        close_side = "SELL" if side == "SELL" else "BUY"
+        # 单价量化：交易所按 tickSize 取整，不量化会与回读值永远差一个 tick。
+        px = float(price)
+        _rp = getattr(self.ex, "round_price", None)
+        if _rp is not None:
+            try:
+                px = float(await _rp(px))
+            except Exception:                            # noqa: BLE001
+                px = float(price)
+        # 先撤旧单：旧单挂在**原来的**目标价上，不撤就是两张 reduceOnly 单
+        # 抢同一个仓位（后成交的那张会被交易所拒，白留一条错误）。
+        try:
+            await self._cancel_system_target_order("判定价偏差：按当前价重挂")
+        except Exception as e:                           # noqa: BLE001
+            logger.warning("[止盈单] %s 重挂前撤旧单失败（继续挂新单）：%s",
+                           tid, str(e)[:70])
+        # cid 用平仓族前缀 + 后缀，避免和市价平仓那张 `AI-cls-<hash>` 撞。
+        base = pending_close_client_id(tid)
+        cid = ("%s-adj" % base)[:36]
+        try:
+            order, err = await place_fn(
+                close_side, qty, order_type="LIMIT", price=px,
+                reduce_only=True, client_id=cid)
+        except Exception as e:                           # noqa: BLE001
+            order, err = None, str(e)[:200]
+        oid = str(getattr(order, "order_id", "") or "") if order else ""
+        if err or not oid:
+            logger.error("[止盈单] %s 按当前价 %.2f 重挂失败：%s",
+                         tid, px, err or "无返回 id")
+            try:
+                self.db.log_risk(
+                    "pending_target_readjust_failed",
+                    "%s: %.2f qty %.6f：%s" % (tid, px, qty, (err or "")[:160]))
+            except Exception:                            # noqa: BLE001
+                pass
+            return False
+        # ★ 回读 reduceOnly（2026-12-06 事故的机械保证）：这一位没落到交易所上，
+        #   这张单就不是"减仓单"，仓位归零后成交即开新仓。挂在目标价上的单
+        #   尤其危险 —— 它会在很久以后成交。
+        try:
+            if not await self._verify_reduce_only(oid):
+                logger.error("[止盈单] %s 重挂的单不是 reduceOnly，已撤", tid)
+                try:
+                    await self.ex.cancel_order(oid)
+                except Exception:                        # noqa: BLE001
+                    pass
+                return False
+        except Exception as e:                           # noqa: BLE001
+            logger.warning("[止盈单] %s reduceOnly 回读失败（不阻断）：%s",
+                           tid, str(e)[:70])
+        self._system_target = {"oid": oid, "cid": cid, "px": px, "qty": float(qty)}
+        logger.warning(
+            "[止盈单] %s 判定价偏差 → 已按当前价 %.2f 重挂 %s %.6f（%s）",
+            tid, px, close_side, qty, cid)
+        try:
+            self.db.log_risk(
+                "pending_target_readjusted",
+                "%s: 按当前价 %.2f 重挂 %.6f（%s）" % (tid, px, qty, cid))
+        except Exception:                                # noqa: BLE001
+            pass
+        return True
+
 
     async def _maintain_system_target(self, price: float) -> None:
         """确保策略仓在交易所侧有一张**躺在目标价上的 reduceOnly 限价止盈单**。

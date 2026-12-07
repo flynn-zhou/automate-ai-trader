@@ -110,8 +110,17 @@ def test_I3_名义金额当1R必须报警():
     snap = INV.Snapshot(
         adopted=_adopted(initial_risk=notional, r_dist=0.0),
         price=59600.0, guard_cfg=GuardConfig())
-    got = [v for v in INV.check(snap) if v.code == "I3"]
-    assert got and got[0].severity == INV.FATAL
+    # ★ T168（2026-12-07 用户裁决）：第 1 轮提示，连续 3 轮才致命。
+    #   判据没动，动的是「什么时候算致命」—— 瞬时态撑不过 3 轮桥接。
+    first = [v for v in INV.check(snap) if v.code == "I3"]
+    assert first and first[0].severity == INV.WARN, (
+        "第 1 轮就喊致命 → 合并接管后必刷一条假致命")
+    got = []
+    for _ in range(3):
+        got = [v for v in INV.check(snap) if v.code == "I3"]
+    assert got and got[0].severity == INV.FATAL, (
+        "名义金额当 1R 连续 3 轮都没升级为致命 —— 按 R 的止盈会静默死亡"
+        "（这条闸本来是干这个的）")
     assert "不一致" in got[0].detail
     # 反过来：1R 用的是用户止损（1.087 U）时不许报
     ok = INV.Snapshot(adopted=_adopted(initial_risk=1087.0 * 0.001),

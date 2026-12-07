@@ -36,7 +36,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, field
 from typing import Any, Optional
 
 from .position_guard import (
@@ -56,6 +56,13 @@ ADOPTED_STOP_CID_PREFIX = "AI-SL-"
 
 FATAL = "fatal"
 WARN = "warn"
+
+#: ★★ T168（2026-12-07 用户裁决）：I3 的 1R 对账**连续几轮**不成立才算致命。
+#:
+#:   3 轮 ≈ 15 秒（自检节流 5 分钟一次？不 —— 那是告警节流，判据每轮都跑）。
+#:   取 3 的理由：真正的 1R 坏掉是永久性的，而「合并接管/加仓/部分平仓」
+#:   留下的瞬时态撑不过一两轮桥接。给 3 轮，两边都够。
+I3_FATAL_ROUNDS = 3
 
 
 def _finite_positive(x: float) -> bool:
@@ -110,6 +117,23 @@ class Snapshot:
     equity: float = 0.0
     #: 关掉 I5（回放/测试里 decide 被替换时用）
     skip_reachability: bool = False
+    #: ★★ T168（2026-12-07 用户裁决 ②）：I3 的**连续轮次**计数。
+    #:
+    #:   为什么需要它：I3 的 FATAL 会在「合并接管 / 加仓 / 部分平仓」的
+    #:   **同一轮**误报 —— 那一刻 entry 或 qty 刚变，而 initial_risk 还是
+    #:   上一轮的派生值，下一轮桥接就会自己修好。生产实测两次都长这样：
+    #:     14:19:46 报「1R 15.54 vs 止损档 24.195，差 35.8%」，
+    #:     而 id=104 是 14:19:45 落账的（只隔 1 秒），此后 25 分钟未复现。
+    #:
+    #:   一个「下一轮就自愈」的致命告警，代价不是更安全，而是**告警疲劳**
+    #:   （第 ⑨ 类：会让真的致命被淹没）。
+    #:
+    #:   ★ 判据本身不动：T165 删掉 MFE 之后，人工仓还靠 2R 分批止盈，
+    #:     而 2R 完全依赖 1R —— 1R 错了那条止盈会静默死亡，所以它必须
+    #:     仍然是「致命」，只是**什么时候算致命**要改。
+    #:
+    #:   引擎持有这份字典（进程内），签名一变就归零。
+    i3_streak: dict = field(default_factory=dict)
 
     def adopted_on(self) -> bool:
         a = self.adopted
@@ -216,20 +240,63 @@ def _check_i3_risk_basis(snap: Snapshot) -> list:
         if name == "接管仓" and user_stop > 0 and entry > 0:
             expect = abs(entry - user_stop) * qty
             if expect > 0 and abs(risk - expect) > max(1e-9, 0.02 * expect):
-                # ★ 文案（2026-12-02 修）：原来写「差 %.1f 倍」，
-                #   印出来是「差 1.0 倍」——而实际只是 3% 的偏差。
-                #   把**比值**当**倍数差**说，会让人去查「谁把口径换成了
-                #   名义金额」，而真凶只是 entry 变了、r_dist 是旧值。
-                out.append(Violation(
-                    "I3", FATAL,
+                # ★★ T168（2026-12-07 用户裁决 ②③）：连续 3 轮才升 FATAL。
+                #
+                #   生产两次实测（10:32 / 14:19）都是「合并接管/加仓后**同一轮**」
+                #   的瞬时态：entry 或 qty 刚变，initial_risk 还是旧的派生值，
+                #   下一轮桥接自己就修好了。14:19:46 那次，id=104 是 14:19:45
+                #   落账的（只隔 1 秒），此后 25 分钟未复现。
+                #
+                #   ★ 为什么不是直接降级：真正的 1R 坏掉是**永久性**的，而瞬时态
+                #     撑不过一轮桥接。所以用「连续几轮」区分这两者 —— 判据不动，
+                #     只动「什么时候算致命」。
+                #
+                #   ★ 签名 = (entry, qty, user_stop)：任何一个变了，就说明仓位
+                #     这一轮刚发生变化，此时 initial_risk 尚未跟上**是预期的**，
+                #     计数归零重来 —— 这就是「同一轮重算」：给桥接一轮机会，
+                #     而不是把「仓位刚变」本身当成故障。
+                sig = (name, round(entry, 4), round(qty, 10),
+                       round(user_stop, 4))
+                st_rec = snap.i3_streak.get(name) or {}
+                if st_rec.get("sig") != sig:
+                    streak = 1
+                else:
+                    streak = int(st_rec.get("n") or 0) + 1
+                snap.i3_streak[name] = {"sig": sig, "n": streak}
+                # 溯源（用户裁决 ②）：两个操作数各自的来历必须印出来。
+                #   以前只有「两个数不一致」，查不出是谁旧了 —— 那正是这条
+                #   告警两次都查不实的原因。
+                _src = (
+                    "initial_risk"
+                    if _finite_positive(float(slot.get("initial_risk") or 0.0))
+                    else ("r_dist×qty"
+                          if _finite_positive(
+                              float(slot.get("r_dist") or 0.0) * qty)
+                          else "当场算"))
+                detail = (
                     "%s的 1R（%.6f）与你自己止损那一档（%.6f）不一致，"
                     "是它的 %.2f 倍（相差 %.1f%%）"
+                    "［entry %.2f｜qty %.6f｜user_stop %.2f｜R 来源 %s｜连续 %d 轮］"
                     % (name, risk, expect,
                        (risk / expect) if expect else 0.0,
-                       abs(risk - expect) / expect * 100.0 if expect else 0.0),
-                    "1R 被换成了别的口径（名义金额/爆仓预算），或者"
-                    "r_dist 是旧 entry 算出来的缓存值；"
-                    "按 R 的止盈（2R 分批/棘轮）会一直不触发"))
+                       abs(risk - expect) / expect * 100.0 if expect else 0.0,
+                       entry, qty, user_stop, _src, streak))
+                if streak < I3_FATAL_ROUNDS:
+                    # 瞬时态：下一轮桥接就会修好。只提示，不喊致命。
+                    out.append(Violation(
+                        "I3", WARN, detail,
+                        "仓位本轮刚变化（合并接管/加仓/部分平仓），1R 还没跟上；"
+                        "连续 %d 轮复现才升为致命" % I3_FATAL_ROUNDS))
+                else:
+                    out.append(Violation(
+                        "I3", FATAL, detail,
+                        "1R 被换成了别的口径（名义金额/爆仓预算），或者"
+                        "r_dist 是旧 entry 算出来的缓存值，"
+                        "且**连续 %d 轮未自愈**；"
+                        "按 R 的止盈（2R 分批/棘轮）会一直不触发" % streak))
+            else:
+                # 本轮一致 → 连续计数归零（「连续」就是字面意思）。
+                snap.i3_streak.pop(name, None)
     return out
 
 

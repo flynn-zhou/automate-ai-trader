@@ -55,9 +55,24 @@ def _slot(**kw):
 
 
 def _i3(**kw):
+    """跑**1 轮**自检。T168 之后：只复现一轮的降为提示。"""
     vs = INV.check(INV.Snapshot(adopted=_slot(**kw), price=ENTRY,
                                 guard_cfg=GuardConfig()))
     return [v for v in vs if v.code == "I3"]
+
+
+def _i3_rounds(rounds, **kw):
+    """同一份快照连续判 rounds 轮（T168：连续 3 轮才致命）。
+
+    ★ 必须复用同一个 Snapshot 实例：连续轮次记在快照的 i3_streak 上，
+      每轮新建一份就等于每轮都是「第 1 轮」，永远升不到致命。
+    """
+    snap = INV.Snapshot(adopted=_slot(**kw), price=ENTRY,
+                        guard_cfg=GuardConfig())
+    got = []
+    for _ in range(int(rounds)):
+        got = [v for v in INV.check(snap) if v.code == "I3"]
+    return got
 
 
 # ----------------------------------------------------------------------
@@ -104,9 +119,15 @@ def test_1R与用户止损不符仍然致命():
     旧 r_dist 765.98（按 59965.98 算） vs 现在 |59947.24−59200| = 747.24
     → 1R 差 3%，必须仍然致命，否则这道闸就废了。
     """
-    vs = _i3(user_stop=USER_STOP, r_dist=765.98)
+    # ★ T168（2026-12-07 用户裁决）：第一轮只提示，连续 3 轮才致命。
+    #   这不是放宽判据 —— 判据一字未动，改的是「什么时候算致命」：
+    #   合并接管/加仓留下的瞬时态撑不过一两轮桥接，而真正的 1R 坏掉是永久的。
+    first = _i3(user_stop=USER_STOP, r_dist=765.98)
+    assert first and first[0].severity == INV.WARN, (
+        u"第 1 轮就喊致命 → 又会制造告警疲劳：%r" % (first,))
+    vs = _i3_rounds(3, user_stop=USER_STOP, r_dist=765.98)
     assert vs and vs[0].severity == INV.FATAL, (
-        u"1R 与用户止损不符却没报致命：%r" % (vs,))
+        u"连续 3 轮都与用户止损不符却没报致命：%r" % (vs,))
     assert "不一致" in vs[0].detail
 
 
@@ -240,11 +261,14 @@ def test_刷新之后I3不再误报():
     e.adopted_pos["entry"] = 59900.0
     e.adopted_pos["user_stop"] = USER_STOP    # 用户止损已知（桥接早就登记过）
     e.adopted_pos["r_dist"] = 765.98          # 但距离是按旧 entry 算的
-    vs = [v for v in INV.check(INV.Snapshot(
-        adopted=dict(e.adopted_pos), price=59900.0,
-        guard_cfg=GuardConfig())) if v.code == "I3"]
+    # ★ T168：连续 3 轮都报才算致命（第 1 轮是「仓位刚变、1R 还没跟上」）。
+    snap = INV.Snapshot(adopted=dict(e.adopted_pos), price=59900.0,
+                        guard_cfg=GuardConfig())
+    for _ in range(2):
+        INV.check(snap)
+    vs = [v for v in INV.check(snap) if v.code == "I3"]
     assert vs and vs[0].severity == INV.FATAL, (
-        "过期缓存本来应该被抓到（这条确认闸是活的）")
+        "过期缓存连续 3 轮都没被抓到（这条确认闸是活的）")
 
     e._bridge_real_stop()                     # 桥接会按当前 entry 重算
     vs = [v for v in INV.check(INV.Snapshot(

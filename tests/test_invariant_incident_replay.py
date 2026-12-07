@@ -83,13 +83,19 @@ def test_事故D_看不见用户止损_I2必须响():
 #   → profit_R ≈ 0 → 2R 分批、棘轮全部静默死亡
 # ---------------------------------------------------------------------------
 def test_事故E_名义金额当1R_I3必须响():
-    vs = INV.check(_snap(adopted={
+    # ★ T168：连续 3 轮才致命（第 1 轮是提示）。复用同一份快照，否则
+    #   「连续」永远停在 1 轮 —— 每轮新建快照 = 每轮都是第 1 轮。
+    snap = _snap(adopted={
         "side": "long", "qty": QTY, "entry": ENTRY,
         "stop": 0.0, "user_stop": USER_STOP, "r_dist": 1087.0,
-        "initial_risk": ENTRY * QTY, "liq": 58100.0}))
+        "initial_risk": ENTRY * QTY, "liq": 58100.0})
+    for _ in range(2):
+        INV.check(snap)
+    vs = INV.check(snap)
     got = [v for v in vs if v.code == "I3"]
     assert got, "1R 被换成名义金额却没报警 —— 按 R 的止盈会一直不触发"
-    assert got[0].severity == INV.FATAL
+    assert got[0].severity == INV.FATAL, (
+        "连续 3 轮仍不是致命：%r" % ([v.line() for v in got],))
 
 
 # ---------------------------------------------------------------------------

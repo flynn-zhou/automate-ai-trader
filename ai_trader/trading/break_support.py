@@ -45,6 +45,19 @@ DOWN = "down"
 KIND = "跌破左侧支撑回撤挂单"
 KIND_MIRROR = "突破左侧阻力回撤挂单"
 
+#: ★★ 生产口径（唯一来源）。plan_source 与回测都从这里取，**不许各写一份**。
+#:
+#: 取值依据：`docs/REPORT-跌破支撑策略-第二轮.md` 的口径行
+#: （`retr=0.50 tol=0.20 target=2.0R pivot=3`），其中 `tol` 从 0.10 抬到 0.20
+#: 的理由是金标准那一单：严格 50% 不成交（14:00 最高 57611.40，需要 57765.75），
+#: 「要成交至少 7.9% 容差」。tol=0.10 会让计划看起来正常但永远填不上。
+#:
+#: `wait=3`：挂单在突破根之后 3 根 1h 内有效（= 3 小时）。
+#: ★ 与引擎的 `PendingParams.horizon_min=90` 不同口径 —— 见
+#:   `plan_source._break_support_plans` 里对这一点的显式处理，不要以为它会自动生效。
+PRODUCTION = dict(pivot=3, ema_n=20, ema_lookback=24, retr=0.50, tol=0.20,
+                  target_r=2.0, wait=3, order_type="LIMIT")
+
 
 class BreakSupportParams(object):
     """全部可扫参数集中在这里，别散到判断里。"""

@@ -355,6 +355,29 @@ MUTATIONS = [
         "tests/test_window_vol_by_tag.py",
     ),
     (
+        # ★ 2026-12-08（T177）：break_support 接生产。摘掉调用 = 策略又变回
+        #   「写好了但没人调」，而所有测试仍然全绿（这就是它沉默两周的原因）。
+        "break_support_接线被摘掉",
+        "ai_trader/trading/plan_source.py",
+        "        plans.extend(self._break_support_plans(stats))",
+        "        pass",
+        "唯一一条「写好、测过、没上线」的策略再次静默消失：生产里永远看不到"
+        "1h 跌破/突破回撤挂单的计划，而它本来就不受量能窗口闸约束，"
+        "是低量行情里唯一可能出单的东西",
+        "tests/test_break_support_wiring.py",
+    ),
+    (
+        # ★ 2026-12-08：1h 量能字典的 SQL 别名撞上「最高价」列 h → 键变价格。
+        "1h量能SQL别名撞列h",
+        "ai_trader/trading/plan_source.py",
+        '                "select (ts/3600000)*3600000 as hour_ms, sum(vol)"',
+        '                "select (ts/3600000)*3600000 as h, sum(vol)"',
+        "别名 h 与表里的最高价列同名：group by 到底绑别名还是绑列**取决于"
+        "SQLite 版本**。绑到列时整段历史合成一桶、键变成价格 → 量能恒为 0"
+        "→ 开仓窗口永远为空，且完全静默",
+        "tests/test_break_support_runtime.py",
+    ),
+    (
         # ★ 2026-12-07（死锁）：-2022 说明仓位已不存在，不许计入平仓失败。
         "平仓_2022算作失败",
         "ai_trader/trading/engine.py",

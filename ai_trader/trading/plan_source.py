@@ -91,6 +91,29 @@ WINDOW_VOL_MULT_BY_TAG = P.WINDOW_VOL_MULT_BY_TAG
 WINDOW_VOL_WIN = P.WINDOW_VOL_WIN
 
 
+class _H1Bar(object):
+    """1h K 线的轻量载体（带成交量）。
+
+    ★ 为什么要有这个类：`P._Bar` 只有 `ts/o/h/l/c`，**没有 v**。
+      而 `build_open_windows` 与 `break_support` 都要读量能；缺属性不抛错，
+      会走 `getattr(..., 0.0)` 兜底 → 量能恒为 0 → 判据静默失效。
+      所以量能必须在这里显式注入，不允许靠 `_Bar` 自己带。
+
+    ★ 2026-12-08：原来这是 `_windows()` **内部**的类，局部于那个方法。
+      新增 `_bars_1h_vol()` 复用时会 NameError —— 那种错误在源码字符串式
+      测试下看不出来，只在真跑时才炸。提到了模块级。
+    """
+
+    __slots__ = ("ts", "o", "h", "l", "c", "v")
+
+    def __init__(self, b: Any, vols: Optional[Dict[int, float]] = None) -> None:
+        self.ts, self.o, self.h, self.l = b.ts, b.o, b.h, b.l
+        self.c = b.c
+        _m = vols or {}
+        self.v = float(_m.get(int(b.ts),
+                            float(getattr(b, "v", 0.0) or 0.0)) or 0.0)
+
+
 def resolve_range_db(directory: str) -> str:
     """在 `directory` 里找区间库，返回绝对路径；找不到返回 ""。
 
@@ -211,9 +234,26 @@ class PlanSource:
         """1h 量能：由 15m 演化行按小时聚合（`bars_1h.volume` 常为 0）。"""
         con = _ro(self.kbar_db)
         try:
+            # ★★ 2026-12-08：别名**必须**避开 `h`。
+            #
+            #   表里已经有列 `h`（最高价），而原写法是
+            #       select (ts/3600000)*3600000 as h, sum(vol) ... group by h
+            #   `group by h` 到底绑定「输出别名」还是「列 h」，**取决于
+            #   SQLite 版本**：本机 3.35.5 绑定到列 h（最高价）→ 整段历史被
+            #   合成一个桶，键变成价格而不是时间戳；而生产服务器上的版本
+            #   绑定到别名，所以生产一直是对的。
+            #
+            #   这种「一半环境对、一半环境错」的 SQL 是最坏的一类：
+            #   本地测试全绿、生产也不报错，只有换台机器才炸。
+            #   一旦绑定到列 h，`vols.get(ts)` 全部落空 → 1h 量能恒为 0 →
+            #   `build_open_windows` 里 `ref <= 0` 直接 continue →
+            #   **永远没有开仓窗口**，而且一声不响（正是本仓库反复栽的坑）。
+            #
+            #   所以别名改成不可能撞名的 `hour_ms`，把正确性从版本行为里拿回来。
             rows = con.execute(
-                "select (ts/3600000)*3600000 as h, sum(vol) from kbar_evolution"
-                " where symbol=? and interval_ms=900000 group by h",
+                "select (ts/3600000)*3600000 as hour_ms, sum(vol)"
+                " from kbar_evolution"
+                " where symbol=? and interval_ms=900000 group by hour_ms",
                 (self.symbol,)).fetchall()
         finally:
             con.close()
@@ -246,19 +286,69 @@ class PlanSource:
             pt = book.at(key, int(ts) + 3_600_000)   # 该 1h 收盘时已就绪
             return None if pt is None else float(pt.price)
 
-        class _H1(object):
-            __slots__ = ("ts", "o", "h", "l", "c", "v")
-
-            def __init__(self, b):
-                self.ts, self.o, self.h, self.l = b.ts, b.o, b.h, b.l
-                self.c = b.c
-                self.v = vols.get(int(b.ts), float(getattr(b, "v", 0.0) or 0.0))
-
         return P.build_open_windows(
-            [_H1(b) for b in b1h], tag_of, line_of,
+            [_H1Bar(b, vols) for b in b1h], tag_of, line_of,
             vol_mult=WINDOW_VOL_MULT, vol_win=WINDOW_VOL_WIN,
             vol_mult_by_tag=WINDOW_VOL_MULT_BY_TAG,
             extra_bars=P.WINDOW_EXTRA_BARS)
+
+    # ------------------------------------------------- break_support（1h）
+
+    def _bars_1h_vol(self, limit: Optional[int] = None) -> List[Any]:
+        """1h K 线**带成交量** —— break_support 的「大 K + 量能」判据需要它。
+
+        ★ 为什么不能直接用 `_bars_1h()`：那个函数的 `P._Bar` 只有
+          `ts/o/h/l/c`，没有 `v`。而 `break_support.median_volume()` 会去读
+          `b.v`；缺属性不是抛错而是走 `getattr(..., 0.0)` 兜底 → 量能基准
+          恒为 0 → `vol_rel` 恒为 0 → 所有量能判断静默失效。
+          这正是本仓库反复出事的「沉默失效」，所以这里显式补上 volume。
+        """
+        vols = self._h1_volumes()
+        return [_H1Bar(b, vols) for b in self._bars_1h(limit)]
+
+    def _break_support_plans(self, stats: Dict[str, int]) -> List[P.Plan]:
+        """1h 突破/跌破左侧未破位 + ema20 反抽不过 + 回撤挂单（不进窗口闸）。
+
+        ★ 为什么不进窗口闸：这套判据自带三重条件（大 K、左侧未测试位、
+          ema20 反抽不过），本身已经是完整的入场判据；再套一层 1h 量能窗口
+          等于二次过滤。它历史上出单率约 0.5~0.7 笔/天，本来就是低频。
+
+        ★★ 挂单存活时间：这里**只取最近 `PRODUCTION[wait]` 根之内的计划**。
+          理由不是省 CPU，而是正确性：计划在突破根之后 `wait` 根内没成交就
+          作废，把 5 根前的计划再交上去挂一遍，会让「已过期」变成「刚生成」。
+          引擎的 `horizon_min=90`（分钟）与这里的 3 根 1h（=180 分钟）不同口径，
+          两者都会生效，取**更短**的那个 —— 也就是说实际有效期是 90 分钟。
+          这是当前执行的既有行为，不改它（改挂单存活时间会影响全部形态）；
+          只在这里写明，免得下一个人以为 3 小时真的生效了。
+        """
+        from . import break_support as BS
+        try:
+            bars = self._bars_1h_vol(None)
+        except Exception as e:          # 读库失败不许把整轮计划打掉
+            logger.warning("break_support 读 1h 失败，本轮跳过：%s",
+                           str(e)[:120])
+            stats["%s:read_failed" % BS.KIND] = 1
+            return []
+        if not bars:
+            stats["%s:no_bars" % BS.KIND] = 1
+            return []
+        params = BS.BreakSupportParams(**BS.PRODUCTION)
+        try:
+            raw = BS.detect(bars, params)
+        except Exception as e:
+            logger.warning("break_support 探测异常，本轮跳过：%s",
+                           str(e)[:120])
+            stats["%s:detect_failed" % BS.KIND] = 1
+            return []
+        keep_from = len(bars) - 1 - int(params.wait)
+        out = []
+        for p in raw:
+            if int(getattr(p, "bar_index", -1)) < keep_from:
+                continue
+            out.append(p)
+        stats["%s:候选" % BS.KIND] = len(out)
+        stats["%s:扫描总数" % BS.KIND] = len(raw)
+        return out
 
     # ------------------------------------------------------------ 产出
 
@@ -311,6 +401,17 @@ class PlanSource:
         plans.extend(eplans)
         for k, v in estats.items():
             stats[k] = stats.get(k, 0) + v
+
+        # ---- 1h 跌破/突破左侧未破位 + ema20 反抽不过 + 回撤挂单 ----
+        #
+        # ★★ 2026-12-08 用户要求上线（原话「我那个1h的策略也可以上线」）。
+        #    这套策略此前只在回测/诊断工具里被 import，生产从未接线 ——
+        #    是唯一一条「写好了、测过、没上线」的策略。
+        #
+        # ★ 与上面 engulf 同理，用**追加**而不是塞进 `detect_all`：
+        #   它不进开仓窗口闸（自带判据），而且它工作在 **1h 空间**，
+        #   与 detect_all 的 5m/15m 形态不是同一套 K 线。
+        plans.extend(self._break_support_plans(stats))
 
         # ---- 数据质量闸的**可见性** ----
         # 闸门本身在 `PlanContext.h1_prev2_amp()` 里（拒收未对账的 1h 振幅），

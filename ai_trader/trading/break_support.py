@@ -45,6 +45,12 @@ DOWN = "down"
 KIND = "跌破左侧支撑回撤挂单"
 KIND_MIRROR = "突破左侧阻力回撤挂单"
 
+#: 两个周期常量。**必须是具名的**，不许在下面写 `3600000 - 900000` ——
+#: 「1h 桶收盘时，最新一根已收盘 15m 是哪个」是这条策略的时钟定义，
+#: 一个裸数字没人能看出它在表达什么。
+H1_MS = 3_600_000
+M15_MS = 900_000
+
 #: ★★ 生产口径（唯一来源）。plan_source 与回测都从这里取，**不许各写一份**。
 #:
 #: 取值依据：`docs/REPORT-跌破支撑策略-第二轮.md` 的口径行
@@ -415,8 +421,26 @@ def detect(bars: Sequence[Any],
                 evidence=dict(pp.evidence, price_plan=pp,
                               wait_bars=p.wait,
                               retr_abs=float(rng * p.tol)),
-                claim_ts=None,
-                claim_on_entry=True,
+                # ★★ 2026-12-08 修（A2）：`claim_ts` / `claim_on_entry` 原来
+                #   是 `None` + `True`，等于把声明时刻解析成**突破那根 1h 的
+                #   开盘时刻**（`pending_plan` 的 `effective_claim_ts = claim_ts
+                #   or bar_ts`），而 `claim_on_entry=True` 又让引擎去比 `cur5`。
+                #
+                #   事实链：`bars_1h` 只写已收盘桶 → 这根 1h 在
+                #   `bar_ts + 1h` 之前根本不存在；而引擎比的是 5m/15m 时钟。
+                #   两者相差 ≥45 分钟，**永不相等**，于是全部落进
+                #   `clock_mismatch`，日志上写作「历史计划」—— 看起来像
+                #   「全历史扫描的正常产物」，实际是「一条也挂不出去」。
+                #   生产实证：76 条 `pending_theses` 里本形态 **0 条**。
+                #
+                #   修法：声明时刻 = 「这根 1h 收盘时，最新一根已收盘 15m
+                #   的开盘 ts」= `bar_ts + 1h - 15m`。那一刻 1h 桶刚发布、
+                #   15m 序列刚走到 `bar_ts+45m`，两个时钟严格重合。
+                #
+                #   `claim_on_entry=False`：这个形态的决策单位是 15m
+                #   （入场可能是 5m，但状态机按 15m 推进），不是 5m。
+                claim_ts=int(_ts(b)) + H1_MS - M15_MS,
+                claim_on_entry=False,
                 family="break_support"))
     return out
 

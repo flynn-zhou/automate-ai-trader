@@ -328,7 +328,7 @@ def _engulf_kind() -> str:
       会卷进 `pending_plan` → `thesis` 的初始化顺序，制造循环依赖。
 
     ★ 为什么要这个薄包装：形态名决定**三件事**，都必须跟它走 ——
-        · 手数兜底口径（`_min_qty_for`：单笔 0.03 而不是三档 0.01）
+        · 手数兜底口径（`_min_qty_for`：单笔 0.020 而不是三档各 0.010）
         · 单仓门是否生效（`_gate_pending_single_position`）
         · 装不下时压风险还是拒单（`resolve_leverage(allow_shrink=...)`）
       任一处写死中文字面量，改名就静默失效，而失效方向恰好是
@@ -446,8 +446,8 @@ def _position_mult_for(kind: Any) -> float:
 
     ★★ 为什么不能复用 `_risk_scale_for` 那个数：
       `risk_scale` 同时编码「档数」（`tranches = 1 / risk_scale`），
-      把半仓写成 0.5 会让手数兜底从单笔口径(0.03)静默切到
-      多档口径(0.015) —— 又少一半，且不报错。两个概念必须分开。
+      把半仓写成 0.5 会让手数兜底从单笔口径(0.020)静默切到
+      多档口径(0.010) —— 又少一半，且不报错。两个概念必须分开。
     """
     from . import pending_plan as _P
     return _P.position_mult_for(kind)
@@ -462,7 +462,7 @@ def _min_qty_for(kind: Any, capital: float) -> float:
       所以「分几档」这件事已经完整地编码在 `risk_scale` 里了。
       再单独传一个 `tranches` 参数，就会出现「系数说 3 档、参数说 1 档」
       这种自相矛盾的组合，而它不会报错，只会让兜底取错档位
-      （单笔 0.03 vs 三分档 0.015，差一倍）。
+      （单笔 0.020 vs 三分档 0.010，差一倍）。
 
     ★ 本金取**配置里的**本金（`sizing.capital`），不是实时权益。
       兜底是「按本金比例跟随」的口径（用户原话），用权益会让同一笔单

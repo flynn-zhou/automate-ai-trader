@@ -2331,6 +2331,47 @@ MUTATIONS = [
         "生产入口不走 from_env → 环境变量永远不生效",
         "tests/test_k_stop_config.py",
     ),
+    (
+        # ★ 2026-12-08（审计 A3）：仓位系数不归一化镜像变体名 →
+        #   上涨方向取默认 1.0 = **2 倍仓位**，用户「减半」裁决只生效一半。
+        #   生产 pending_theses 实测三引线 下跌 37 / 上涨 16，不是理论问题。
+        "审计_仓位系数没归一化镜像名",
+        "ai_trader/trading/pending_plan.py",
+        "        base = table.get(key, key)",
+        "        base = key",
+        "镜像方向静默拿全额仓位：同一形态上涨按 2 倍下单，日志/配置页都正常",
+        "tests/test_audit_fixes_2026_12_08.py",
+    ),
+    (
+        # ★ 2026-12-08（审计 A1）：窗口末端退回严格小于 → 唯一可判定的那根
+        #   15m 被排除，倒V/中继EMA 生产上**从未被评估过**。
+        "审计_窗口末端排除可判定那根",
+        "ai_trader/trading/pending_plan.py",
+        "        return self.start_ms <= int(ts) <= self.end_ms",
+        "        return self.start_ms <= int(ts) < self.end_ms",
+        "窗口闸把那根唯一能与当前 15m 时钟重合的 K 排除掉：形态整条通路空转",
+        "tests/test_audit_fixes_2026_12_08.py",
+    ),
+    (
+        # ★ 2026-12-08（审计 A2）：声明时刻退回 None → 回落成突破 1h 的
+        #   **开盘**，与引擎的 15m 时钟永不相交。
+        "审计_跌破支撑声明时钟错位",
+        "ai_trader/trading/break_support.py",
+        "                claim_ts=int(_ts(b)) + H1_MS - M15_MS,",
+        "                claim_ts=None,",
+        "声明时刻落在突破 1h 的起点：永远比引擎时钟旧 45 分钟以上，一条也挂不出去",
+        "tests/test_audit_fixes_2026_12_08.py",
+    ),
+    (
+        # ★ 2026-12-08（审计 A5）：cap 不再复查 1R 下限 → 止盈可落到 0.19R，
+        #   而 evidence 仍写「地板」。
+        "审计_止盈cap压穿1R",
+        "ai_trader/trading/pending_plan.py",
+        "        _cap_ok = (_cap_min <= 0 or cap_dist >= _cap_min)",
+        "        _cap_ok = True",
+        "止盈被收到负盈亏比（实测 0.189R）而下游只查两条线都在就放行，不报错",
+        "tests/test_audit_fixes_2026_12_08.py",
+    ),
 ]
 
 

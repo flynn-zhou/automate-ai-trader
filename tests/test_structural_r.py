@@ -183,12 +183,43 @@ def test_pricing必须进evidence():
 # ------------------------------------------------- 4. 止盈被关键线收紧仍生效
 
 def test_关键线收紧在新口径下仍然生效():
+    """弱背景 cap 仍然能收紧 —— 但下限是 **1R**，不是「随便多近都行」。
+
+    ★★ 2026-12-08 改（审计 A5）：这条测试原先把 `target_cap=51000.0` 当成
+    合法收紧，而按本组参数它的距离是：
+
+        止损 dist = 888.90，cap 距离 = |51000 − 50831.70| = 168.30
+        → **0.189R**
+
+    也就是「止损 1R、止盈 0.19R」—— 这不是收紧，是负盈亏比，而下游只
+    检查「两条线都在」就放行，不报错。所以旧断言把这个 bug 固化成了
+    「正确行为」。
+
+    新口径：cap 只在 `cap_dist >= 1R` 时施加；仍允许收到 **min_rr 以下**
+    （用户的弱背景口径就是「别太高」，现实关键线常在 1R~2R 之间），
+    但绝不允许低于 1R。
+    """
     params = _the_trade_params()
+    # ① 0.189R 的 cap 必须被拒，目标退回地板 2R
     pp = P.plan_prices(50831.70, P.UP, 1568.10, 266.10, params,
                        struct_stop_dist=753.40, struct_target_dist=814.70,
                        vol5_med=296.30, target_cap=51000.0)
-    assert pp.target_price == pytest.approx(51000.0, abs=0.02)
-    assert pp.evidence["target_cap_line"] == pytest.approx(51000.0, abs=0.02)
+    dist = abs(pp.stop_price - pp.order_price)
+    assert abs(51000.0 - 50831.70) < dist, "本用例的前提变了：cap 已不再低于 1R"
+    assert pp.evidence["target_cap_line"] is None
+    assert pp.target_price == pytest.approx(50831.70 + params.min_rr * dist,
+                                            abs=0.02)
+    assert "不施加 cap" in pp.evidence["target_from"]
+
+    # ② 高于 1R 的关键线仍然照常收紧，且允许低于 min_rr
+    cap_ok = 50831.70 + 1.2 * dist
+    pp2 = P.plan_prices(50831.70, P.UP, 1568.10, 266.10, params,
+                        struct_stop_dist=753.40, struct_target_dist=814.70,
+                        vol5_med=296.30, target_cap=cap_ok)
+    assert pp2.target_price == pytest.approx(cap_ok, abs=0.02)
+    assert pp2.evidence["target_cap_line"] == pytest.approx(cap_ok, abs=0.02)
+    r2 = abs(pp2.target_price - pp2.order_price) / dist
+    assert 1.0 <= r2 < params.min_rr, "应当是「收到 1~2R 之间」的合法收紧"
 
 
 # ----------------------------------------------------- 5. 波动率中位数的定义

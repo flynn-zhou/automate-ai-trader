@@ -569,7 +569,21 @@ def detect_engulf(i: int, ctx: P.PlanContext,
     #   另一个口径问题也记在这里（**未改**）：
     #   `no_engulf` 的分母是「全部 15m K × 方向」（生产两向各约 20200
     #   ≈ 15m 总根数），不是「候选信号数」。所以 90% 这个比例本身没有意义。
-    params = getattr(ctx, "params", None)
+    # ★★ 2026-12-08 修（A3）：这里原来是 `params = getattr(ctx, "params", None)`，
+    #   把**形参 params 直接覆盖掉**了。而 `PlanContext` 根本没有 `params` 字段
+    #   （`__dataclass_fields__` 里没有它），所以结果恒为 None —— 调用方传进来的
+    #   params 被静默丢弃。
+    #
+    #   后果：`_gap_tol(params)` 与 `tranche_prices(cur, params)` 全部吃兜底
+    #   `tick = 0.1`。BTC 的 tick 恰好是 0.1，所以线上完全看不出来；
+    #   换成 ETH（tick 0.01）止损会多让 0.09，c4 的缺口容差放大 10 倍。
+    #   `plan_source.py` 里那段「必须传 params，否则对别的品种就错」的注释
+    #   因此一直没有生效。
+    #
+    #   修法：**形参优先**，ctx 只作兜底（现在恒 None，但保留是为了将来
+    #   `PlanContext` 真的挂上 params 时不会又反过来盖掉形参）。
+    if params is None:
+        params = getattr(ctx, "params", None)
     if up:
         c1 = float(prev.c) < float(prev.o)
         c2 = float(cur.c) > float(cur.o)

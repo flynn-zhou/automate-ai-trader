@@ -815,6 +815,10 @@ def plan_prices(order_price: float, direction: str,
             target_dist = _floor
             target_from = "%s→RR地板(%.1fR)" % (target_from, float(params.min_rr))
     else:
+        # ★ legacy 分支没有结构 1R 概念，地板按 0 处理（= 不设地板）。
+        #   显式赋值是必须的：下面 cap 那段会对 `_floor` 做比较，
+        #   漏掉这一行就是 UnboundLocalError（本文件在同类地方翻过车）。
+        _floor = 0.0
         dist = _stop_distance(order_price, amp_dist, params,
                               order_type=order_type)
         stop_rule = ("formula: d_max - cost" if max_stop_pct > 0
@@ -838,10 +842,45 @@ def plan_prices(order_price: float, direction: str,
     #   弱背景不拍一个新倍数，而是**把目标收到现实里存在的那条关键线**
     #   （`nearest_favorable_line` 的返回）。只收紧、不放宽 —— 传进来的
     #   cap 比 4R 还远时直接忽略，四舍五入的误差也不许把它变成放宽。
+    # ★★ 2026-12-08 修（A5）：cap 必须在**地板之后**再复查一次地板。
+    #
+    #   原来的顺序是「先按 min_rr 拉地板 → cap 覆盖 → 结束」，cap 把地板
+    #   静默拆掉，而且 evidence 里仍写着「RR地板(2.0R)」。
+    #   本地真实数据实测：57 条被 cap 收紧的计划里 4 条最终 R:R < min_rr，
+    #   最差 **0.70R** —— 止损 1R、止盈 0.7R，而日志说自己是 2.0R。
+    #
+    #   语义裁决：**地板赢**。cap 的设计是「只收紧不放宽」，但收紧到 R:R<1
+    #   不是收紧，是拆掉风控（下游只检查「两条线都在」就放行，R:R<1 会
+    #   静默通过）。所以 cap 只允许收到「地板以上」：低于地板就整条不施加，
+    #   目标退回公式值 —— 少赚一次收紧，而不是多亏一倍的盈亏比。
+    #
+    #   ★ 不写成「cap 之后再拉回地板」：那样 target_from 会既说「收到关键线」
+    #     又说「RR地板」，两个来源同时成立，事后无法判断目标到底来自哪。
+    # ★★ 地板用 **1R** 而不是 `min_rr`。
+    #
+    #   这是两条**用户裁决**的冲突点，必须写清楚：
+    #     · `min_rr`（默认 2.0）：止盈至少 2R —— 这是「目标」，由公式给；
+    #     · 弱背景 cap：把止盈收到现实里存在的那条关键线 —— 这是「现实」。
+    #   现实的关键线经常落在 1R~2R 之间（用户原话：「预期不要太高，
+    #   止盈目标不要太远」）。若用 `min_rr` 当 cap 的下限，cap 在这些
+    #   情形下一律不施加 —— 等于把用户要的功能废掉。
+    #
+    #   但 R:R < 1 的止盈不是「收紧」，是**负盈亏比**，下游只检查
+    #   「两条线都在」就放行（不报错）。实测被 cap 收到的 57 条计划里
+    #   出现过 0.70R / 0.189R（后者来自 tests/test_structural_r.py 的
+    #   真实参数），那才是必须拦的。
+    #
+    #   所以下限取 `dist`（= 1R，本计划的真实止损距离），不是地板。
+    _cap_min = float(dist) if dist else 0.0
     target_cap_line = None
     if target_cap is not None:
         cap_dist = abs(float(target_cap) - float(order_price))
-        if 0 < cap_dist < target_dist:
+        _cap_ok = (_cap_min <= 0 or cap_dist >= _cap_min)
+        if not _cap_ok:
+            # 留痕：否则「关键线明明更近，为什么没收紧」又要靠猜
+            target_from = ("%s（关键线距 %.2f 点 < 1R %.2f 点，不施加 cap）"
+                           % (target_from, cap_dist, _cap_min))
+        if _cap_ok and 0 < cap_dist < target_dist:
             target_dist = cap_dist
             target_cap_line = float(target_cap)
 
@@ -986,7 +1025,29 @@ class OpenWindow:
         self.direction = str(direction)
 
     def contains(self, ts: int) -> bool:
-        return self.start_ms <= int(ts) < self.end_ms
+        """★★ 2026-12-08 修（A1）：末端改为**闭区间**。
+
+        `ts` 是 15m 的**收盘**时刻（`detect_all` 传 `bar.ts + space_ms`），
+        而 `end_ms` 是「最后一个 forming 小时的开盘 + 1h」= 那个小时的收盘。
+        收盘时刻恰好等于 `end_ms` 的那根 15m，是**这个小时里的最后一根**，
+        它时间上完全在窗口内 —— 原来的严格 `<` 把它当成窗口外。
+
+        这不是「放宽」，是修一个 off-by-one：那根 K 在 `end_ms` 这一刻已经
+        收盘，用它做判定不含任何未来信息。
+
+        ★★ 为什么这个 off-by-one 是致命的（生产实证）：
+          `bars_1h` 只写**已收盘**的桶（`range/live.py:353-355`），所以
+          「窗口能算出来」的最早时刻就是 `end_ms`；而 15m 收盘恰好等于
+          `end_ms` 的那根，也恰好在同一刻成为「最新一根已收盘 15m」。
+          两个时钟在这一点上严格重合。一旦把这根排除，窗口里剩下的
+          每一根都已经比 clamp 时钟旧 —— 于是 `engine` 的
+          「`claim_ts` 必须等于当前 15m」永远不成立。
+
+        实测后果：生产 17.5 天、76 条 `pending_theses` 里，受窗口闸约束的
+        倒V（0 条）与中继EMA（0 条）**从未被评估过一次**；不受闸的三引线
+        53 条、反包K 19 条。
+        """
+        return self.start_ms <= int(ts) <= self.end_ms
 
     def __repr__(self):      # pragma: no cover
         return "OpenWindow(%d→%d,%s)" % (self.start_ms, self.end_ms,
@@ -1276,7 +1337,7 @@ def position_mult_for(kind: Any) -> float:
     ★ 与 `engulf.risk_scale_for` 是**两个不同概念**，不许混用：
 
       · `risk_scale` 编码「**档数**」（`tranches = 1 / risk_scale`），
-        决定手数兜底走单笔口径(0.03)还是三分档口径(0.015)。
+        决定手数兜底走单笔口径(0.02)还是三分档口径(0.01)。
       · `position_mult` 编码「**风险预算打几折**」，
         直接乘在 `_risk_budget` 上。
 
@@ -1284,11 +1345,37 @@ def position_mult_for(kind: Any) -> float:
     手数兜底静默从单笔口径切到多档口径 —— 少一半，不报错。
     所以必须是两个参数。
 
+    ★★ 2026-12-08 修（A-1，生产实证）：必须**先归一化镜像变体名**再查表。
+
+      `Plan.kind` 存的是变体名（`_variant_name()` 产出，如「上涨三引线假突破
+      限价单」），而 `POSITION_MULT` 的键是**基准 kind**（「下跌…」）。
+      直接 `.get(plan.kind)` 会让镜像方向取到默认 1.0：
+
+          下跌三引线 → 0.5      上涨三引线 → 1.0   ← 同一个形态两倍仓位
+          下跌倒V   → 0.5      上涨倒V   → 1.0
+
+      而 `plan_source` 的 `include_mirror=True` 让上涨方向真的在产计划
+      （生产 pending_theses 实测：三引线 下跌 37 条 / 上涨 16 条），
+      所以这不是理论问题 —— **一半计划按 2 倍仓位在跑**，用户「减半」的
+      裁决实际只生效了一半，而且不报错。
+
+    ★ 同类地雷本仓库已经拆过一次：`window_gate_enabled`（见其 ZERO-8 注释）
+      是同一个形状。因此这里照抄那个做法：归一化走 `_VARIANT_TO_BASE`，
+      不许在调用点自己 `.get(plan.kind)`。
+
+    ★ 为什么在函数里延迟取 `_VARIANT_TO_BASE` 而不是直接引用：那个表定义在
+      本文件 2446 行（要在 `BAR_SPACE` 就绪后构建），而本函数在 1273 行。
+      写成模块级常量会在 import 期拿到 NameError。用 `globals().get` 兜底，
+      表还没建好时按「未登记」处理（1.0），绝不按镜像名猜。
+
     Args:
         kind: `Plan.kind` / `Thesis.kind`。`None` 或未登记 → 1.0（全额）。
     """
     try:
-        return float(POSITION_MULT.get(str(kind or ""), 1.0))
+        key = str(kind or "")
+        table = globals().get("_VARIANT_TO_BASE") or {}
+        base = table.get(key, key)
+        return float(POSITION_MULT.get(base, 1.0))
     except (TypeError, ValueError):
         return 1.0
 
@@ -1500,7 +1587,11 @@ class PlanContext:
         if self.windows is None:
             return None
         for w in self.windows:
-            if int(w.start_ms) <= int(ts) < int(w.end_ms):
+            # ★ 与 `OpenWindow.contains` 必须**逐字一致**（末端闭区间）。
+            #   两处各写一份是这个文件的固有形状，但口径绝不能不同：
+            #   一个算「在窗口内」、另一个算「不在」，探测器与统计会
+            #   各说各话，而这种分歧不会报错。
+            if int(w.start_ms) <= int(ts) <= int(w.end_ms):
                 return w
         return None
 

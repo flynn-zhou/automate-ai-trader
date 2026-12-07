@@ -155,13 +155,20 @@ def test_detect_all_dedupes_repeated_signals_in_one_window(monkeypatch):
     # 只跑基准版（KIND_WICKS 基准方向 UP，背景 DOWN）；关镜像免得翻倍
     plans, stats = P.detect_all(ctx, kinds=(P.KIND_EMA_REJECT,),
                                 require_window=True, include_mirror=False)
-    assert len(plans) == 1, "同窗口里 5 根都出单，去重后应只剩 1 条"
-    assert stats.get("%s:ok" % P._variant_name(P.KIND_EMA_REJECT, P.DOWN)) == 5, (
-        "stats 必须记**去重前**的 5 次；禁止静默过滤")
+    # ★★ 2026-12-08：5 → 6。窗口末端改成闭区间后，收盘时刻恰好等于
+    #   `end_ms` 的那根（i=5，收盘 = T0+90m）也算在窗口内了 —— 它本来就是
+    #   这个窗口里的最后一根，旧口径是 off-by-one 把它漏掉了
+    #   （见 `OpenWindow.contains` 的 A1 注释）。去重结论不变。
+    assert len(plans) == 1, "同窗口里 6 根都出单，去重后应只剩 1 条"
+    assert stats.get("%s:ok" % P._variant_name(P.KIND_EMA_REJECT, P.DOWN)) == 6, (
+        "stats 必须记**去重前**的 6 次；禁止静默过滤")
 
 
 def test_detect_all_dedupe_can_be_turned_off(monkeypatch):
-    """关掉去重 → 5 条全在（用于对比测量，也证明去重真的是它干的）。"""
+    """关掉去重 → 6 条全在（用于对比测量，也证明去重真的是它干的）。
+
+    ★ 2026-12-08：5 → 6，同上面那条 —— 窗口末端闭区间多含一根。
+    """
     ctx, bars = _ctx_with_window(n_bars=8, window_bars=6)
 
     def always(i, ctx_, params, direction):
@@ -170,7 +177,7 @@ def test_detect_all_dedupe_can_be_turned_off(monkeypatch):
     monkeypatch.setitem(P.DETECTORS, P.KIND_EMA_REJECT, always)
     plans, _ = P.detect_all(ctx, kinds=(P.KIND_EMA_REJECT,), require_window=True,
                             include_mirror=False, dedupe=False)
-    assert len(plans) == 5
+    assert len(plans) == 6
 
 # ---------------------------------------------------------------- 闸门开关
 #

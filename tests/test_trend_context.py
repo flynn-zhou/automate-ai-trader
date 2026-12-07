@@ -207,12 +207,31 @@ def test_nearest_favorable_line_mirrors_for_short():
 # ---------------------------------------------------------------- 止盈收紧
 
 def test_target_is_capped_by_the_line_never_loosened():
-    """★ 只收紧、不放宽：cap 比 4R 远时完全忽略。"""
+    """★ 只收紧、不放宽：cap 比 4R 远时完全忽略。
+
+    ★★ 2026-12-08（审计 A5）：原来的「近的线」写在 `order + 800.0`，
+    而本组参数的止损 dist = 947.50 —— `800 / 947.50 = **0.844R**`。
+    也就是「止损 1R、止盈 0.84R」，这不是收紧而是负盈亏比，
+    下游只检查「两条线都在」就放行。所以旧断言把 0.84R 固化成正确行为。
+
+    新契约：cap 只在 `cap_dist >= 1R` 时施加。
+    ★ 注意门槛是 **1R 而不是 min_rr** —— 见 `test_11_20_target_lands_on_ema50`：
+      用户金标准真实落点是从 4.19R 收到 ema50 的约 **1.25R**，
+      低于 min_rr(2.0) 但用户接受。所以下限只能是 1R。
+    """
     params = P.PendingParams(max_stop_pct=1.6181818, target_r_multiple=4.0, pricing="legacy")
     order = 61265.60
     base = P.plan_prices(order, P.UP, 560.0, 145.0, params)
+    dist = base.stop_distance
+    # 0.844R 的线：必须被拒（否则就是负盈亏比）
+    sub1r = P.plan_prices(order, P.UP, 560.0, 145.0, params,
+                          target_cap=order + 800.0)
+    assert 800.0 < dist, "本用例前提变了：800 点已不再低于 1R"
+    assert sub1r.target_price == pytest.approx(base.target_price), \
+        "低于 1R 的关键线不许把目标收到负盈亏比"
+    # 1.27R 的线：照常收紧（这正是用户金标准的区间）
     near = P.plan_prices(order, P.UP, 560.0, 145.0, params,
-                         target_cap=order + 800.0)
+                         target_cap=order + 1.27 * dist)
     far = P.plan_prices(order, P.UP, 560.0, 145.0, params,
                         target_cap=order + 99999.0)
     assert near.target_price < base.target_price, "近的线要把目标收紧"

@@ -194,3 +194,24 @@ def test_接管仓不计入预算(tmp_path) -> None:
         assert cum_r == pytest.approx(-1.0)
     finally:
         db.stop()
+
+def test_默认预算必须在本金耗尽前生效() -> None:
+    """★★ 核心：一个永远等不到的「上限」是假保险。
+
+    生产口径：本金 100U、risk_pct=8、模式半仓 → 每笔风险 4U，
+    账户在 25R 耗尽。预算必须**明显小于 25R**，否则它不会先生效，
+    而配置页上它看起来还很安全。（最初写的 50R = 本金的 200%，
+    就是这种假保险。）
+    """
+    capital, risk_pct = 100.0, 8.0
+    per_trade = capital * risk_pct / 100.0 * P.SAMPLE_POSITION_SCALE
+    assert per_trade > 0
+    budget_usd = P.DEFAULT_SAMPLE_BUDGET_R * per_trade
+    exhaust_r = capital / per_trade
+    assert budget_usd < capital, \
+        "预算 %.0fR = %.0fU 已超过本金 %.0fU，账户会先耗尽" % (
+            P.DEFAULT_SAMPLE_BUDGET_R, budget_usd, capital)
+    assert P.DEFAULT_SAMPLE_BUDGET_R < exhaust_r, \
+        "预算 %.1fR 不低于账户耗尽点 %.1fR，等于永远不会触发" % (
+            P.DEFAULT_SAMPLE_BUDGET_R, exhaust_r)
+    assert P.DEFAULT_SAMPLE_BUDGET_R >= 8.0, "也别收得太死，要能跑出样本"

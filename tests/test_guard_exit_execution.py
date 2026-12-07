@@ -442,3 +442,126 @@ def test_max_partials_zero_disables_p3():
                           initial_risk=30.0, target_price=62500.0)
     d = PG.decide(gp, 62700.0, cfg)          # 已远超目标
     assert d.action != PG.PARTIAL_TP, "关掉分批止盈后 P3 不该触发"
+
+# ============================ 4. 人工仓不许被 MFE 回撤平掉（T165，2026-12-07）
+
+class _Bar5m(object):
+    def __init__(self, o, h, l):
+        self.open = o
+        self.high = h
+        self.low = l
+
+
+class _Agg(object):
+    def __init__(self, bar=None):
+        self._bar = bar
+
+    def current(self, ms):
+        return self._bar
+
+
+class _Hub(object):
+    def publish(self, msg):
+        pass
+
+
+class _Feed(object):
+    def __init__(self, bar=None):
+        self.agg = _Agg(bar)
+        self.hub = _Hub()
+
+
+def _peak_then_pullback():
+    """造一个「峰值很高、现价回吐 40%」的人工仓。
+
+    这正是 12-06 那三笔被 MFE 回撤止盈平掉时账户的样子：
+    入场 42871 → 峰值 43416 → 回吐三成才平。
+    """
+    entry = 43000.0
+    st, b15, calls = _adopted_engine(entry=entry, stop=42000.0,
+                                     side="long", qty=0.04, price=0.0)
+    st.adopted_pos["best"] = 43800.0          # 峰值浮盈 800 点
+    st.feed = _Feed(None)                     # 没有 5m 行情 → 尖峰规则不触发
+    # 现价回吐到 43480（回吐 40%，超过 34% 阈值）
+    return st, b15, calls, entry
+
+
+def test_人工仓不许被MFE回撤平掉():
+    """★★ 用户裁决：MFE 回撤止盈不许再动人工持仓。
+
+    实测代价：ids 95/96/97 三笔人工单（+20.95/+3.38/+12.21U）全被这条规则
+    平掉，入场 42871/43057/43526，现价 47600。
+    """
+    st, b15, calls, entry = _peak_then_pullback()
+    _run(E.DecisionEngine._step_adopted_exit(
+        st, {}, b15, 43480.0, 1795027000000))
+    reasons = [c["reason"] for c in calls["closed"]]
+    assert not any("回撤止盈" in r for r in reasons), (
+        "人工仓又被 MFE 回撤止盈平掉了：%r" % (reasons,))
+    # ★ 只钉「不是因为回撤」这一条。守卫的 P0 保命减仓 / 止损仍然是**独立规则**，
+    #   用户明确说要保留 —— 断言写成「一次都不许动」会把那条规则也一起否掉，
+    #   那是把一个正确的行为测成错误（我第一版就这么写了，当场被自己抓到）。
+
+
+def test_5m单根尖峰止盈对人工仓仍然生效():
+    """★ 用户点名要保留的那条：单根 5m 顺向振幅到阈值就要走。
+
+    「其他的比如单根 5m 的 K 线顺向涨跌幅达到多少的惊喜 K 线之类的
+      止盈策略还是要的」——删 MFE 不能顺手把这条也删了。
+    """
+    entry = 43000.0
+    st, b15, calls = _adopted_engine(entry=entry, stop=42000.0,
+                                     side="long", qty=0.04, price=0.0)
+    st.adopted_pos["best"] = entry + 100.0     # 峰值不高，先排除回撤那套
+    # 一根 5m 就从 43000 拉到 43700（顺向 700 点 ≥ 600 阈值）
+    st.feed = _Feed(_Bar5m(43000.0, 43700.0, 42980.0))
+    _run(E.DecisionEngine._step_adopted_exit(
+        st, {}, b15, 43700.0, 1795027000000))
+    reasons = [c["reason"] for c in calls["closed"]]
+    assert reasons, "5m 单根尖峰止盈失效了 —— 这条是用户明确要保留的"
+    assert any("振幅" in r for r in reasons), \
+        "平仓原因不是 5m 尖峰振幅：%r" % (reasons,)
+def test_引擎里不许再引用trail_tp():
+    """★★ 结构性保证：MFE 回撤止盈删掉之后，**不许再被接回来**。
+
+    为什么不用行为测试守：那段代码已经删了，没有「改坏一行」的余地；
+    而任何一种重新触发它的写法（原名、别名 import、包一层）都能绕过行为断言。
+    直接钉「除定义模块外，ai_trader 里不存在任何对 trail_tp 的引用」。
+
+    ★ 用 AST 而不是字符串扫描：字符串扫会同时误判文档里的举例
+      （`position_guard.trail_tp(activate_pts=...)` 这种），
+      又会漏掉 `import trail_tp as _t` 的别名写法 —— 两头都不准。
+      我第一版就是字符串版，锚点当场证明它抓不住（存活）。
+
+    ★ 函数 `position_guard.trail_tp` 本体保留（纯函数、有独立单测），
+      这里禁的是**引用** —— 也就是「拿它平人工仓」这件事本身。
+    """
+    import ast
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1] / 'ai_trader'
+    allow = root / 'trading' / 'position_guard.py'   # 定义所在模块
+    hits = []
+    for p in sorted(root.rglob('*.py')):
+        if p == allow:
+            continue
+        try:
+            tree = ast.parse(p.read_text(encoding='utf-8'))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            name = ''
+            if isinstance(node, ast.ImportFrom):
+                name = ','.join(a.name for a in node.names)
+            elif isinstance(node, ast.Import):
+                name = ','.join(a.name for a in node.names)
+            elif isinstance(node, ast.Attribute):
+                name = node.attr
+            elif isinstance(node, ast.Name):
+                name = node.id
+            if 'trail_tp' in name:
+                hits.append('%s:%s  %s' % (p.relative_to(root.parent),
+                                          getattr(node, 'lineno', '?'), name))
+    assert not hits, (
+        '人工仓的 MFE 回撤止盈又被引用了（2026-12-07 用户裁决：MFE 不许动人工持仓）'
+        '｜实测代价：ids 95/96/97 三笔共 +36.5U 被三成回吐平掉，而现价 47600'
+        '｜' + ' ; '.join(hits))

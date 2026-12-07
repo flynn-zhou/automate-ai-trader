@@ -1992,6 +1992,38 @@ MUTATIONS = [
         "止盈单下单前没钳位 → 依赖交易所裁剪，本地账与交易所长期不一致",
         "tests/test_system_stop_floor.py",
     ),
+    (
+        "人工仓_MFE回撤又被接回来",
+        "ai_trader/trading/engine.py",
+        "        # 2026-12-07: trail_tp 的 import 已删",
+        "        if (pos.get(\"best\") or 0) and float(price) < float(pos[\"best\"]):\n            from .position_guard import trail_tp as _t\n            _h, _w = _t(gp, float(price), float(pos[\"best\"]),\n                       activate_pts=_surge_pts_of(self.tcfg))\n            if _h:\n                await self._adopted_close(qty, side, entry, _w)\n                return\n        # 2026-12-07: trail_tp 的 import 已删",
+        "MFE 回撤止盈被接回人工仓 → 用户赚20U的仓又会被三成回吐平掉（2026-12-07 用户裁决）",
+        "tests/test_guard_exit_execution.py",
+    ),
+    (
+        "人工仓_5m尖峰止盈被顺手删掉",
+        "ai_trader/trading/engine.py",
+        "        _amp = _pg_surge_tp(getattr(self, \"feed\", None), side, entry,\n                            getattr(self, \"tcfg\", None))\n        if _amp is not None:",
+        "        _amp = None\n        if _amp is not None:",
+        "删 MFE 的时候把 5m 单根尖峰止盈一起删了 → 用户点名要保留的那条没了",
+        "tests/test_guard_exit_execution.py",
+    ),
+    (
+        "挂单MFE_仍取内存best_worst",
+        "ai_trader/trading/engine.py",
+        "            mfe_mae=(not _has_bars),",
+        "            mfe_mae=True,",
+        "挂单仓平仓又回去取内存 best/worst → mfe/mae 恒 0（id 92/88 那两行）",
+        "tests/test_pending_exit_mfe.py",
+    ),
+    (
+        "挂单MFE_回算值没传下去",
+        "ai_trader/trading/engine.py",
+        "            mfe_override=(_bm if _has_bars else None),\n            mae_override=(_ba if _has_bars else None),",
+        "            mfe_override=None,\n            mae_override=None,",
+        "回算了却不用 → 白拉一次 1m K 线，MFE 仍然记错",
+        "tests/test_pending_exit_mfe.py",
+    ),
 ]
 
 

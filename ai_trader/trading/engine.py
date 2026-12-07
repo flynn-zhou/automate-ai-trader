@@ -5843,7 +5843,9 @@ class DecisionEngine:
         #   绝不给调用点留「传 None 就退回 238 点百分比口径」的口子。
         from .policy import surge_amplitude_pts as _surge_pts_of
         from .position_guard import decide as _pg_decide
-        from .position_guard import trail_tp as _pg_trail_tp
+        # 2026-12-07: trail_tp 的 import 已删 —— 人工仓不再用 MFE 回撤止盈
+        # （用户裁决），而这条路径是它唯一的生产调用点。函数本身留在
+        # position_guard 里（纯函数、有独立单测），只是没有调用点。
 
         # ---- 只取「接管之后」的已收盘 15m K 线 ----
         #   「正确」的可实现定义：早于接管时刻的 K 线一律不参与判断。
@@ -5940,43 +5942,32 @@ class DecisionEngine:
                     "adopted_reduce_used",
                     "接管仓动用唯一一次减仓额度：%s" % decision.reason)
 
-        # ---- 11-30 事故修复 ③：接管仓的 MFE 回撤止盈 ----
-        #   `_guard_position_for_adopted()` 把 `target_price` 设成 None
-        #   （人工仓没有 R 依据），代价是**接管仓从来没有止盈**：
-        #   11-30 那笔 0.050 BTC 的仓 MFE 走到 1032.80 点，全程没有任何
-        #   兑现动作，最后靠 P0 紧急离场收在 −0.178。
-        #   这里补一套不依赖 R 的语言：从峰值回吐够多就平。
-        #   只在守卫说「继续持有」时才接管 —— 止损/减仓/紧急离场都归守卫，
-        #   两边同时想动手必然漂移。
-        if decision.action == _PG_HOLD:
-            _peak = float(pos.get("best") or 0.0)
-            # ★ 2026-11-30 用户裁决：轨迹止盈与「5m 单根 600 点尖峰」同一把尺子。
-            #   以前用固定 0.4%（≈238 点）启用，会在 600 点之前就把仓平掉 ——
-            #   用户定的口径被一个内部常数覆盖（实测峰值 305 点即被平）。
-            #   现在门槛取配置里的尖峰点数，改一次两边都跟着变。
-            # ★ P2-b：门槛只能从唯一解析器取。
-            #   原来写 `getattr(self.tcfg, "surge_amplitude_pts", None)`，
-            #   tcfg 为 None 时传进去的是 None，于是 trail_tp 静默退回
-            #   0.4%（≈238 点）—— 用户定的 600 点口径被内部常数覆盖。
-            #   `None` 在这里是不可接受的：它同时意味着「没配置」和「没意见」。
-            _tp_hit, _tp_why = _pg_trail_tp(
-                gp, float(price), _peak,
-                activate_pts=_surge_pts_of(self.tcfg))
-            if _tp_hit:
-                logger.info("[接管] %s", _tp_why)
-                await self._adopted_close(qty, side, entry, _tp_why)
-                self._log_decision(
-                    bars_by_iv, price,
-                    float(getattr(self, "_last_equity", 0.0) or 0.0),
-                    now_ms, "adopted_trail_tp", "close",
-                    "接管仓 MFE 回撤止盈：%s｜qty %.6f 入场 %.2f 峰值 %.2f"
-                    % (_tp_why, qty, entry, _peak),
-                    gates=[{"gate": "MFE 回撤止盈", "ok": True,
-                            "detail": _tp_why}],
-                    features={"peak": _peak, "price": float(price),
-                              "entry": entry, "qty": qty})
-                return
-
+        # ---- ★★ 2026-12-07 用户裁决：人工仓**取消** MFE 回撤止盈 ----
+        #
+        # 用户原话：「人工单止盈要排除 MFE，其他止盈规则还是要走。有的人工
+        #   单子赚 20U 我都没卖，结果稍微回撤你就给我平仓了，我本来要拿稍微
+        #   长一些的。只要 MFE 别动我人工持仓就行，其他的比如单根 5m 的 K 线
+        #   顺向涨跌幅达到多少的惊喜 K 线之类的止盈策略还是要的。」
+        #
+        # 实测代价（这就是删掉它的原因）：
+        #   id=95  long @42871 0.040 → 43416.4  +20.95U  MFE 818.1
+        #   id=96  long @43057 0.010 → 43416.4   +3.38U  MFE 632.1
+        #   id=97  long @43526 0.030 → 43954.9  +12.21U  MFE 691.3
+        #   三笔全部由「接管仓 MFE 回撤止盈」平掉（回吐 34~36% 就出）。
+        #   而现价 47600 —— 若按用户原意持有，仅 id=95+97 两笔就少赚约 276U。
+        #   系统在一个用户明确说过「我要拿长一点」的仓上，替用户做了
+        #   一件不可逆的事，换回来的只有 34% 回吐保护。
+        #
+        # ★ 删掉的是什么、**没删**的是什么（界限必须写清楚，否则下一个人
+        #   会以为「接管仓没有止盈了」，那比改动本身更危险）：
+        #     ✗ 不再用「从峰值回吐 X%」平人工仓（本段，`position_guard.trail_tp`）
+        #     ✓ 仍然保留：上面那段 5m 单根顺向振幅止盈（`surge_tp`，用户点名要保留）
+        #     ✓ 仍然保留：下面守卫给出的止损 / 减仓 / 紧急离场（P0）
+        #     ✓ 仍然保留：结构离场（P2）、分批止盈（P3）
+        #
+        # ★ `position_guard.trail_tp` 函数本身**没有删**：它是纯函数、有独立
+        #   单测，且将来若要给系统仓（非人工仓）用它，仍然可用。
+        #   现在没有任何生产调用点 —— 这是有意的，不是漏接线。
         # ---- 出场执行层：这里守住手数门槛（用户裁决 ②）----
         plan = _plan_exit(decision, qty, self._qty_step(), price)
 
@@ -9710,12 +9701,42 @@ class DecisionEngine:
         pnl, fee_total, pnl_net = close_booking(
             pos, exit_price, fill_fee, qty,
             pos.get("side"))
+        # ★★ T166（2026-12-07）：MFE/MAE 必须按**官方 1m**回算，不许用内存 best/worst。
+        #
+        #   实测：最近 5 笔系统单里 id 92、88 的 mfe/mae 都是 0.0，
+        #   而它们分别是 -4.38 / -8.05 的亏损单 —— MAE 不可能是 0。
+        #   根因是**同一事实两条路径两种数据质量**（第 ① 类）：
+        #     · 对账路径（上面 3008 行那段）用 _mfe_mae_from_bars
+        #       按 1m K 线重算 → id=80 有真值
+        #     · 本路径原先走 mfe_mae=True 取 pos["best"]/["worst"]，
+        #       而这两个字段**只有接管仓路径在维护**（5800 行附近），
+        #       挂单仓从不更新 → 恒等于入场价 → mfe=mae=0
+        #   于是「这笔出场是不是太早」对挂单策略完全无从判断，
+        #   而这正是用户最初提的问题。
+        #
+        #   ★ 取不到行情时退回内存值：宁可要一个粗略的数也不要留 0。
+        #     但两者都可能"没算准"，所以 override 只在**两个值都有**时生效
+        #     （_settle_close 的既有约定：任一为 None 就整体不采用）。
+        _xts = int(exit_ts or time.time() * 1000)
+        try:
+            _bm, _ba = await self._mfe_mae_from_bars(pos, _xts)
+        except Exception as e:                              # noqa: BLE001
+            logger.warning("[挂单] %s MFE/MAE 按 1m 回算失败（%s），退回内存值",
+                           tid, str(e)[:70])
+            _bm = _ba = None
+        _has_bars = _bm is not None and _ba is not None
+
         # ★★ BOOK-1：按 lot 分笔结算（每个 lot 自身 entry × 自身 qty）。
         _g, _f, _n = self._settle_close(
             pos, qty, exit_price, fill_fee,
             reason,
-            exit_ts=int(exit_ts or time.time() * 1000), symbol=self.tcfg.symbol,
+            exit_ts=_xts, symbol=self.tcfg.symbol,
             paper=int(pos.get("paper") or 0),
+            # T166：拿得到 1m 行情就用回算值（mfe_mae=False + 两个 override），
+            # 拿不到才退回内存 best/worst（mfe_mae=True）。
+            mfe_mae=(not _has_bars),
+            mfe_override=(_bm if _has_bars else None),
+            mae_override=(_ba if _has_bars else None),
             strategy=getattr(self.tcfg, "strategy", ""))
         if abs(_g - pnl) > 1e-6 or abs(_f - fee_total) > 1e-6:
             logger.error("[挂单] %s 分笔结算与整体不一致：毛 %.6f vs %.6f，费 %.6f vs %.6f",

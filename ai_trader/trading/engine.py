@@ -10319,11 +10319,18 @@ class DecisionEngine:
         这正是本项目反复吃亏的「同一件事两个来源」，所以这里把它变成
         **一个函数**，而不是让调用方自己拼参数。
         """
+        # ★★ T149（2026-12-07）：走 `from_env`，让 R 乘数（k_stop/k_target）
+        #   可以被环境变量覆盖，而**默认值一个字都没变**（3.0 / 6.0 = R:R 2:1）。
+        #   为什么不让它继续用类默认值：那样改 R 口径必须发版，
+        #   而「谁改的、为什么」只能靠 git blame 考古 —— 参数该是配置不是常量。
+        #   为什么不直接改成 6：k_stop 提到 6 会把 R:R 压成 1:1（k_target 不变），
+        #   那是另一套策略，得由人拍。见 PendingParams.from_env 的说明。
         from .pending_plan import PendingParams
         params = self._sizing_params()
         if params is None:
-            return PendingParams()
-        return PendingParams(max_stop_pct=self._max_stop_distance_pct(params))
+            return PendingParams.from_env()
+        return PendingParams.from_env(
+            max_stop_pct=self._max_stop_distance_pct(params))
 
     def _max_stop_distance_pct(self, params: dict) -> float:
         """止损距离上限 = 爆仓距离 / 安全倍数。

@@ -370,7 +370,18 @@ def scan(bars, ctx, direction, kind=None, params=None, settle_fn=None):
             continue
         r = _settle(bars, plan)
         if r is not None:
-            out.append({"r": r, "ts": int(bars[i].ts)})
+            # ★ 2026-12-07：把这一笔的**手续费（折 R）**一起带出来。
+            #   结算函数返回的是净 R，报告里要看「毛期望 / 净期望」两列时，
+            #   毛 = 净 + fee。以前拿不到 fee 就只能报净，于是「这是策略不行
+            #   还是费太贵」分不清 —— 而那正是 T148 / 跌破支撑第二轮里
+            #   最容易被误读的一格。
+            #   fee 的口径与 `settle`/`settle_production` **同一个函数**
+            #   （`bt_params.fee_r`），不另算一遍，否则两处一漂就对不上。
+            out.append({"r": r, "ts": int(bars[i].ts),
+                        "fee": _B.fee_r(float(plan.order_price),
+                                        abs(float(plan.order_price)
+                                            - float(plan.stop_price)),
+                                        plan.order_type, "MARKET")})
     return out
 
 

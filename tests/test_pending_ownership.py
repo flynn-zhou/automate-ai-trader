@@ -312,9 +312,13 @@ def _place_stub(place_ok):
     st._sizing_params = lambda: None
     # 仓位计算绕开：本测试只关心「下单成败如何影响状态推进」
     # 真实签名是
-    # `_pending_size(price, stop, order_type, risk_scale=1.0, min_qty=0.0) -> (qty, why)`
-    st._pending_size = lambda price, stop, otype, risk_scale=1.0, min_qty=0.0, out=None: (
-        0.01, "")
+    # `_pending_size(price, stop, order_type, risk_scale=1.0, min_qty=0.0,
+    #                position_mult=1.0, out=None) -> (qty, why)`
+    # ★ 2026-12-08（T178）加了 position_mult：替身必须跟着真实签名走，
+    #   否则这里会 TypeError —— 而那个异常会被外层 except 吞成
+    #   `pending_action_error`，表现为「下单失败原因记错了」，很不好查。
+    st._pending_size = lambda price, stop, otype, risk_scale=1.0, min_qty=0.0, \
+        position_mult=1.0, out=None: (0.01, "")
     return st
 
 

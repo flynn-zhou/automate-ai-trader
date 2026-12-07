@@ -162,7 +162,7 @@ def _place_engine_stub(can_open=True, place_err=""):
     st.db = _Db()
     st.guard = _Guard()
     st.tcfg = types.SimpleNamespace(symbol="BTCUSDT", strategy="pending")
-    st._pending_size = lambda price, stop, otype, risk_scale=1.0, min_qty=0.0, out=None: (
+    st._pending_size = lambda price, stop, otype, risk_scale=1.0, min_qty=0.0, position_mult=1.0, out=None: (
         0.01, "")
     st._last_route = None
 
@@ -385,4 +385,3 @@ def test_sizing_gate_rejection_also_reaches_the_decision(tmp_path):
     assert GATE_SIZING in blob, "决策里没写出是仓位闸拦的，实际：%s" % blob
     assert "1.618" in blob or "止损" in blob, (
         "决策里没写出拒绝理由（应为止损距离超限），实际：%s" % blob)
-

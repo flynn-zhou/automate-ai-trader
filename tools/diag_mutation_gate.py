@@ -378,6 +378,28 @@ MUTATIONS = [
         "tests/test_break_support_runtime.py",
     ),
     (
+        # ★ 2026-12-08（T178）：仓位系数没乘进风险预算 → 「减半仓位」被静默废掉，
+        #   而所有测试仍然全绿（因为默认 1.0 路径逐字不变）。
+        "分策略仓位系数_没乘进风险预算",
+        "ai_trader/trading/engine.py",
+        "            _risk_budget = capital * _risk_pct / 100.0 * _scale * _pos_mult",
+        "            _risk_budget = capital * _risk_pct / 100.0 * _scale",
+        "三引线/倒V 又回到满仓：用户「回测不好的减半」的裁决被静默撤销，"
+        "而日志只会显示满仓手数，看不出系数没生效",
+        "tests/test_position_mult.py",
+    ),
+    (
+        # ★ 2026-12-08：把半仓塞进 risk_scale → tranches 被反推成 2 档，
+        #   手数兜底静默从单笔口径切到多档口径。
+        "分策略仓位系数_污染档数推导",
+        "ai_trader/trading/engine.py",
+        "    rs = _risk_scale_for(kind)",
+        "    rs = _risk_scale_for(kind) * _position_mult_for(kind)",
+        "「同一字段两个语义」：仓位系数污染档数 → 手数兜底口径静默切换"
+        "（0.03 → 0.015），又少一半且不报错",
+        "tests/test_position_mult.py",
+    ),
+    (
         # ★ 2026-12-07（死锁）：-2022 说明仓位已不存在，不许计入平仓失败。
         "平仓_2022算作失败",
         "ai_trader/trading/engine.py",

@@ -354,6 +354,20 @@ def _risk_scale_for(kind: Any) -> float:
     return _E.risk_scale_for(kind)
 
 
+def _position_mult_for(kind: Any) -> float:
+    """按计划形态取**仓位系数**（1.0 = 全额，0.5 = 半仓）。
+
+    ★ 唯一来源是 `pending_plan.position_mult_for`（表也在那边）。
+
+    ★★ 为什么不能复用 `_risk_scale_for` 那个数：
+      `risk_scale` 同时编码「档数」（`tranches = 1 / risk_scale`），
+      把半仓写成 0.5 会让手数兜底从单笔口径(0.03)静默切到
+      多档口径(0.015) —— 又少一半，且不报错。两个概念必须分开。
+    """
+    from . import pending_plan as _P
+    return _P.position_mult_for(kind)
+
+
 def _min_qty_for(kind: Any, capital: float) -> float:
     """这笔计划的手数兜底（BTC）。唯一口径是 `sizing.min_order_qty()`。
 
@@ -8552,6 +8566,7 @@ class DecisionEngine:
                       order_type: str = "",
                       risk_scale: float = 1.0,
                       min_qty: float = 0.0,
+                      position_mult: float = 1.0,
                       out: Optional[Dict[str, Any]] = None
                       ) -> Tuple[float, str]:
         """按**项目已定的仓位口径**算一笔挂单的手数。返回 ``(qty, 拒绝理由)``。
@@ -8562,6 +8577,12 @@ class DecisionEngine:
                   合计敞口是 `sizing.risk_pct` 的 3 倍（生产 10.10% → 30.30%）。
                   系数由 `engulf.risk_scale_for(kind)` 唯一决定，
                   这里**不许**自己再写一遍判据。
+            position_mult: 这条形态的**仓位系数**（1.0 = 全额，0.5 = 半仓）。
+                ★ 与 `risk_scale` 是**两个概念**：`risk_scale` 编码档数
+                  （决定手数兜底口径），`position_mult` 只缩放风险预算。
+                  把半仓写进 `risk_scale` 会让兜底口径静默切换（见
+                  `pending_plan.position_mult_for` 的注释）。
+                  默认 1.0 = 与改前逐字一致。
             min_qty: 手数兜底（BTC）。0 = 不兜底。
                 ★ 由 `sizing.min_order_qty(capital, tranches)` 唯一决定，
                   按本金比例跟随（100U → 单笔 0.03 / 三档各 0.015）。
@@ -8603,6 +8624,11 @@ class DecisionEngine:
         _scale = float(risk_scale)
         if not (_scale > 0):
             return 0.0, "风险系数非法：%r（必须 > 0）" % (risk_scale,)
+        # ★ 仓位系数同样先校验：<= 0 会把手数算成 0 或负数，
+        #   而「下了一张天上掉下来的单」比拒单危险得多。
+        _pos_mult = float(position_mult)
+        if not (_pos_mult > 0):
+            return 0.0, "仓位系数非法：%r（必须 > 0）" % (position_mult,)
         if entry <= 0 or stop <= 0:
             return 0.0, "计划缺少入场价或止损价（entry=%r stop=%r）" % (entry, stop)
         stop_frac = abs(entry - stop) / entry
@@ -8730,7 +8756,7 @@ class DecisionEngine:
                 _own = float(params.get("sizing.risk_pct_engulf") or 0.0)
                 if _own > 0:
                     _risk_pct = _own
-            _risk_budget = capital * _risk_pct / 100.0 * _scale
+            _risk_budget = capital * _risk_pct / 100.0 * _scale * _pos_mult
             # ★★ 杠杆由**止损距离**推出来，不是配置里的固定值。
             #
             #    用户 2026-11-26：「杠杆是结果不是前提…先算出止损位」。
@@ -8935,6 +8961,10 @@ class DecisionEngine:
             #     下单路径，读配置失败要退化成「不兜底」，不能抛异常。
             meta={"risk_scale": _risk_scale_for(
                 getattr(thesis_obj, "kind", "")),
+                # ★ 仓位系数按 kind 定（三引线/倒V 半仓）。
+                #   与 risk_scale 分开存：那个管档数，这个管预算。
+                "position_mult": _position_mult_for(
+                    getattr(thesis_obj, "kind", "")),
                 "min_qty": _min_qty_for(
                     getattr(thesis_obj, "kind", ""),
                     _capital_or_zero(self)),
@@ -9072,6 +9102,10 @@ class DecisionEngine:
             str(intent.order_type or "").upper(),
             risk_scale=float(_meta.get("risk_scale", 1.0)),
             min_qty=float(_meta.get("min_qty", 0.0) or 0.0),
+            # ★ 仓位系数同样从 meta 取（由 `_pending_place` 按 kind 写入）。
+            #   缺省 1.0 = 与改前行为一致 —— 老挂单行没有这个键，
+            #   重启恢复时不许因为读不到就变成 0 手。
+            position_mult=float(_meta.get("position_mult", 1.0) or 1.0),
             # ★ 把这一笔的杠杆/实际风险带回 ctx：保证金闸要用真实杠杆算
             #   「需要多少保证金」，下单时还要按它去交易所设杠杆。
             out=ctx)
@@ -9086,6 +9120,12 @@ class DecisionEngine:
             return GateResult(gate=GATE_SIZING, ok=False, detail=str(why or ""))
         ctx["qty"] = qty
         ctx["size_why"] = why
+        # ★ 半仓必须**看得见**：仓位被静默减半、而日志只说「0.5 张」，
+        #   下一个人会以为资金不够。系数来源与数值都写清楚。
+        _pm = float(_meta.get("position_mult", 1.0) or 1.0)
+        if abs(_pm - 1.0) > 1e-9:
+            logger.info("[挂单] %s 按形态系数 %s 定仓（kind=%s）→ %.6f 张",
+                        intent.thesis_id, _pm, ctx.get("kind") or "?", qty)
         return GateResult(gate=GATE_SIZING, ok=True,
                           detail="%.6f 张" % qty)
 

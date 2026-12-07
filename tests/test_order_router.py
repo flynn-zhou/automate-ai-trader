@@ -290,7 +290,7 @@ def _pending_engine_stub(can_open=True, place_err=""):
     # ★ 签名必须跟着 `_pending_size()` 走 —— 它多了 `risk_scale`（反包三档
     #   风险分摊）和 `min_qty`（手数兜底），桩不跟就会 TypeError，
     #   而那是**测试**错、不是代码错。
-    st._pending_size = lambda price, stop, otype, risk_scale=1.0, min_qty=0.0, out=None: (
+    st._pending_size = lambda price, stop, otype, risk_scale=1.0, min_qty=0.0, position_mult=1.0, out=None: (
         0.01, "")
 
     for name in ("_pending_place", "_pending_router",
@@ -377,4 +377,3 @@ def test_pending_router_declares_its_gates_in_order():
     assert names == ["_gate_pending_unattended",
                      "_gate_pending_single_position", "_gate_pending_size",
                      "_gate_pending_margin"]
-

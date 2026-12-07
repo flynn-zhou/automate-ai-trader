@@ -622,7 +622,7 @@ class TestEngineWiring:
         seen = {}
 
         def fake_size(entry, stop, order_type="", risk_scale=1.0, min_qty=0.0,
-                      out=None):
+                      position_mult=1.0, out=None):
             seen["risk_scale"] = risk_scale
             return 0.01, ""
 
@@ -638,7 +638,7 @@ class TestEngineWiring:
         seen = {}
 
         def fake_size(entry, stop, order_type="", risk_scale=1.0, min_qty=0.0,
-                      out=None):
+                      position_mult=1.0, out=None):
             seen["risk_scale"] = risk_scale
             return 0.01, ""
 
@@ -680,7 +680,7 @@ class TestEngineWiring:
         seen = {}
 
         def fake_size(entry, stop, order_type="", risk_scale=1.0, min_qty=0.0,
-                      out=None):
+                      position_mult=1.0, out=None):
             seen["min_qty"] = min_qty
             seen["risk_scale"] = risk_scale
             return 0.02, ""
@@ -698,7 +698,7 @@ class TestEngineWiring:
         seen = {}
 
         def fake_size(entry, stop, order_type="", risk_scale=1.0, min_qty=0.0,
-                      out=None):
+                      position_mult=1.0, out=None):
             seen["min_qty"] = min_qty
             return 0.02, ""
 
@@ -801,7 +801,7 @@ class TestEngineWiring:
         seen = {}
 
         def fake_size(entry, stop, order_type="", risk_scale=1.0, min_qty=0.0,
-                      out=None):
+                      position_mult=1.0, out=None):
             seen["kind"] = (out or {}).get("kind")
             return 0.01, ""
 

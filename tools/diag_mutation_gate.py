@@ -333,6 +333,28 @@ MUTATIONS = [
         "tests/test_close_fail_streak_deadlock.py",
     ),
     (
+        # ★ 2026-12-08（用户口径：突破才需要量、区间内反转不需要那么多量）：
+        #   把分 tag 门槛整个跳过 → 反转又回到 3.0，等于用户这次的要求被静默废掉。
+        "分tag量能门槛_反转被跳过",
+        "ai_trader/trading/pending_plan.py",
+        "            if vol_mult_by_tag and tag in vol_mult_by_tag:",
+        "            if False:",
+        "反转类 tag 回落到突破的 3.0 门槛 → 「温和反弹不出窗口」这个被用户"
+        "指出的问题原样复活，而所有测试仍然全绿（因为默认路径本来就不传字典）",
+        "tests/test_window_vol_by_tag.py",
+    ),
+    (
+        # ★ 2026-12-08：反转门槛被设成「不要量」→ 净期望实测由 +0.066 转 -0.047。
+        #   常数被随手改成 0.0 必须被抓出来。
+        "分tag量能门槛_反转设成不要量",
+        "ai_trader/trading/pending_plan.py",
+        "WINDOW_VOL_MULT_BY_TAG = {TAG_BREAKOUT: WINDOW_VOL_MULT, TAG_REVERSAL: 1.5}",
+        "WINDOW_VOL_MULT_BY_TAG = {TAG_BREAKOUT: WINDOW_VOL_MULT, TAG_REVERSAL: 0.0}",
+        "「反转不需要量」被误解成无脑放行：实测净期望因此由正转负"
+        "（-0.047R/笔），窗口与样本都会多出一批纯噪声",
+        "tests/test_window_vol_by_tag.py",
+    ),
+    (
         # ★ 2026-12-07（死锁）：-2022 说明仓位已不存在，不许计入平仓失败。
         "平仓_2022算作失败",
         "ai_trader/trading/engine.py",

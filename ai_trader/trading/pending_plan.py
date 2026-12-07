@@ -1046,6 +1046,36 @@ WINDOW_EXTRA_BARS = 3
 #: 夹出来（见该脚本的 `--sweep`），常数在这里是**唯一来源**。
 WINDOW_VOL_MULT = 3.0
 
+#: ★★ **按 tag 分开设量能门槛**（2026-12-08 用户口径）。
+#:
+#: 用户原话：「问题确实是反弹没量开不出单，能不能判断出行情是反弹把量能
+#: 降下来？突破才需要量，区间内反弹、回调没有量的！」
+#:
+#: 为什么两者不该用同一个门槛（生产 2026-12-07 实测 15 个 tag 的量比）：
+#:     反转类 9 个：3.81 1.49 0.92 0.70 0.56 0.75 0.63 0.47 1.42
+#:                  中位 0.75 ｜ 过 3.0 的只有 1 个
+#:     突破类 6 个：1.36 0.31 3.55 0.46 1.11 1.10
+#:                  中位 1.11 ｜ 过 3.0 的只有 1 个
+#: 突破是价格**离开**原有结构，必须有量跟着，否则是噪声穿刺；
+#: 而反转是区间**内部**的反弹/回调，本来就是低量换手 —— 用突破的门槛去卡它，
+#: 等于把「温和但持续」的行情整个挡在门外。这也是「上涨趋势里一单开不出来」
+#: 的直接原因之一。
+#:
+#: 反转取 1.5 的依据（`tools/bt_tag_volgate.py`，125 天 / 2992 根 1h，
+#: 突破固定 3.0、只扫反转门槛）：
+#:     反转3.0  窗口36 97笔 0.78/天 覆盖6.89% 净+0.047
+#:     反转2.0  窗口48 123笔 0.99/天 覆盖9.29% 净+0.083   ← 净最高
+#:     反转1.5  窗口51 131笔 1.05/天 覆盖9.83% 净+0.066   ← 选它
+#:     反转1.2  窗口57 141笔 1.13/天 覆盖10.97% 净+0.013
+#:     反转0.0  窗口62 159笔 1.28/天 覆盖11.90% 净-0.047  ← 完全不要量会转负
+#:
+#: ★ 为什么选 1.5 而不是净最高的 2.0：用户当前的目标是**攒样本/跑通路径**，
+#:   1.5 比现状多 34% 样本（97→131），且留出段更好（+0.198/t=0.79 vs
+#:   +0.128/t=0.50）；净只差 0.017，在噪声范围内。
+#: ★ 为什么不是 0.0：**「反转不需要量」这个说法过头了** —— 完全去掉门槛后
+#:   净期望转负（-0.047）。反转需要的是「更少的量」，不是「不要量」。
+WINDOW_VOL_MULT_BY_TAG = {TAG_BREAKOUT: WINDOW_VOL_MULT, TAG_REVERSAL: 1.5}
+
 #: 量比参考窗口：本根之前多少根 1h（用户口径"最近"）。
 WINDOW_VOL_WIN = 24
 
@@ -1138,6 +1168,7 @@ def build_open_windows(h1, tag_of, line_of, *,
                        vol_mult: float = WINDOW_VOL_MULT,
                        vol_win: int = WINDOW_VOL_WIN,
                        vol_near: int = WINDOW_VOL_NEAR,
+                       vol_mult_by_tag: Optional[Dict[str, float]] = None,
                        start_tags=WINDOW_START_TAGS,
                        directions=(DOWN, UP),
                        extra_bars: int = 0,
@@ -1154,6 +1185,15 @@ def build_open_windows(h1, tag_of, line_of, *,
         vol_win: 量比参考窗口（小时数）。
         vol_near: 「附近放量」半径（小时）。突破根前后各这么多根内出现过
             合格放量即算满足；0 = 只看突破根自己。
+        vol_mult_by_tag: **按 tag 分开设量能门槛**（字典），没列到的 tag 用
+            `vol_mult`。
+            ★ 2026-12-08 用户口径：「突破才需要量，区间内反弹、回调没有量的」
+            —— 突破是价格离开原有结构，必须有成交量跟上，否则是噪声穿刺；
+            而反转（区间内部反弹/回调）本来就是低量的换手，用突破的门槛卡它，
+            等于把「温和但持续」的行情整个挡在门外。
+            实测依据（2026-12-07，生产 15 个 tag）：反转类量比中位 **0.75**、
+            突破类中位 **1.11**，用同一个 3.0 卡两者是错配 —— 反转类 9 个里
+            只有 1 个过门槛。
         start_tags: 哪些 tag 可以当窗口起点（默认突破 + 反转）。
         directions: 要算哪些方向，用本模块的 `DOWN`/`UP`；默认两个都算
             （用户要求镜像一起做）。
@@ -1221,7 +1261,11 @@ def build_open_windows(h1, tag_of, line_of, *,
             near_lo = max(0, i - int(vol_near))
             near_hi = min(len(all_vols), i + int(vol_near) + 1)
             peak = max(all_vols[near_lo:near_hi]) if near_hi > near_lo else 0.0
-            if peak / ref < float(vol_mult):
+            # ★ 按 tag 取门槛：突破要量、反转不要。见 `vol_mult_by_tag` 的注释。
+            _thr = float(vol_mult)
+            if vol_mult_by_tag and tag in vol_mult_by_tag:
+                _thr = float(vol_mult_by_tag[tag])
+            if peak / ref < _thr:
                 continue
             # 往后找紧跟的 forming 段（同方向），再按 extra_bars 追加尾巴
             end = None

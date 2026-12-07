@@ -87,6 +87,7 @@ LOOKBACK_15M: Optional[int] = None
 #:    现在直接引用 `pending_plan` 的常量，物理上不可能再分叉
 #:    （不是「两份一样的值」，是**同一个对象**）。
 WINDOW_VOL_MULT = P.WINDOW_VOL_MULT
+WINDOW_VOL_MULT_BY_TAG = P.WINDOW_VOL_MULT_BY_TAG
 WINDOW_VOL_WIN = P.WINDOW_VOL_WIN
 
 
@@ -256,6 +257,7 @@ class PlanSource:
         return P.build_open_windows(
             [_H1(b) for b in b1h], tag_of, line_of,
             vol_mult=WINDOW_VOL_MULT, vol_win=WINDOW_VOL_WIN,
+            vol_mult_by_tag=WINDOW_VOL_MULT_BY_TAG,
             extra_bars=P.WINDOW_EXTRA_BARS)
 
     # ------------------------------------------------------------ 产出

@@ -323,6 +323,40 @@ MUTATIONS = [
         "tests/test_reprice_rr_floor.py",
     ),
     (
+        # ★ 2026-12-07（死锁）：有仓时必须永远保留这条闸。
+        "无仓清零_连有仓也清",
+        "ai_trader/trading/engine.py",
+        "        if self.pos is not None or self.adopted_pos is not None:",
+        "        if False:",
+        "有仓时把「平仓连续失败」清零 → 止损打不出去的系统被解除禁开新仓，"
+        "等于在保护已经失效时继续下注（这条闸存在的全部理由）",
+        "tests/test_close_fail_streak_deadlock.py",
+    ),
+    (
+        # ★ 2026-12-07（死锁）：-2022 说明仓位已不存在，不许计入平仓失败。
+        "平仓_2022算作失败",
+        "ai_trader/trading/engine.py",
+        "            if _is_reduce_only_rejected(e):\n"
+        "                if await self._reconcile_after_reduce_only(\u0022平仓\u0022, e):",
+        "            if False:",
+        "-2022 被当成平仓失败累计，而它恰恰说明仓位已经不存在 → 连续 5 次后"
+        "计数永久卡住，禁止开新仓；而没仓就永远不会平仓成功，计数永远清不掉"
+        "（生产 2026-12-07 因此停发两小时，17:00/17:15 两单被挡）",
+        "tests/test_close_fail_streak_deadlock.py",
+    ),
+    (
+        # ★ 2026-12-07（RR 地板）：结构止损很宽、结构目标取不到时，
+        #   目标只剩 6×vol5_med，于是 R:R 掉到 1 以下。
+        "定价_盈亏比地板失效",
+        "ai_trader/trading/pending_plan.py",
+        "        if _floor > 0 and target_dist < _floor:",
+        "        if False:",
+        "生产 trade 106：R=222.08（15m 结构位）/ 目标=148.32（6×vol5_med 24.72）"
+        " → R:R=0.67，赢一次赚 148、输一次亏 222，几何上就亏；"
+        "而下游只检查「止损和止盈都在」就放行，不报错、不告警",
+        "tests/test_min_rr_floor.py",
+    ),
+    (
         # ★ REPRICE-1 新增：重定价不许把盈亏比从 2.0 弄成 0.228。
         "挂单_重定价不管盈亏比",
         "ai_trader/trading/engine.py",

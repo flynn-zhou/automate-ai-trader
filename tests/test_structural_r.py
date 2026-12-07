@@ -81,15 +81,23 @@ def test_那笔单_止损不再由杠杆决定():
 
 
 def test_止盈侧必须取max_不许取min():
-    """结构止盈很近时，目标仍要跟上波动率 —— 否则 R:R 掉进负期望。"""
+    """结构止盈很近时，目标仍要跟上波动率 —— 否则 R:R 掉进负期望。
+
+    ★ 2026-12-07（RR 地板）后这条测试的期望值变了，但**意图没变**：
+      结构止盈 0.8×100 = 80 点，若取 min 目标只有 80 点，比止损还近。
+      取 max 得到 1777.80（= 6 × 296.30），本来是 1.778R —— 
+      而 1.778R 仍然小于 2R，于是被地板拉到 **2R = 2000**。
+      所以这里断言的「目标必须比止损远」现在以 2R 的硬形式成立，
+      另有一条测试（tests/test_min_rr_floor.py）专门钉地板本身。
+    """
     params = _the_trade_params()
     pp = P.plan_prices(50831.70, P.UP, 1568.10, 266.10, params,
                        struct_stop_dist=1000.0, struct_target_dist=100.0,
                        vol5_med=296.30)
-    # 结构止盈 0.8×100 = 80 点（若取 min 目标只有 80 点，比止损还近）
-    assert pp.target_price - 50831.70 == pytest.approx(1777.80, abs=0.02)
+    # 结构止盈 80 点没被采用（vol5 的 1777.80 更大），再被地板抬到 2R=2000
+    assert pp.target_price - 50831.70 == pytest.approx(2000.0, abs=0.02)
     assert pp.target_price - 50831.70 > pp.stop_distance, "目标必须比止损远"
-    assert pp.evidence["target_from"] == "vol5"
+    assert pp.evidence["target_from"] == "vol5→RR地板(2.0R)"
 
 
 def test_止盈侧结构胜出时用structure():

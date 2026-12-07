@@ -382,6 +382,36 @@ class PendingParams:
     #   启动日志会打印生效值；拼错直接拒绝启动（同 `config._pick` 的规矩）。
     k_stop: float = 3.0             # 止损波动率乘数（R:R 的分母）
     k_target: float = 6.0           # 止盈波动率乘数（R:R 的分子）
+
+    #: 盈亏比地板：止盈距离**至少**是止损距离的这么多倍。
+    #:
+    #: ★★ 为什么需要这条（2026-12-07，用户「target 拉到 2R」）：
+    #:
+    #:   风险侧和收益侧取的是**不同尺度**：
+    #:       R      = max(15m 结构位距离, k_stop × vol5_med)   ← 结构位可能很宽
+    #:       目标   = max(k_target × vol5_med, 0.8 × 结构目标位) ← 结构目标位常取不到
+    #:
+    #:   于是「止损来自结构、止盈来自波动率」，两个尺度直接比大小。
+    #:   实测 id=106（2026-12-07 15:30 唯一那笔系统单）：
+    #:       入场 48183.78
+    #:       止损 47961.70  距 222.08 点（15m 左侧结构位，占了 max）
+    #:       止盈 48332.10  距 148.32 点（= 6 × vol5_med 24.72，因为结构目标位取不到）
+    #:       ⇒ R:R = 148.32 / 222.08 = **0.67**
+    #:   赢一次赚 148、输一次亏 222 —— 几何上就亏，跟行情判断无关。
+    #:   而它照样挂出去了，因为下游只看「有没有止损、有没有止盈」，没有人看比值。
+    #:
+    #:   ★ 这不是新发现的边缘情况：本文件第 348 行附近的公式注释里早就写着
+    #:     「实测目标/R 中位 4.000 但最小 0.926」。也就是说这类计划一直在
+    #:     样本里，只是从来没有人拿它当 bug —— 它不报错、不告警，只是慢慢亏。
+    #:
+    #: ★ 只兜「公式算出来就小于地板」这一种情况，不改公式本身：
+    #:   正常计划的 vol5 与结构位同尺度，目标/止损 = 6/3 = 2:1，地板**不生效**。
+    #:   地板只在「一侧有结构、另一侧没有」这种半残配置上咬合 —— 那正是出事的形状。
+    #:
+    #: ★ 为什么不直接拒绝这条计划：用户裁决「target 拉到 2R」（2026-12-07）。
+    #:   拒绝会让「有信号的时机」全部消失，而 2R 至少是正期望的几何。
+    #:   真到不了 2R 的行情，由现实跟随/超时/止损负责收场，不由定价负责预测。
+    min_rr: float = 2.0
     struct_tp_discount: float = 0.8  # 对侧结构位的折扣（不贪到顶）
     structure_pivot: int = 3        # 15m 摆动点确认窗口（左右各几根）
     vol5_window: int = 12           # 波动率取最近几根 5m 的振幅中位（12 = 1 小时）
@@ -445,6 +475,7 @@ class PendingParams:
         kw = dict(
             k_stop=_num("AI_K_STOP", base.k_stop, 0.1, 100.0),
             k_target=_num("AI_K_TARGET", base.k_target, 0.1, 100.0),
+            min_rr=_num("AI_MIN_RR", base.min_rr, 0.5, 20.0),
         )
         kw.update(overrides)
         return cls(**kw)
@@ -769,6 +800,20 @@ def plan_prices(order_price: float, direction: str,
                      else "vol5")
         target_from = ("vol5" if vol_tgt >= struct_tgt and vol_tgt
                        else ("structure" if struct_tgt else "amplitude"))
+        # ★★ 盈亏比地板（见 min_rr 的注释）。
+        #   风险侧取 max（结构位可以很宽），收益侧结构目标位却常常取不到，
+        #   于是 R 来自结构、目标来自波动率 —— 两个尺度直接比大小会算出
+        #   R:R < 1 的计划，而下游只检查「两条线都在」就放行。
+        #   实测 id=106：R=222.08（结构位）/ 目标=148.32（6×vol5）→ 0.67:1。
+        #   这里把它拉回 min_rr 倍，并且**必须在 evidence 里写明是被拉的**，
+        #   否则事后看这条计划会以为目标本来就来自公式。
+        #   ★ 顺序：必须放在 target_from 定完之后 —— 要在它的结论上追加
+        #   「→RR地板」，而不是在它赋值之前引用它（第一版就是这么写坏的，
+        #   UnboundLocalError 当场把 4 条测试全打红）。
+        _floor = float(params.min_rr) * float(dist)
+        if _floor > 0 and target_dist < _floor:
+            target_dist = _floor
+            target_from = "%s→RR地板(%.1fR)" % (target_from, float(params.min_rr))
     else:
         dist = _stop_distance(order_price, amp_dist, params,
                               order_type=order_type)

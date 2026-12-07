@@ -1791,6 +1791,11 @@ class DecisionEngine:
             except Exception:                          # noqa: BLE001
                 logger.warning("重启后桥接用户止损失败（不影响持仓恢复）",
                                exc_info=True)
+        # ★ 2026-12-07：这里**故意不清零**平仓失败计数。
+        #   启动时只做「采纳 Guard 的值」（_restore_close_fail_count），
+        #   不做「判断这条闸该不该锁着」—— 那一刻还没有对过账，
+        #   我们并不知道交易所侧到底有没有仓。真正的判据（有没有仓）
+        #   交给 _step 的每轮自检去下结论，那里有实盘真相。
 
     def _merge_open_rows(self, rows: list, adopted: bool) -> Optional[dict]:
         """把**同一来源**的多笔未平仓行合并成一个持仓槽（按 lots 全量）。
@@ -3961,6 +3966,13 @@ class DecisionEngine:
         #     放在分支之后就会被那些提前返回跳过 —— 那正是
         #     本仓库第 124 轮「防护只包了一半 try」的同族形状。
         self._watch_account_loop()
+        # ★★ 2026-12-07：没有仓位时，「平仓连续失败」计数必须清零。
+        #   归零原本只有「平仓成功」一条路，而没仓就永远不会平仓 ——
+        #   于是 streak=5 会把系统永久锁在「禁止开新仓」上（生产实况，
+        #   见 _clear_stale_close_fail_streak 的注释）。
+        #   放在这里、和上面两个 watchdog 一起，是因为后面有多处 return；
+        #   「这条闸该不该锁着」与有没有价格、有没有权益无关。
+        self._clear_stale_close_fail_streak("每轮自检")
         # 查余额失败不能中断整个决策步骤。
         #
         # 以前 equity() 是第一行且没有保护：它一抛异常，后面的出场判断、
@@ -12994,6 +13006,60 @@ class DecisionEngine:
             logger.error("[ERM] 保护位判定异常（本轮不出场）", exc_info=True)
             return False
 
+    def _clear_stale_close_fail_streak(self, why: str = "") -> None:
+        """没有仓位时，把「平仓连续失败」计数清零（2026-12-07，死锁修复）。
+
+        ## 这是一个把系统永久锁死的死锁
+
+        2026-12-07 17:00 生产实况：guard_state.close_fail_streak = 5，
+        而 close_fail_limit = 5 —— 于是 Guard 每轮都写
+        「止损通道失效：平仓已连续失败 5 次，仓位保护不住，禁止开新仓」。
+        同一根 K 上引擎明明产出了计划，被这条闸挡掉（pending_blocked_by_guard）。
+
+        可那 5 次失败是 15:41-15:42 的 -2022（交易所说「没有仓位可减」），
+        之后再没有任何一次平仓失败。计数却永远停在 5，因为**归零只有一条路**：
+        平仓成功（_close 成功分支）。而现在没有仓 → 永远不会平仓 →
+        永远不平仓成功 → 计数永远 5 → 永远禁止开新仓 → 永远没有仓。
+
+            streak=5 → 禁止开新仓 → 没有仓位 → 没有平仓机会 → streak 永远 5
+
+        重启也救不了：_restore_close_fail_count() 每次启动都把 5 从库里
+        **采纳**回来（那个方法本身是对的，它防的是「引擎以为自己清白」）。
+        所以每次重启反而重新触发一次这条闸 —— 本轮两次部署各触发一次。
+
+        ## 判据为什么是「有没有仓」
+
+        这个计数器的语义是「**我们平不掉手上的仓**」。没有仓的时候，
+        这句话没有指称对象 —— 它不是「通道正常」，而是「无从判断」。
+        把「无从判断」当成「通道失效」并永久禁止交易，是用一个沉默的锁
+        代替一次本该发生的平仓。
+
+        反过来，只要还有仓（系统仓或接管的人工仓），这条闸**一律不动**：
+        那正是它该拦的时候。
+
+        ## 为什么必须在 tick 里查，而不只在启动时查
+
+        生产的实际收场是**人工把仓平掉的**（用户自己操作），
+        所以 _close() 从来没有跑过成功分支 —— 引擎侧一次归零的机会都没有。
+        只在启动时清，等于要求「每次人工平仓后都要重启」，那不是可行的运维约定。
+        """
+        streak = int(getattr(self, "_close_fail_count", 0) or 0)
+        if streak <= 0:
+            return
+        if self.pos is not None or self.adopted_pos is not None:
+            # 还有仓 → 这条闸该拦就拦，绝不替它开脱。
+            return
+        self._close_fail_count = 0
+        self._sync_close_fail_streak()
+        logger.warning("平仓连续失败计数已清零（%s）：当前没有仓位，可平仓对象不存在 —— 原计数 %d 次，若仍有仓位请立即人工核查",
+                       why or "无仓", streak)
+        try:
+            self.db.log_risk(
+                "close_fail_streak_cleared",
+                "原计数 %d 次（%s）：没有仓位可平，计数不再有指称对象，据此解除「禁止开新仓」" % (streak, why or "无仓"))
+        except Exception:
+            pass
+
     def _sync_close_fail_streak(self) -> None:
         """把平仓失败次数同步给 Guard（第 116 轮）。
 
@@ -13052,6 +13118,26 @@ class DecisionEngine:
             # 兜住它而不是让它冒泡：冒泡的后果是"整个决策步骤中断"，
             # 而止损是急事——这一轮卖不出去，下一轮必须接着试。
             # 所以这里的行为要和 fill.ok=False 完全一致：计数、退避、再试。
+            #
+            # ★★ 2026-12-07（死锁修复）：-2022 是**唯一的例外**。
+            #   「ReduceOnly Order is rejected」的含义只有一个：
+            #   **这个仓已经不存在了**（被人工平掉/已爆仓/已成交）。
+            #   把它算进「我们平不掉仓」的连续失败里，是在给一个不存在的
+            #   仓位记失败账 —— 而那笔账最终会把系统永久锁死：
+            #       streak 到 5 → 禁止开新仓 → 没有仓 → 永远没有平仓成功
+            #       → 永远清不掉 → 永远禁止开新仓。
+            #   生产实况（2026-12-07）：15:41-15:42 连续 5 次 -2022 把计数推到 5，
+            #   之后两小时系统明明有信号（17:00 / 17:15 都产出了计划）却一单不发。
+            #   ★ 只对 -2022 开这个口子：其它任何失败（超时/5xx/拒单）
+            #     都必须照旧计数 —— 那才是真正的「止损通道失效」。
+            if _is_reduce_only_rejected(e):
+                if await self._reconcile_after_reduce_only("平仓", e):
+                    # 交易所说没有仓，对账也确认没有 → 这不是失败，是「已经平了」。
+                    self._close_fail_count = 0
+                    self._close_retry_ts = 0
+                    self._sync_close_fail_streak()
+                    logger.warning("平仓遇 -2022（交易所已无仓位）→ 不计数、立即收口")
+                    return True
             now_ms = int(time.time() * 1000)
             self._close_fail_count = int(getattr(self, "_close_fail_count", 0)) + 1
             delay_s = min(3 * (2 ** (self._close_fail_count - 1)), 300)
@@ -13071,6 +13157,16 @@ class DecisionEngine:
                            "status": fill.status, "exchange_id": fill.order_id,
                            "reason": reason[:200]})
         if not fill.ok:
+            # ★★ 2026-12-07（死锁修复）：-2022 不计数，理由见上面异常路径的长注释。
+            #   这一支是**返回失败**路径（异常路径在上面），两条都必须开同一个口子，
+            #   否则「哪一种失败」会决定系统锁不锁死 —— 而那正是最难复现的一类差异。
+            if _is_reduce_only_rejected(fill.reason):
+                if await self._reconcile_after_reduce_only("平仓", fill.reason):
+                    self._close_fail_count = 0
+                    self._close_retry_ts = 0
+                    self._sync_close_fail_streak()
+                    logger.warning("平仓遇 -2022（交易所已无仓位）→ 不计数、立即收口")
+                    return True
             # 指数退避：3s -> 6s -> 12s ... 上限 300s。
             # 和开仓的退避（60s 起、上限 1800s）不同，止损是急事，
             # 起步必须快，否则一根针就能把浮亏放大一大截。

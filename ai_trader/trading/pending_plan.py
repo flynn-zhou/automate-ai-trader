@@ -1151,6 +1151,10 @@ ENABLED_KINDS = (KIND_WICKS, KIND_INVERSE_V, KIND_EMA_REJECT)
 #: 所以 `RETIRED_KINDS` 清空（不是删掉这个概念，是当前没有下线的），
 #: `RETIRED_REASON` 保留为空字典占位：**下次要下线，照原来的写法填回去即可**。
 #: 恢复路径仍然是一处：`ENABLED_KINDS` + UI 的 `CHANNELS[].retired`。
+#: ✅ 2026-12-08 用户再次确认（原话）：「三引线不关！」
+#:    即使 T175 全样本 t=-4.67（最确定的负贡献），也**不关、也不降到 0.25**。
+#:    理由仍是上面那条：当前目标是跑通路径/攒样本，不是正期望。
+#:    裁决落在两处：`RETIRED_KINDS` 保持空 + `POSITION_MULT[KIND_WICKS]=0.5`。
 RETIRED_KINDS: tuple = ()
 
 #: 当前没有下线形态。留空字典而不是删掉，是因为 `plan_source.plans()` 会
@@ -1180,8 +1184,11 @@ RETIRED_REASON: Dict[str, str] = {}
 #: ★★ 反包K（`engulf.KIND_ENGULF`）**故意不在表里**（= 1.0 全额）。
 #:   它实测毛值也是负的（-0.131/-0.234R，见 `plan_source` 里那段注释），
 #:   按「回测不好就减半」本该一起降；但它是**当前唯一真的在出单的形态**，
-#:   把它也减半会直接减少用户要的样本量。所以留 1.0，等用户单独裁决 ——
-#:   不要以为这里是漏了。
+#:   把它也减半会直接减少用户要的样本量。
+#:
+#:   ✅ 2026-12-08 **用户已裁决：反包不用减半** —— 保持 1.0。
+#:      这是拍过板的结果，不是待办。后续任何人「顺手统一成 0.5」都是
+#:      推翻用户裁决，必须重新问。
 POSITION_MULT: Dict[str, float] = {
     KIND_WICKS: 0.5,
     KIND_INVERSE_V: 0.5,

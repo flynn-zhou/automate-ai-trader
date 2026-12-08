@@ -47,7 +47,12 @@
        class="{{ 'on' if request.endpoint == 'dash.config_page' }}">仓位配置</a>
     <a href="{{ url_for('account_page') }}"
        class="{{ 'on' if request.endpoint == 'account_page' }}">账户流场</a>
-    <a href="/?token={{ cfg_token }}" target="_blank">实时看板 ↗</a>
+    {# ★ A1 补（2026-12-08 审计）：这里原本是 `/?token={{ cfg_token }}`。
+       两个问题叠在一起：① 令牌被写进 HTML 正文（匿名 /account 曾把它整页吐出去）；
+       ② 即使页面要鉴权，URL 里的令牌仍会进浏览器历史、Referer 和 Caddy
+       访问日志 —— 日志是明文存储、按天轮转、还常常被转发出去。
+       而 `/` 本身是 @login_required，靠会话 cookie 就够，不需要 URL 带令牌。 #}
+    <a href="{{ url_for('dash.home') }}" target="_blank">实时看板 ↗</a>
   </nav>
   <span style="margin-left:auto"></span>
   <a href="{{ url_for('auth.logout') }}" style="color:var(--dim);text-decoration:none">退出</a>

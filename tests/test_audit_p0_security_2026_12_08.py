@@ -115,12 +115,13 @@ def test_匿名打开账户页必须401(mk):
 
 
 def test_带令牌打开账户页200且令牌位留空(mk):
-    """★ 本文件最重要的一条：页面能开，但 `data-token` 绝不再带真令牌。
+    """★ 本文件最重要的一条：页面能开，但**整页正文里一个令牌字符都不许有**。
 
-    残留（已知、有意不在这轮改）：`dash_base.html:50` 的导航链接仍写
-    `/?token=<真令牌>`，但那三页（/account、/range、/decisions）全部要
-    登录或令牌，不再是匿名可抓的入口；它进的是浏览器历史与访问日志，
-    应随 D3（Caddy 前置鉴权）一起处理。
+    最初只断言 `data-token` 位留空，结果实测整页仍含真令牌 —— 来自
+    `dash_base.html` 的导航链接 `/?token=<真令牌>`。那不只是「页面里有个字符串」，
+    它会把令牌写进浏览器历史、Referer，以及 Caddy 的**明文访问日志**。
+    现在导航链接改用 `url_for`（`/` 本来就是 login_required，靠会话 cookie 即可），
+    所以这里可以收紧成「整页不含令牌」——留个「已知残留」的注释只会让它永远留着。
     """
     c, _g, _e = mk()
     r = c.get("/account?token=" + TK)
@@ -128,7 +129,21 @@ def test_带令牌打开账户页200且令牌位留空(mk):
     body = r.get_data(as_text=True)
     # 令牌位留空，前端靠 location.search 取
     assert 'data-token=""' in body
-    assert 'data-token="' + TK not in body, "令牌被渲染进 data-token 了（A1 回归）"
+    assert TK not in body, (
+        "整页正文里出现了真令牌（A1 回归）——它在页面里出现过一次，"
+        "就已经进了浏览器历史和访问日志")
+
+
+def test_导航链接不再把令牌写进URL(mk):
+    """★ 专门盯「令牌进 URL」这条：它比「进 HTML」更隐蔽。
+
+    URL 里的令牌会落到三处持久化位置：浏览器历史、Referer 头、Caddy 访问日志。
+    访问日志是按天轮转的明文文件，谁读日志谁就拿到能改本金/风险/清硬停的令牌。
+    """
+    c, _g, _e = mk()
+    body = c.get("/account?token=" + TK).get_data(as_text=True)
+    assert "token=" + TK not in body, \
+        "页面里还有 `?token=<真令牌>` 形式的链接（会被写进访问日志）"
 
 
 def test_错误令牌也打不开账户页(mk):

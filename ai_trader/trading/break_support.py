@@ -64,7 +64,8 @@ M15_MS = 900_000
 #: ★ 与引擎的 `PendingParams.horizon_min=90` 不同口径 —— 见
 #:   `plan_source._break_support_plans` 里对这一点的显式处理，不要以为它会自动生效。
 PRODUCTION = dict(pivot=3, ema_n=20, ema_lookback=24, retr=0.50, tol=0.20,
-                  target_r=2.0, wait=3, order_type="LIMIT")
+                  target_r=2.0, wait=3, order_type="LIMIT",
+                  adjacent=True, adj_bounce_cap=0.50, adj_amp_ceiling=4.0)
 
 
 class BreakSupportParams(object):
@@ -73,7 +74,8 @@ class BreakSupportParams(object):
     __slots__ = ("pivot", "ema_n", "ema_lookback", "retr", "tol",
                  "big_mult", "big_window", "wait", "target_r",
                  "order_type", "min_risk_pct", "vol_mult", "target_mode",
-                 "min_struct_r")
+                 "min_struct_r",
+                 "adjacent", "adj_bounce_cap", "adj_amp_ceiling")
 
     def __init__(self, pivot: int = 3, ema_n: int = 20,
                  ema_lookback: int = 24, retr: float = 0.5,
@@ -81,7 +83,9 @@ class BreakSupportParams(object):
                  big_window: int = 24, wait: int = 3,
                  target_r: float = 2.0, order_type: str = "LIMIT",
                  min_risk_pct: float = 0.0, vol_mult: float = 0.0,
-                 target_mode: str = "r", min_struct_r: float = 0.5):
+                 target_mode: str = "r", min_struct_r: float = 0.5,
+                 adjacent: bool = True, adj_bounce_cap: float = 0.5,
+                 adj_amp_ceiling: float = 4.0):
         if int(pivot) < 1:
             raise ValueError("pivot 必须 >= 1：%r" % (pivot,))
         if not 0.0 < float(retr) < 1.0:
@@ -110,6 +114,19 @@ class BreakSupportParams(object):
         #: 结构位目标离入场太近（< min_struct_r × 风险）时退回 R 倍数口径。
         #: 否则会出现「目标只有 0.1R、手续费就吃掉一半」的档，那种档没有意义。
         self.min_struct_r = float(min_struct_r)
+        #: 相邻两根口径（2026-12-09 用户裁定）：允许「破位大K」与「反抽不过」
+        #: 落在相邻两根上，而不是必须同一根。True = 与单根口径**并存**（放宽）。
+        #: 回测（3018 根 1h）：单根 n=74 净 +0.1047R；本口径 n=24 净 +0.1314R。
+        #: 两者 CI 都跨 0，属「不可确认」—— 它补的是形态盲区，不是可确认的边际。
+        self.adjacent = bool(adjacent)
+        #: 第二根反抽深度的上限，尺子是**两根实体之和**（用户指定）。
+        #: 0.5 = 反抽不超过两根实体之和的一半。
+        self.adj_bounce_cap = float(adj_bounce_cap)
+        #: 第一根振幅上限 = 该值 × 中位振幅。专挑最猛的那根会让回撤挂单价
+        #: 离确认K收盘过远（实测中位 0.62% vs 单根 0.29%），wait 内填不上。
+        #: 回测里 4.0 是唯一单调改善的一档，且**不会**筛掉 12-08 那个案例
+        #: （该根振幅 2.05× 中位，远在门内）。
+        self.adj_amp_ceiling = float(adj_amp_ceiling)
 
     def describe(self) -> Dict[str, Any]:
         return {k: getattr(self, k) for k in self.__slots__}
@@ -449,6 +466,149 @@ def detect(bars: Sequence[Any],
                 #   压力后回撤挂单），所以登记成 FAMILY_TREND。当前行为等价，
                 #   改的是「不让第三个值存在」。
                 family=T.FAMILY_TREND))
+    # 相邻两根口径（并集）：单根命中照旧，只在两条判据分落相邻两根时补一条。
+    if p.adjacent:
+        out.extend(_detect_adjacent(bars, p, ema_s, ts_list,
+                                    low_idx, low_val, high_idx, high_val,
+                                    set((int(x.bar_ts), str(x.direction))
+                                        for x in out)))
+    return out
+
+
+def _detect_adjacent(bars, p, ema_s, ts_list, low_idx, low_val,
+                     high_idx, high_val, seen):
+    """「大K」与「反抽不过」允许落在**相邻两根**上（用户 2026-12-09 裁定）。
+
+    现行单根口径要求同一根 1h 同时满足两条判据。实测 12-08 22:00 那根
+    「大K ✓ 反抽 ✗」、23:00 那根「反抽 ✓ 大K ✗」，于是两边都不成立、
+    一条单也挂不出去。两条判据存在结构性矛盾：崩得最猛的那根，前一根
+    通常还在均线上方；等反抽成立时，中位振幅已被崩盘那根抬高，下一根
+    很难再算「大K」。
+
+    本函数只在**第一根是破位大K、第二根是反抽不过**时补一条计划；
+    单根口径原样保留 —— 用户说的是「允许落在相邻两根」= 放宽，不是替换。
+
+    ★ `bar_ts` 取**第二根**（确认K），不是第一根。理由：只有第二根收盘，
+      「反抽不过」才成立；而 `fill_at` 从 `bar_ts` 的**下一根**开始找成交
+      —— 取第一根的 ts 会让成交搜索覆盖到第二根本身，那是前视。
+
+    ★ `adj_bounce_cap` 的尺子是**两根实体之和**（用户指定），不是第一根
+      振幅。两种读法只在第二根收成反向实体时才分叉。
+
+    ★ `adj_amp_ceiling`：第一根振幅不得超过「中位振幅 × 该值」。这是
+      机制修正，不是拟合 —— 第一根越猛，回撤挂单价离确认K收盘越远，
+      `wait` 小时内的成交概率越低。回测里这是唯一单调有效的一轴。
+    """
+    from .pending_plan import Plan, PricePlan
+    out: List[Any] = []
+    n = len(bars)
+    start = max(p.pivot, p.big_window, p.ema_n) + 2
+    for i in range(start, n):
+        j = i - 1
+        b1 = bars[j]
+        b2 = bars[i]
+        rng1 = _h(b1) - _l(b1)
+        if rng1 <= 0:
+            continue
+        med = median_amp(bars, j, p.big_window)
+        if not med or rng1 < p.big_mult * med:
+            continue                      # 第一根必须是大 K
+        if rng1 > p.adj_amp_ceiling * med:
+            continue                      # 太猛：挂单价会飞到 wait 内填不到的位置
+        vol_rel = 0.0
+        vmed = median_volume(bars, j, p.big_window)
+        if vmed:
+            vol_rel = _v(b1) / vmed
+        if p.vol_mult > 0 and (not vmed or vol_rel < p.vol_mult):
+            continue
+        ref = _c(bars[j - 1]) if j >= 1 else _o(b1)
+        for short in (True, False):
+            sup = first_untested(low_idx, low_val, bars, j, below=True,
+                                 price=ref) if short else \
+                first_untested(high_idx, high_val, bars, j, below=False,
+                               price=ref)
+            if sup is None:
+                continue
+            level_v, _cfg = sup
+            # 收盘必须真的越过去（影线破不算破），判据落在**第一根**上
+            if short and not (_c(b1) < level_v):
+                continue
+            if (not short) and not (_c(b1) > level_v):
+                continue
+            # 反抽不过：判据落在**第二根**上（ema_rejected 内部会校验
+            # 前一根收盘已在均线另一侧，正好把两根绑成一对）
+            if ema_rejected(bars, ema_s, i, p.ema_lookback, short=short) is None:
+                continue
+            # 用户加的限制：第二根反抽不超过**两根实体之和**的指定比例
+            depth = (_h(b2) - _l(b1)) if short else (_h(b1) - _l(b2))
+            base = abs(_c(b1) - _o(b1)) + abs(_c(b2) - _o(b2))
+            if base <= 0:
+                continue
+            if depth > p.adj_bounce_cap * base:
+                continue
+            # 入场/止损/目标仍然全部基于**第一根**（破位那根）
+            if short:
+                entry = _l(b1) + rng1 * p.retr
+                stop = _h(b1)
+                risk = stop - entry
+            else:
+                entry = _h(b1) - rng1 * p.retr
+                stop = _l(b1)
+                risk = entry - stop
+            if risk <= 0:
+                continue
+            if p.min_risk_pct > 0 and risk / entry * 100.0 < p.min_risk_pct:
+                continue
+            dirn = DOWN if short else UP
+            if (int(_ts(b2)), str(dirn)) in seen:
+                continue          # 单根口径已在同一根上出过同向计划，不许重复
+            target = (entry - p.target_r * risk) if short else \
+                     (entry + p.target_r * risk)
+            target_from = "r_multiple"
+            if p.target_mode == "structure":
+                st = structure_target(short, entry, risk, low_val, high_val,
+                                      p.min_struct_r)
+                if st is not None:
+                    target = float(st)
+                    target_from = "structure"
+            pp = PricePlan(
+                order_price=float(entry), stop_price=float(stop),
+                target_price=float(target), stop_distance=float(risk),
+                h1_amp=float(rng1), amp5=float(med), used_wide=False,
+                cost_win_points=0.0, cost_loss_points=0.0,
+                cost_win_r=0.0, cost_loss_r=0.0, net_win_r=p.target_r,
+                net_loss_r=-1.0, breakeven_win_rate=0.0,
+                evidence={"pricing": "break_support_adjacent",
+                          "stop_from": "breakout_bar_extreme",
+                          "target_from": target_from,
+                          "vol_rel": float(vol_rel),
+                          "support_level": float(level_v),
+                          "breakout_range": float(rng1),
+                          "median_amp": float(med),
+                          "ema20": float(ema_s[i]),
+                          "retr": p.retr, "tol": p.tol,
+                          "target_r": p.target_r,
+                          "bounce_cap": float(p.adj_bounce_cap),
+                          "bounce_depth": float(depth),
+                          "bounce_base": float(base),
+                          "amp_ceiling": float(p.adj_amp_ceiling)})
+            out.append(Plan(
+                kind=KIND if short else KIND_MIRROR,
+                direction=dirn,
+                order_type=p.order_type,
+                bar_index=int(i),
+                bar_ts=int(_ts(b2)),
+                order_price=float(entry),
+                stop_price=float(stop),
+                target_price=float(target),
+                bar_space="1h",
+                evidence=dict(pp.evidence, price_plan=pp,
+                              wait_bars=p.wait,
+                              retr_abs=float(rng1 * p.tol)),
+                claim_ts=int(_ts(b2)) + H1_MS - M15_MS,
+                claim_on_entry=False,
+                family=T.FAMILY_TREND))
+            seen.add((int(_ts(b2)), str(dirn)))
     return out
 
 

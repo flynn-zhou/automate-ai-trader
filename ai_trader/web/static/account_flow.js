@@ -74,7 +74,19 @@
     { key: "ema_dn", name: "下跌中继EMA", match: "下跌中继EMA", scan: "下跌中继EMA" },
     { key: "ema_up", name: "上涨中继EMA", match: "上涨中继EMA", scan: "上涨中继EMA" },
     { key: "engulf", name: "15m反包K", match: "反包K", scan: "15m反包K" },
-    { key: "fbk", name: "区间反包延续", match: "反包延续", scan: "反包tag" }
+    { key: "fbk", name: "区间反包延续", match: "反包延续", scan: "反包tag" },
+    /* ★★ 2026-12-08（用户实测：1h 那条策略做多那一半在塔上是盲区）。
+     *
+     *   1h 策略（`break_support`）是**双向**的，产出两个 kind：
+     *       跌破左侧支撑回撤挂单（做空）
+     *       突破左侧阻力回撤挂单（做多）
+     *   而这里原来一条都没有 —— 两条方向都进不来塔。现在各占一格，
+     *   与另外三条形态「基准/镜像分开」的口径一致。
+     *
+     *   `scan` 用各自的 kind：`plan_source` 已按 `p.kind` 分了统计桶，
+     *   所以两格各自拿到自己的「扫描总数/候选」，不再合并成一条。 */
+    { key: "bs_dn", name: "跌破左侧支撑", match: "跌破左侧支撑", scan: "跌破左侧支撑" },
+    { key: "bs_up", name: "突破左侧阻力", match: "突破左侧阻力", scan: "突破左侧阻力" }
   ];
 
   /* 拒绝原因 → 人话。处置完全不同，所以必须分开显示：
@@ -285,11 +297,100 @@
     return svg;
   }
 
-  function renderTower(rows, round) {
+  /** 某条通道**当前真实在管**的单数（服务端 `live` 块）。
+   *
+   *  ★ 为什么必须按变体名取、而不是按 `kind`：`kind` 不带方向，
+   *    「下跌三引线」和「上涨三引线」的 kind 是**同一个字符串**，
+   *    按 kind 取会把镜像方向整批并进基准方向而不报错（ZERO-5 踩过）。
+   *    服务端已经按 `variant_label` 分好组，这里只按名字取。
+   *
+   *  返回 null = **不知道**（接口没给 / 读库失败），与 0 严格区分：
+   *  0 是「确实没有在管」，null 是「查不到」，两者处置不同。
+   */
+  function liveCount(live, ch) {
+    if (!live) return null;
+    var v = live[ch.name];
+    if (v === undefined) {
+      // 通道名与服务端变体名可能差一个字（例如区间反包延续的 kind 是
+      // 「区间突破失败·反包延续」）。这时按包含关系找，仍找不到就当 0 ——
+      // 「服务端给了 live 但里面没有这条通道」= 这条通道确实没有在管单。
+      var hit = null;
+      Object.keys(live).forEach(function (k) {
+        if (k === "_total") return;
+        if (k.indexOf(ch.name) >= 0 || ch.name.indexOf(k) >= 0) hit = k;
+      });
+      return hit === null ? 0 : num(live[hit]);
+    }
+    return num(v);
+  }
+
+
+  /* ================================================================
+     状态行：文字与说明（★ 抽成纯函数，为了能被 node 真跑断言）
+
+     ★★ 为什么必须抽出来（2026-12-08）：
+        这两件事以前写在 `renderTower` 里面。而「在管 N 单」被错算成
+        决策行数（2 张单显示成 69 张）这件事，恰恰是**没有测试能抓住**
+        它 —— 因为要验它就得真的跑一遍 renderTower，而 renderTower
+        要 DOM、要画布。最后只能用「源码里有没有这个字符串」来断言，
+        那是假测试：把逻辑改成等价但写法不同就绿，把 bug 改回来也可能绿。
+
+        抽成纯函数之后，node 可以直接喂参数、读返回值 —— 变异必被抓住。
+     ================================================================ */
+
+  /** 状态行主文案。
+   *
+   *  `liveN` 语义必须三态，不能两态：
+   *      > 0  → 「在管 N 单」（真实在管）
+   *      = 0  → 「无在管」（确实没有）
+   *      null → 「在管 ?」（**不知道**，接口没给 / 读库失败）
+   *
+   *  ★ 为什么 null 不能退化成 0：把「查不到」显示成「没有」，和把
+   *    2 张显示成 69 张是同一个病 —— 都是拿不可信的数字冒充事实。
+   *    这条是本次事故的直接教训。
+   */
+  function stateLineText(liveN, blocked, idle, why) {
+    if (idle) {
+      return why ? ("全历史卡在 " + why.label) : "空转·待机";
+    }
+    // 被拦次数仍然是决策行计数：它数的是「拦了几次」，本来就可重复。
+    var blockedTxt = blocked ? ("被拦 " + blocked + " 次") : "";
+    if (liveN === null || liveN === undefined) {
+      return blockedTxt || "在管 ?";
+    }
+    if (liveN > 0) {
+      return "在管 " + liveN + " 单";
+    }
+    return blockedTxt || "无在管";
+  }
+
+  /** 「全历史卡在 X」这句的悬停说明。
+   *
+   *  ★★ 用户实测的误读就在这句上：他看到下跌三引线那格写「全历史卡在
+   *    非内包」、上涨那格写「在管」，于是合理推断「下跌被非内包卡住了，
+   *    上涨没有」。但实测两个方向的主导拒绝原因**完全一样**
+   *    （not_inside_bar：下跌 1083 次 / 上涨 1160 次，45% vs 48%）。
+   *
+   *    所以说明里必须有一句**明确否定**：这个数不能拿来比较两条通道。
+   *    少这一句，下一次还会有人做同样的推断。
+   */
+  function whyHint(why) {
+    if (!why) return "";
+    return "「" + why.label + "」是全历史扫描里出现最多的拒绝原因（"
+      + why.n + " 次）。两条方向用的是同一套形态判据，所以这个数"
+      + "在两侧通常一样，不能用来比较谁被拦得多。要判断「这条通道"
+      + "现在为什么不动」，看本轮落库与本轮回执，不要看它。";
+  }
+  function renderTower(rows, round, live) {
     var host = $("flow-tower");
     if (!host) return;
     var now = Date.now();
     var buckets = bucketize(rows);
+
+    /* 通道数由 CHANNELS 决定，标题跟着走 —— 硬编码的数字和实际格数
+       一旦对不上，就又是一处「同一事实两个来源」。 */
+    var titleEl = $("flow-tower-title");
+    if (titleEl) titleEl.textContent = "策略塔 · " + CHANNELS.length + " 通道";
 
     host.innerHTML = "";
 
@@ -322,6 +423,14 @@
       var radd = scanRoundAdded(round, c);
       // 已下线的形态：状态是「已下线」，不是「空转」——两者处置不同。
       var retired = !!c.retired;
+
+      /* ★★ 真实在管单数来自服务端 `live`（`pending_theses` 里没进终态的
+       *   那些，按变体名分组）。**不是**这里数出来的决策行 —— 引擎每 5
+       *   分钟写一轮「N 条预期在管」，同一张单会被记几十行，实测把 2 张
+       *   单显示成「在管 69 单」，用户据此以为有 69 笔仓位在跑。
+       *
+       *   读不到时 `liveCount` 返回 null = 不知道，绝不折回行数。 */
+      var liveN = liveCount(live, c);
 
       var cell = document.createElement("div");
       cell.className = "ft-cell ft-" + (retired ? "retired" : state);
@@ -373,14 +482,12 @@
       st.className = "ft-state";
       if (retired) {
         st.textContent = "已下线";
-      } else if (idle) {
-        // 空转时显示原因；没有统计才退化成「空转」。
-        // ★ 这里的 why 是**全历史**主导闸门，不是本轮 —— 文案必须写明，
-        //   否则又变成「拿全历史数字冒充本轮」。
-        st.textContent = why ? ("全历史卡在 " + why.label) : "空转·待机";
-        if (why) st.classList.add("ft-why");
       } else {
-        st.textContent = armed ? ("在管 " + armed + " 单") : ("被拦 " + blocked + " 次");
+        st.textContent = stateLineText(liveN, blocked, idle, why);
+        if (why) {
+          if (idle) st.classList.add("ft-why");
+          st.title = whyHint(why);
+        }
       }
       cell.appendChild(st);
 
@@ -976,7 +1083,7 @@
         var round = ((res[1] && res[1].rounds) || [])[0] || null;
         rows.sort(function (a, b) { return num(b.ts) - num(a.ts); });
         LAST_ROWS = rows;
-        renderTower(rows, round);
+        renderTower(rows, round, (res[1] && res[1].live) || null);
         renderBus(rows);
         renderSizing(rows);
       })
@@ -984,7 +1091,7 @@
         var stamp = $("flow-stamp");
         if (stamp) stamp.textContent = "取数失败 " + e;
         // 失败也要画塔：8 条通道照常显示，状态是「未知」而不是消失。
-        renderTower([], null);
+        renderTower([], null, null);
       })
       .then(function () { BUSY = false; });
   }

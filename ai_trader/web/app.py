@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from types import SimpleNamespace
 from typing import Optional
 
 from flask import (Flask, current_app, jsonify, render_template, request,
@@ -1013,6 +1014,47 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         return jsonify({"items": items, "now": now,
                         "max_attempts": MAX_PLACE_ATTEMPTS})
 
+    def _live_armed_by_variant():
+        """当前**真实在管**的预期条数，按变体名分组。
+
+        ★★ 2026-12-08（用户实测：把「2 张单」看成「69 张单」）。
+
+          策略塔原来那句「在管 N 单」是前端数**决策行**得来的：
+          `account_flow.js` 里 `action === "pending"` 的行数。
+          可引擎每 5 分钟就写一轮「N 条预期在管」，同一张单会被记成
+          几十行 —— 实测 2 张单被显示成「在管 69 单」。
+
+          这不是小数错：它会让人以为有 69 笔仓位在跑，而真实在途是 0。
+          用户就是被这个数字带偏的，所以数字必须回到**唯一事实来源**
+          —— `pending_theses` 里还没进终态的那些（`store.live()`，
+          终态名单也只从 `thesis.TERMINAL_STATES` 来，不在这里再拄一份）。
+
+        读不到就跟「没有」区分开：返回 None，前端显示「--」，
+        绝不返回建好的 0（那会把「查不到」冒充成「确实是零」）。
+        """
+        store = getattr(engine, "pending", None) if engine is not None else None
+        if store is None:
+            return None
+        try:
+            rows = store.live(limit=500) or []
+        except Exception:                      # noqa: BLE001
+            logger.debug("[策略塔] 取在管预期失败，按未知处理", exc_info=True)
+            return None
+        out = {}
+        for r in rows:
+            # 变体名必须走唯一判据（`variant_label`）—— 按 kind 分组会把
+            # 镜像方向整批并进基准方向而**不报错**（ZERO-5 踩过）。
+            try:
+                from ..trading.pending_plan import variant_label as _vl
+                lab = _vl(SimpleNamespace(
+                    kind=str(r.get("kind") or ""),
+                    direction=str(r.get("direction") or "")))
+            except Exception:                  # noqa: BLE001
+                lab = str(r.get("kind") or "")
+            out[lab] = out.get(lab, 0) + 1
+        out["_total"] = len(rows)
+        return out
+
     @app.get("/api/trade/scan_stats")
     def trade_scan_stats():
         """最近几轮挂单扫描的拒绝统计（策略塔用）。
@@ -1025,7 +1067,8 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         if tdb is None:
             return jsonify({"error": "no trade db"}), 404
         return jsonify({"rounds": tdb.recent_scan_stats(
-            int(request.args.get("limit", 1)))})
+            int(request.args.get("limit", 1))),
+            "live": _live_armed_by_variant()})
 
     @app.get("/api/trade/trades")
     def trade_trades():

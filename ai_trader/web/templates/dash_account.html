@@ -18,7 +18,11 @@
   {# ---- 策略塔：横向脉动导轨（DOM 首元素 = 阅读顺序与视觉顺序一致） ---- #}
   <section id="acct-tower-rail" aria-label="策略塔">
     <div class="fl-title">
-      <span>策略塔 · 8 通道</span>
+      {# ★ 2026-12-08：通道数改成**动态**（由 account_flow.js 的 CHANNELS 决定）。
+           原来这里硬编码「8 通道」，而 1h 那条策略（break_support）是双向的
+           —— 跌破/突破各一条 kind —— 加进来就是 9 格。硬编码的数字一旦
+           和实际格数对不上，就又是一处「同一事实两个来源」。 #}
+      <span id="flow-tower-title">策略塔</span>
       <span id="flow-today" class="fl-sub">今日决策 -- 条</span>
     </div>
     <div id="flow-tower"></div>

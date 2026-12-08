@@ -397,8 +397,37 @@ class PlanSource:
             if int(getattr(p, "bar_index", -1)) < keep_from:
                 continue
             out.append(p)
-        stats["%s:候选" % BS.KIND] = len(out)
-        stats["%s:扫描总数" % BS.KIND] = len(raw)
+        # ★★ 2026-12-08（用户实测：塔上看不到做多那一半）。
+        #
+        #   原来这两行只写 `BS.KIND`（= 「跌破左侧支撑回撤挂单」），
+        #   而 `BS.detect()` 是 `for short in (True, False)` **双向**产出
+        #   （镜像 kind 是「突破左侧阻力回撤挂单」）。于是两个方向的命中
+        #   全被记在做空那一条标签下：塔上做多那半永远是盲区，
+        #   而且「扫描总数 85」到底是哪一边的 85，谁也说不清。
+        #
+        #   现在按**每个计划自己的 kind** 分桶 —— 判据只有 `p.kind` 一处，
+        #   不在这里重新推方向（推一遍就等于造第二个事实源）。
+        #   合计键保留，既有读数与历史对比不因加了两行而断。
+        _by_kind: Dict[str, List[Any]] = {}
+        for p in raw:
+            _k = str(getattr(p, "kind", "") or BS.KIND)
+            _by_kind.setdefault(_k, []).append(p)
+        for _k, _ps in _by_kind.items():
+            stats["%s:扫描总数" % _k] = len(_ps)
+            stats["%s:候选" % _k] = sum(
+                1 for p in _ps
+                if int(getattr(p, "bar_index", -1)) >= keep_from)
+        # ★★ 合计口径必须用**独立的键名**。
+        #
+        #   第一版把合计写进 `BS.KIND`（= 做空那条 kind 的名字），结果
+        #   循环里刚写好的「跌破:扫描总数 = 1」被覆盖成 2 —— 做空那格
+        #   把**镜像方向的命中也算进了自己头上**。那比原来的盲区更坏：
+        #   做多看不见，做空还多算一倍。
+        #
+        #   `BS.KIND` 这个名字只能属于做空那一条 kind；合计另起一个
+        #   一眼能看出是合计的键（带 `合计` 后缀，不会与任何 kind 撞名）。
+        stats["%s:合计候选" % BS.KIND] = len(out)
+        stats["%s:合计扫描总数" % BS.KIND] = len(raw)
         return out
 
     # ------------------------------------------------------------ 产出

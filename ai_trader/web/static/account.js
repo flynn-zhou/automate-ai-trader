@@ -22,8 +22,14 @@
      与 board.js 完全同一套规则（第 N 轮结论）：
        https（走域名/反代）-> 同源 wss://<location.host>/...
        http （本地直连 8090）-> 端口 +1（8091）
-       令牌：地址栏 ?token= > 服务端注入 > localStorage
-     路径换成 /ws/account（后端的鉴权与端口完全复用，不用另开一套）。 */
+       令牌：地址栏 ?token= > 服务端注入 > localStorage > **登录态换来的**
+     路径换成 /ws/account（后端的鉴权与端口完全复用，不用另开一套）。
+
+     ★ 2026-12-08（A1 的回归）：服务端不再往 HTML 里注入令牌（A1 审计关掉的
+       口子，对的），于是**用登录 session 打开 /account** 的人这一头没有任何
+       令牌来源 → ws 地址裸连 → 服务端 401 → 页面永远「断开，重连中…」。
+       修法与 /api/* 同一个双通道口径：拿已有的登录态去换一次连接凭证
+       （见下面 0b 段），不新开第二套鉴权。 */
   var WS_PORT = (location.port ? parseInt(location.port, 10) + 1 : 8091);
   var ROOT = document.getElementById("acct-root");
   var BOOT_TOKEN = (ROOT && ROOT.getAttribute("data-token")) || "";
@@ -42,13 +48,49 @@
     try { return localStorage.getItem("ai_token") || ""; } catch (e) { return ""; }
   })();
 
-  var WS_URL = (function () {
+  /* ★★ 2026-12-08：地址改成**可重建**的。
+     原来它是启动时拼一次的常量；而令牌现在是**启动之后**才可能换到的
+     （见下面 0b 段）。只改 TOKEN 不重算地址，连出去还是那条不带令牌的
+     裸地址 —— 这是本仓库反复栽过的「改了 A 忘了 B」。 */
+  function buildWsUrl(tk) {
     var scheme = location.protocol === "https:" ? "wss://" : "ws://";
     var host = location.protocol === "https:" ? location.host
                                               : location.hostname + ":" + WS_PORT;
     return scheme + host + "/ws/account" +
-           (TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "");
-  })();
+           (tk ? "?token=" + encodeURIComponent(tk) : "");
+  }
+
+  var WS_URL = buildWsUrl(TOKEN);
+
+  /* ============================================================ 0b. 登录态换连接凭证
+     ★★ 为什么需要这一段（2026-12-08 用户实测：账户页一直「断开，重连中」）：
+
+       · 这条连接是 aiohttp 的 /ws/account（端口 +1），它的鉴权在
+         ws_server.BoardServer._check_token 里，**只认令牌**；
+       · 而 A1 审计之后 /account 的 HTML 里不再有 data-token，
+         地址栏也没有 ?token=（用户是点导航进来的）；
+       · 于是 TOKEN 是空串、ws 地址不带令牌 → 服务端 401 → onclose
+         → 「断开，重连中…」，每 1/2/4/8 秒重来一次，永远连不上。
+
+     做法：**用同一个登录态换一次令牌**（/api/ws-token，走 _check_token 的
+     双通道：令牌或 session）。匿名请求会拿到 401，所以这不是放宽鉴权，
+     只是把「人这一头怎么拿到凭证」这条通道补回来。
+     换不到就照原样连（匿名本就该被拒，行为不变）。 */
+  var wsTokenTries = 0, wsTokenFetching = false;
+
+  function fetchWsToken(done) {
+    var finish = function (v) { try { done(v || ""); } catch (e) {} };
+    try {
+      fetch("/api/ws-token", {
+        credentials: "same-origin",       /* 关键：把登录 session 的 cookie 带上 */
+        headers: { "Accept": "application/json" }
+      }).then(function (r) {
+        return r && r.ok ? r.json() : null;
+      }).then(function (d) {
+        finish(d && d.token);
+      }).catch(function () { finish(""); });
+    } catch (e) { finish(""); }
+  }
 
   /* ============================================================ 1. DOM & 常量 */
   function $(id) { return document.getElementById(id); }
@@ -2666,8 +2708,28 @@
     bandDirty = true;      /* 收起状态下那一行也在讲「连没连上」，状态变了就要重画 */
   }
 
+  /* 最多换 3 次凭证：一次正常 + 令牌轮换/会话刚建好时还有两次机会。
+     超过就按裸地址连 —— 反复打鉴权端点只会让「连不上」变成「连不上且刷屏」。 */
+  var WS_TOKEN_TRIES_MAX = 3;
+
   function connect() {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = 0; }
+    /* 地址里没有令牌 = 很可能是**登录态**打开的页面。
+       先用登录态换一次，再建连（见 0b 段）。 */
+    if (!TOKEN && wsTokenTries < WS_TOKEN_TRIES_MAX && !wsTokenFetching) {
+      wsTokenTries++;
+      wsTokenFetching = true;
+      fetchWsToken(function (tk) {
+        wsTokenFetching = false;
+        if (tk) {
+          TOKEN = tk;
+          try { localStorage.setItem("ai_token", tk); } catch (e) {}
+          WS_URL = buildWsUrl(tk);
+        }
+        connect();
+      });
+      return;
+    }
     try {
       ws = new WebSocket(WS_URL);
     } catch (e) {

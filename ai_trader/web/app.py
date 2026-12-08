@@ -161,6 +161,133 @@ def _plan_created_ts(tid, actions, bar_ts) -> int:
     return int(bar_ts or 0)
 
 
+def _thesis_pnl_map(tdb, tids):
+    """thesis_id → 这一笔的盈亏（trades 表）。只读，且**只认可信的数**。
+
+    ★★ 2026-12-08 用户原话：「已结束的单子看不出赢还是输、赚了多少 U」。
+
+    在此之前执行链路只显示"已止盈/已止损"这种**计划口径**的判定，
+    而用户想知道的是**钱**：赢没赢、多少 U。两者不是一回事 ——
+    止盈了也可能因为手续费是净亏，"已结束"更可能是没成交就作废了。
+
+    口径（按仓库既有纪律，不自己发明一套）：
+      1. 优先 `pnl_net`（已扣手续费）；拿不到才用 `pnl_gross`。
+      2. ★ `exit_price_known = 0` 表示出场价是**占位价**（按入场价抄的），
+         这一行的盈亏**不可信** —— T162（2026-12-06）事故就是拿它当真实
+         盈亏，把"价未知"算成了"打平"。这种行一律标价未知，**不显示数字**。
+         （老库没有这一列时按 trade_db.stats 的同一条约定 COALESCE(...,1) 处理。）
+      3. 同一 thesis_id 有多行账（T161 重复记账事故）时，取**已平仓里 id 最大**
+         的那一行，绝不把两行相加 —— 相加正是那次的成因。
+
+    ★ 为什么用 `_ro()`：这条关联查询需要的两列（thesis_id / exit_price_known）
+      不在 `closed_trades()` 的返回里，而 trade_db.py 正被另一条线改，
+      本次不动它。`_ro()` 是它自己的只读连接工厂，用它比自己 connect
+      更贴合 —— 库路径、线程参数都只有一处真相。
+    """
+    out = {}
+    if tdb is None or not tids:
+        return out
+    open_ro = getattr(tdb, "_ro", None)
+    if not callable(open_ro):
+        return out
+    try:
+        c = open_ro()
+    except Exception:                      # noqa: BLE001
+        return out
+    try:
+        cols = set()
+        try:
+            for r in c.execute("PRAGMA table_info(trades)").fetchall():
+                cols.add(str(r[1]))
+        except Exception:                  # noqa: BLE001
+            cols = set()
+        if "thesis_id" not in cols:
+            return out
+        sel = ["thesis_id", "id", "exit_ts", "pnl_net", "pnl_gross",
+               "close_reason", "paper"]
+        sel.append("exit_price_known" if "exit_price_known" in cols else "NULL")
+        want = list(dict.fromkeys([str(t) for t in tids if t]))
+        if not want:
+            return out
+        marks = ",".join("?" * len(want))
+        sql = ("SELECT %s FROM trades"
+               " WHERE COALESCE(thesis_id,'')<>''"
+               "   AND thesis_id IN (%s) ORDER BY id DESC" % (",".join(sel), marks))
+        rows = c.execute(sql, tuple(want)).fetchall()
+    except Exception:                      # noqa: BLE001
+        logger.debug("[执行链路] 取平仓盈亏失败，按未知处理", exc_info=True)
+        return out
+    finally:
+        try:
+            c.close()
+        except Exception:                  # noqa: BLE001
+            pass
+
+    for r in rows:
+        tid = str(r[0] or "")
+        if not tid:
+            continue
+        rec = {
+            "trade_id": int(r[1] or 0),
+            "exit_ts": int(r[2] or 0),
+            "pnl_net": r[3],
+            "pnl_gross": r[4],
+            "close_reason": str(r[5] or ""),
+            "paper": int(r[6] or 0),
+            "exit_price_known": (1 if r[7] is None else int(r[7] or 0)),
+        }
+        # 已平仓的优先；同为已平仓/未平仓则保留先到的（SQL 已按 id 倒序）
+        prev = out.get(tid)
+        if prev is None:
+            out[tid] = rec
+            continue
+        if rec["exit_ts"] and not prev["exit_ts"]:
+            out[tid] = rec
+    return out
+
+
+def _pnl_payload(rec):
+    """trades 记录 → 执行链路卡片要显示的盈亏块。
+
+    返回的四种情形必须**在界面上长得不一样**，因为它们对用户意味着
+    完全不同的处置：
+      known         真的赢/亏/平，有数字
+      price_unknown 出场价占位（exit_price_known=0），盈亏不可信 → 价未知
+      no_trade      没有对应的成交记录（例如压根没挂出去就作废了）
+      no_pnl        有成交记录但盈亏列是空的（老数据/写账失败）
+    """
+    if rec is None:
+        return {"known": False, "u": None, "outcome": "unknown",
+                "reason": "no_trade", "src": "none", "trade_id": 0,
+                "exit_price_known": None, "close_reason": "", "paper": 0}
+    known_px = int(rec.get("exit_price_known")
+                   if rec.get("exit_price_known") is not None else 1)
+    base = {"trade_id": int(rec.get("trade_id") or 0),
+            "exit_price_known": known_px,
+            "close_reason": rec.get("close_reason") or "",
+            "paper": int(rec.get("paper") or 0)}
+    if not known_px:
+        # ★ T162 硬规矩：出场价是占位价时**绝不显示数字**。
+        return dict(base, known=False, u=None, outcome="unknown",
+                    reason="price_unknown", src="none")
+    net, gross = rec.get("pnl_net"), rec.get("pnl_gross")
+    if net is None and gross is None:
+        return dict(base, known=False, u=None, outcome="unknown",
+                    reason="no_pnl", src="none")
+    src = "net" if net is not None else "gross"
+    try:
+        u = round(float(net if net is not None else gross), 4)
+    except (TypeError, ValueError):
+        return dict(base, known=False, u=None, outcome="unknown",
+                    reason="no_pnl", src="none")
+    # 打平阈值 0.005U：小于半分钱的差额是浮点噪声，不是"赢了一点点"。
+    if abs(u) < 0.005:
+        outcome = "flat"
+    else:
+        outcome = "win" if u > 0 else "loss"
+    return dict(base, known=True, u=u, outcome=outcome, reason="ok", src=src)
+
+
 def _fmt_ms(ts) -> str:
     ts = int(ts or 0)
     if ts <= 0:
@@ -564,6 +691,43 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         except Exception as e:
             return jsonify({"enabled": True, "events": [], "error": str(e)}), 500
 
+    @app.get("/api/ws-token")
+    def ws_token():
+        """把 WebSocket 的连接凭证交给**已登录的浏览器**。
+
+        ★★ 2026-12-08（A1 的回归，用户实测「账户页一直断开，重连中」）。
+
+        真因不是连接本身断了，而是**没有凭证**：
+          1. /ws/account 是 aiohttp 那条通道（8091），它只认令牌
+             （ws_server.BoardServer._check_token：`?token=` 或 X-Auth-Token）。
+          2. A1 审计把 /account 里的 data-token 清空了 —— 那是对的
+             （匿名都能抓到真令牌），但人这一头就只剩两条令牌来源：
+             地址栏 `?token=` 与 localStorage。
+          3. 用户**用登录 session 打开** /account（点导航进来），
+             地址栏没有 `?token=`，新浏览器 localStorage 也是空的，
+             于是 static/account.js 拼出来的 ws 地址不带令牌 →
+             服务端 401 → 前端 onclose → 「断开，重连中…」无限循环。
+
+        修法与 /api/* 的口径保持一致，不新开鉴权体系：
+          人这一头先用**已有的登录态**换一次连接凭证，再拿它去建连。
+          这条端点自己也在 /api/ 前缀下，_check_token() 的双通道
+          （X-Auth-Token / ?token= 与 session['logged_in']）对它同样成立。
+
+        ★ 安全性没有下降：这里没有把令牌放进任何**匿名可抓**的 HTML
+          （A1 关掉的就是那个口子），只在**已通过鉴权的请求**里回给调用方；
+          而一个已登录 session 本来就能调 /api/guard/reset、
+          /api/config/sizing，拿到令牌不增加任何权限。
+        ★ 响应 no-store：令牌不进任何中间缓存/磁盘缓存。
+        """
+        # before_request 已经拦过一次；这里显式再调一次，是为了让
+        # 「这条端点必须过鉴权」在代码里可读，而不是只存在于一个全局钩子里。
+        if not _check_token():
+            return jsonify({"error": "unauthorized"}), 401
+        tok = getattr(cfg.web, "auth_token", "") or ""
+        resp = jsonify({"token": tok, "empty": not tok})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     @app.get("/api/health")
     def health():
         snap = feed.snapshot()
@@ -702,6 +866,13 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         #   ① 还没成交 → 按 `AI-pend-<tid>` 的 client_id 找那张挂单；
         #   ② 已成交   → 按方向找持仓数量。
         _qty_by_cid, _qty_by_side = {}, {}
+        # ★★ 2026-12-08（回归测试抓到的既有缺陷）：这里原来是
+        #   "只在账户模块存在时才定义 _pcd"，而下面每条计划都要读它 ——
+        #   于是**账户模块没起**（纸面模式/只采集）时，执行链路整条接口
+        #   500（UnboundLocalError），页面显示"读不到执行链路"。
+        #   实盘 live 有账户镜像，所以生产上看不到；一换模式就炸。
+        #   默认值必须是 None（"不知道数量"），不是 0.0（"数量是零"）。
+        _pcd = None
         _acct = current_app.config.get("ACCOUNT")
         if _acct is not None:
             try:
@@ -722,6 +893,12 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
                         _qty_by_side[_sd] = _q
             except Exception:                  # noqa: BLE001
                 logger.debug("[执行链路] 取数量失败，按未知处理", exc_info=True)
+
+        # ★★ 2026-12-08：终态行要有**钱**（胜/负 + 多少 U）。
+        #   计划的"已止盈/已止损"是规则口径，用户问的是盈亏口径 ——
+        #   两句话都对，但不能拿前一句去顶后一句。
+        _pnl_by_tid = _thesis_pnl_map(
+            tdb, [str(r.get("thesis_id") or "") for r in rows])
 
         items = []
         for r in rows:
@@ -749,6 +926,10 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
                 elif _dir in ("down", "short"):
                     _q = _qty_by_side.get("SHORT", 0.0)
             it["qty"] = round(_q, 6)
+            # 盈亏只对**终态**有意义：在途/被拦的计划还没有结果，
+            # 给它一个 0 就是拿"还没发生"冒充"没赚没亏"。
+            it["pnl"] = (_pnl_payload(_pnl_by_tid.get(tid))
+                         if it.get("terminal") else None)
             items.append(it)
         return jsonify({"items": items, "now": now,
                         "max_attempts": MAX_PLACE_ATTEMPTS})

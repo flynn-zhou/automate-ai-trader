@@ -90,7 +90,7 @@ ema20@15m 恰好就等于本根收盘时刻。所以这里用「截至收盘时�
 from __future__ import annotations
 
 import bisect
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import break_rules as _br
@@ -337,6 +337,37 @@ class Thesis:
     #:   它就退化成第二个固定止盈，与「止盈不是固定的」矛盾。
     surprise_pts: float = 0.0
 
+    # ------------------------------------------------------------ 三引线追价（T189）
+    #: ★★ 三引线挂单**未成交就原地抬价**（用户 2026-12-08 裁定）。
+    #:
+    #: 用户原话：
+    #:   「B 之后每过 1 根 5m 未成交，限价朝成交方向抬 10U；最多抬 70U
+    #:     （= 35 分钟 = 7 根）；超过 35 分钟由 horizon 撤单。」
+    #:
+    #: 机制（方向朝「更容易成交」那一侧让）：
+    #:   做多（UP，挂在下方 BUY LIMIT）→ 挂单价**上移**，基准 = min(A.low,B.low)+10
+    #:   做空（DOWN，挂在上方 SELL LIMIT）→ 挂单价**下移**，基准 = max(A.high,B.high)-10
+    #: 每过 chase_every_bars 根 5m 未成交抬 chase_step_pts，总额封顶 chase_max_pts。
+    #:
+    #: ★★ 计算必须**纯因果**：只依赖「从挂单那一刻到当下流逝了几根」，
+    #:    **绝不允许**用「最终成交那根在哪」反推该抬多少（那是前视偏差，
+    #:    回测里会凭空多出一批「刚好在成交那根抬到价」的完美单）。
+    #:    实现见 _chase_price()。
+    #:
+    #: ★ 止损**不跟**（用户明确）：抬价只动挂单价，stop_price / target_price
+    #:   一个字节都不许变。
+    #:
+    #: 全部默认 0 / 1 = **不抬价** → 老行（2026-12-08 之前落库）行为逐字不变。
+    #: chase_base_price 用 0 表示「没启用」，而不是用它当基准价的合法值 ——
+    #: 价格本来就恒 > 0，0 是一个不可能出现的哨兵值。
+    chase_step_pts: float = 0.0
+    #: 抬价总额上限（点）。0 = 封顶为 0（配合 chase_step_pts>0 相当于不抬）。
+    chase_max_pts: float = 0.0
+    #: 抬价起点（= **原始挂单价**）。0 = 不抬价（哨兵，见上）。
+    chase_base_price: float = 0.0
+    #: 每几根 5m 抬一次。0 按 1 处理（_chase_price 里 max(1, ...)）。
+    chase_every_bars: int = 1
+
     # ------------------------------------------------------------ S5 现实跟随出场
     #: ★ **保本棘轮**：有利浮盈达到几个 R 时，把止损移到保本价。
     #:
@@ -446,6 +477,16 @@ class Thesis:
             raise ValueError("surprise_pts 不能为负")
         if self.stale_distance < 0:
             raise ValueError("stale_distance 不能为负")
+        # ★ 追价四个字段（T189）。只校验非负：**不**校验几何关系
+        #   （抬价只会朝成交方向让，止损/止盈不跟；几何仍是构造时那一套）。
+        if self.chase_step_pts < 0:
+            raise ValueError("chase_step_pts 不能为负（点）")
+        if self.chase_max_pts < 0:
+            raise ValueError("chase_max_pts 不能为负（点）")
+        if self.chase_base_price < 0:
+            raise ValueError("chase_base_price 不能为负（0 = 不抬价）")
+        if self.chase_every_bars < 0:
+            raise ValueError("chase_every_bars 不能为负（根）")
 
 
 @dataclass(frozen=True)
@@ -562,12 +603,22 @@ class Action:
     side: str = ""          # sell / buy
     order_type: str = ""    # LIMIT / STOP（place_order 必填）
     state_after: str = ""
+    #: ★★ T189（2026-12-08）：**沿用原单的手数**（0 = 让仓位闸现算）。
+    #:
+    #:   只有「抬价重挂」会传它。用户口径是「抬价只改挂单价，
+    #:   stop_price / target_price / qty 一个字节都不能变」——
+    #:   而手数**不在 Thesis 上**，由仓位闸按 (入场价, 止损价) 现算。
+    #:   挂单价往上让之后定仓结果会变（实测 0.008 → 0.007 张，量级 12%），
+    #:   所以重挂时必须把原单的手数显式带下来，否则「抬价」就顺手改了仓。
+    #:
+    #:   ★ 默认 0 = 老行为逐字不变（所有既有调用点都不传它）。
+    qty: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {"kind": self.kind, "thesis_id": self.thesis_id,
                 "reason": self.reason, "price": self.price,
                 "side": self.side, "order_type": self.order_type,
-                "state_after": self.state_after}
+                "state_after": self.state_after, "qty": self.qty}
 
 
 @dataclass(frozen=True)
@@ -649,6 +700,25 @@ class RunResult:
     #:   状态机可能永久停在 ARMED，而「停住」和「没到条件」在日志里
     #:   长得一模一样，正是这次事故拖了 7 小时才被发现的原因。
     freeze_anchor_missing: bool = False
+
+    #: ★★ T189 接线（2026-12-08）：**这一根该挂的价** —— 引擎「要不要撤旧挂新」的
+    #:   唯一依据。
+    #:
+    #:   ARMED 分支每根 K 都会写成本根算出来的实际挂单价（抬价后的价，见
+    #:   `_chase_price()`）。语义只有一条，写在这里免得下游再猜：
+    #:
+    #:     · **未启用抬价**（老行 / 其它形态）时它恒等于 `thesis.order_price`；
+    #:       引擎拿它和交易所上的实际价一比就知道「没变」，不会动单子。
+    #:     · 启用抬价时它是 `chase_base_price ± min(steps*step, max)`，
+    #:       与成交判定用的那个价**逐字同一个值**（同一根只算一次）。
+    #:
+    #:   ★ 为什么必须是「本根」而不是「最终成交那根」的价：抬价要能改变这一根的
+    #:     成交可能，否则永远慢一根（而且不报错，只是少赚）。纯因果见
+    #:     `_chase_price()` 的注释。
+    #:
+    #:   ★ 0.0 = 本轮**没有任何一根**处在 ARMED（没在挂单，没有该挂的价）。
+    #:     引擎看到 0 就必须什么都不做 —— 它不代表「挂 0 元」。
+    want_price: float = 0.0
 
     @property
     def ambiguous_same_bar(self) -> int:
@@ -1369,8 +1439,52 @@ def run(thesis: Thesis,
                     res.freeze_anchor_missing = True
                     if i <= int(armed_at_bar):
                         continue
+                # ★★ T189（2026-12-08 用户裁定）：挂单未成交就**原地抬价**。
+                #
+                #   必须在成交判定**之前**：抬价的作用就是「让这一根可能成交」，
+                #   先判成交再抬价等于抬价永远慢一根（而且不报错，只是少赚 10U）。
+                #
+                #   ★ 纯因果：只用到 sb_ts（当下）和 armed_at_sub_ts（挂单时刻），
+                #     绝不看未来的 K、也不看「最终在哪根成交」——见 _chase_price()。
+                #
+                #   ★★ 为什么是临时对象 _fill_thesis、而**不**改写 thesis 本体：
+                #     这一步被实测逼出来了，不是风格选择。成交**之后**的出场判据
+                #     （observation_reject 的 `line > entry` 过滤、break_rules 的
+                #     锚点价、best_fav 初值）全都读 thesis.order_price。若在这里
+                #     把 thesis 整体改写，这个新价只活过**本次 run() 调用**：
+                #     生产每根 K 都用 thesis_of(row) 重建 Thesis（order_price 取
+                #     库里的原始价），而回放一次跑完会一路带着抬后的价 →
+                #     「回放」与「增量推进」对同一条计划给出**不同的出场**。
+                #     实测证据：tests/test_thesis_incremental.py 的
+                #     test_real_plans_fold_equals_replay 当场红 —— 三引线那批计划
+                #     在 CLOSED_TP / CLOSED_THESIS 上分叉。而 step()≡run() 是本
+                #     仓库的硬不变式（那份文件存在的唯一理由），不能为了抬价改它。
+                #     所以：抬后的价**只用于成交判定 + 成交那根的出场**，不写回
+                #     thesis。两条路径在同一步里重算出同一个价，仍然逐字一致。
+                #
+                #   ★ 只换 order_price：止损/止盈**一个字节都不动**（用户明确
+                #     「抬价时止损不跟」）。
+                #   ★ 不启用时返回原值 → 连临时对象都不建，老行行为逐字不变。
+                _chase_px = _chase_price(thesis, sb_ts, armed_at_sub_ts,
+                                         entry_interval_ms)
+                _fill_thesis = (thesis
+                                if _chase_px == float(thesis.order_price)
+                                else replace(thesis, order_price=_chase_px))
+                # ★★ T189 接线（2026-12-08）：把「**这一根该挂的价**」交给引擎。
+                #
+                #   上面那个 `_fill_thesis` 只能影响**本模块的成交判定**：
+                #   它是临时对象，模块里不发任何动作（本模块只产出 Action、不执行）。
+                #   而抬价要真正生效，还必须把「该挂在哪」告诉引擎 —— 否则
+                #   交易所上那张单永远在原价，状态机却按抬后的价判成交，
+                #   两边说的不是同一件事（引擎不会报错，只是每笔少赚）。
+                #
+                #   ★ 未启用抬价时 `_chase_px == thesis.order_price`，所以这里
+                #     写进去的就是计划价本身 —— 引擎与交易所实际价
+                #     一比就是「没变」，老行行为逐字不变。
+                res.want_price = float(_chase_px)
                 # 先看成交（保守：同根既成交又失效时，按先成交再平掉）
-                filled = FILL_BEFORE_INVALIDATION and _fill_condition(sb, thesis)
+                filled = (FILL_BEFORE_INVALIDATION
+                          and _fill_condition(sb, _fill_thesis))
                 # ★ 挂单后按**细周期根数**容忍（用户 2026-11-20：
                 #   「挂单，容忍5/6/7……直到不满足撤单或者成交」）。
                 #   放在成交判定**之后**：同一根既到期又成交，按成交算
@@ -1404,12 +1518,16 @@ def run(thesis: Thesis,
                     #   仍然按「先成交」继续跑（保守），但必须记账 ——
                     #   不记账的话这批脏数据会混进正常成交统计里。
                     # 两类同根歧义，先各算一次（下面记账和打标记都复用）
+                    # ★★ T189：这一块一律用 _fill_thesis（抬价后的那张单），
+                    #   因为**这一根**实际成交的价就是它。成交之后的其他根
+                    #   仍然用 thesis（原始价），见上面那段「为什么是临时对象」。
                     amb_inval = bool(verdict == VIOLATED)
-                    amb_exit = bool(_stop_hit(sb, thesis)
-                                    or _target_hit(sb, thesis))
+                    amb_exit = bool(_stop_hit(sb, _fill_thesis)
+                                    or _target_hit(sb, _fill_thesis))
                     if amb_inval:
                         res.ambiguous.append({
-                            "bar_ts": sb_ts, "order_price": thesis.order_price,
+                            "bar_ts": sb_ts,
+                            "order_price": _fill_thesis.order_price,
                             "order_type": thesis.order_type,
                             "bar_h": float(sb.h), "bar_l": float(sb.l),
                             "kind": "fill+invalidation",
@@ -1421,26 +1539,43 @@ def run(thesis: Thesis,
                     #   同样不可判定。以前默默按「成交后立刻止损」算。
                     if amb_exit:
                         res.ambiguous.append({
-                            "bar_ts": sb_ts, "order_price": thesis.order_price,
-                            "stop_price": thesis.stop_price,
-                            "target_price": thesis.target_price,
+                            "bar_ts": sb_ts,
+                            "order_price": _fill_thesis.order_price,
+                            "stop_price": _fill_thesis.stop_price,
+                            "target_price": _fill_thesis.target_price,
                             "bar_h": float(sb.h), "bar_l": float(sb.l),
                             "kind": "fill+exit",
                             "why": "成交那根同根就打到止损/止盈，先后不可判定",
                             "handling": "按「成交后立刻平掉」处理（保守：多亏一点）",
                         })
+                    # ★ 追价轨迹进证据（只在启用时写）：事后能直接看出
+                    #   「这一单是原价成交，还是抬到第几步才成交」，不用复算。
+                    #   ★ 未启用时**一个字段都不加** —— 老行的
+                    #   chase_base_price 是 0，写出来就是「抬了 60000 点」这种假证据。
+                    _fill_ev = {}
+                    if float(thesis.chase_base_price) > 0:
+                        _fill_ev = {
+                            "chase_base_price": float(thesis.chase_base_price),
+                            "chase_bump_pts": round(
+                                float(_fill_thesis.order_price)
+                                - float(thesis.chase_base_price), 2),
+                        }
                     emit(FILLED, SATISFIED,
-                         "%s %.2f 被走到 → 成交" % (thesis.order_type,
-                                                     thesis.order_price),
-                         {"bar_ts": sb_ts, "order_price": thesis.order_price,
-                          "order_type": thesis.order_type,
+                         "%s %.2f 被走到 → 成交" % (_fill_thesis.order_type,
+                                                     _fill_thesis.order_price),
+                         {"bar_ts": sb_ts,
+                          "order_price": _fill_thesis.order_price,
+                          "order_type": _fill_thesis.order_type,
+                          **_fill_ev,
                           "bar_h": float(sb.h), "bar_l": float(sb.l),
                           "ambiguous_same_bar": amb_inval or amb_exit,
                           "entry_interval_ms": (int(entry_interval_ms)
                                                 if subs else int(interval_ms))},
                          sb_ts)
                     # 成交后同根立刻判退场（保守：不假设「成交那根就一定安全」）
-                    _entry_px = _entry_ref_price(thesis, sb)
+                    # ★ T189：入场参考价必须用**这一根实际成交的价**（_fill_thesis），
+                    #   否则惊喜K线/棘轮的基准会偏低（做多抬价时少算 10~70 点）。
+                    _entry_px = _entry_ref_price(_fill_thesis, sb)
                     # ★ EXIT-1：记下成交所在那根的**开盘时刻**。
                     #   锚点只能从这一根往后找 —— 入场前的走势不是这笔仓的事。
                     #   这里必须用 bar 的开盘时刻（sb_ts），不能用"现在几点"：
@@ -1451,11 +1586,11 @@ def run(thesis: Thesis,
                     if best_fav is None:
                         best_fav = float(_entry_px)
                     _closed_fill = _close_position(
-                        thesis, sb, PENDING, {}, i, emit, sb_ts,
+                        _fill_thesis, sb, PENDING, {}, i, emit, sb_ts,
                         entry_ref=_entry_px,
                         kbar=_kbar_at(kbar, sb_ts),
                         ratchet_stop=breakeven_stop(
-                            thesis, best_fav, entry=_entry_px),
+                            _fill_thesis, best_fav, entry=_entry_px),
                         best_favorable_px=best_fav,
                         book=book,
                         close_ms=sb_ts + int(entry_interval_ms),
@@ -1619,6 +1754,68 @@ def _close_on_invalidation(thesis: Thesis, bar: Any, ev: Dict[str, Any],
 
 #: 一分钟的毫秒数。超期阈值统一用分钟表达（`Thesis.horizon_min`）。
 _MINUTE_MS = 60_000
+
+
+def _chase_price(thesis: Thesis, sb_ts: int,
+                 armed_at_sub_ts: Optional[int],
+                 entry_interval_ms: int) -> float:
+    """三引线挂单未成交 → 朝成交方向抬价（用户 2026-12-08 裁定，T189）。
+
+    用户原话：
+
+        「B 之后每过 1 根 5m 未成交，限价朝成交方向抬 10U；最多抬 70U
+          （= 35 分钟 = 7 根）；超过 35 分钟由 horizon 撤单。」
+
+    公式（entry_interval_ms = 入场时钟周期，5m 路径是 300_000）：
+
+        elapsed_bars = (sb_ts - armed_at_sub_ts) // entry_interval_ms
+        steps        = elapsed_bars // max(1, chase_every_bars)
+        bump         = min(steps * chase_step_pts, chase_max_pts)
+
+        上涨（UP，挂在下方 BUY LIMIT）  → order_price = chase_base_price + bump
+        下跌（DOWN，挂在上方 SELL LIMIT）→ order_price = chase_base_price - bump
+
+    ★★ 为什么是**纯函数**、且只吃 sb_ts 这个「当下」：
+
+      抬价幅度**只能**由「从挂单那一刻起，已经收盘流逝了几根」决定。
+      任何别的输入（尤其是「最终成交那根在哪」「这段行情最高到哪」）
+      都是**前视偏差** —— 回测里会凭空多出一批「刚好抬到成交价」的完美单，
+      实盘里根本复现不了，而两份结果都不会报错，只会让回测虚高。
+
+      所以这里没有 bars、没有 book、没有价格序列：只有时间和配置。
+      同一个 sb_ts 无论未来长什么样，算出来的价**必须**一样。
+
+    ★ 为什么每次都从 chase_base_price 重算，而不是「在上一次的价上再加」：
+      增量推进（step() 每根 5m 调一次、中间可能重启）时，
+      「累加」需要一个跨调用游标，而游标一旦漂移就**只会越来越偏且不报错**。
+      从基准重算是幂等的：同一根算多少次都是同一个价，
+      重复调用/重放/重启都不会把价格抬两遍。
+
+    ★ 止损不跟（用户明确）：本函数**只**返回挂单价，调用方只替换 order_price。
+
+    返回：新的挂单价（2 位小数，与 pending_plan 里 order_price 的口径一致）。
+    不启用（任何前置条件不满足）时原样返回 thesis.order_price。
+    """
+    step_pts = float(getattr(thesis, "chase_step_pts", 0.0) or 0.0)
+    base = float(getattr(thesis, "chase_base_price", 0.0) or 0.0)
+    bar_ms = int(entry_interval_ms or 0)
+    # 四个前置条件，任一不满足 = 不抬价（老行行为逐字不变）。
+    if step_pts <= 0 or base <= 0 or armed_at_sub_ts is None or bar_ms <= 0:
+        return float(thesis.order_price)
+    max_pts = max(0.0, float(getattr(thesis, "chase_max_pts", 0.0) or 0.0))
+    every = max(1, int(getattr(thesis, "chase_every_bars", 1) or 0))
+    # ★ 负流逝（时钟回拨 / 乱序）夹到 0：宁可少抬一次，也不许朝反方向让价。
+    elapsed_bars = max(0, (int(sb_ts) - int(armed_at_sub_ts)) // bar_ms)
+    steps = elapsed_bars // every
+    bump = min(float(steps) * step_pts, max_pts)
+    if thesis.direction == DOWN:
+        # 做空：挂在上方，往下让 = 更容易被回抽打到
+        return round(base - bump, 2)
+    if thesis.direction == UP:
+        # 做多：挂在下方，往上让 = 更容易被回落打到
+        return round(base + bump, 2)
+    # 方向不认识：不许发明方向，原样返回（validate() 已经挡过这种情况）。
+    return float(thesis.order_price)
 
 
 def _horizon_active(thesis: Thesis) -> bool:

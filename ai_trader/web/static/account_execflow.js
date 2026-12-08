@@ -100,6 +100,56 @@
     return q.toFixed(6).replace(/0+$/, "").replace(/\.$/, "") + " BTC";
   }
 
+  /* --------------------------------------------------- 终态盈亏（胜负 + U） */
+
+  /* ★★ 2026-12-08 用户原话：「已结束的单子看不出赢还是输、赚了多少 U」。
+
+     口径全部由后端给（/api/trade/exec-flow 的 it.pnl），前端只负责画 ——
+     在这里重算一遍就会和 trades 表出现两个说法，而"同一件事两个说法"
+     正是这个项目最贵的一类 bug。
+
+     四种情形必须在界面上**长得不一样**，因为它们要的处置完全不同：
+       win / loss / flat  真的结算了，有数字
+       price_unknown      出场价是占位价（exit_price_known=0）→ 盈亏不可信
+                          ★ T162 事故：这种行显示一个假数字比不显示危险得多
+       no_trade           压根没有成交记录（例如没挂出去就作废了）
+       no_pnl             有成交记录但盈亏列为空（老数据/写账失败）
+     后三种一律**不显示数字**，只说"不知道"，并且说清是哪一种不知道。 */
+  var PNL_LABEL = { win: "胜", loss: "负", flat: "平" };
+  var PNL_WHY = {
+    price_unknown: "出场价是占位价（exit_price_known=0），这一笔的盈亏不可信，不显示数字",
+    no_trade: "没有对应的成交记录（这条计划没有真的成交）",
+    no_pnl: "有成交记录，但盈亏字段是空的"
+  };
+
+  function fmtU(v) {
+    var n = Number(v);
+    if (!isFinite(n)) return "";
+    /* 正数显式带 +：胜负靠标记判，金额靠符号读，两者都不许靠猜。 */
+    return (n > 0 ? "+" : (n < 0 ? "-" : "")) + Math.abs(n).toFixed(2) + "U";
+  }
+
+  function pnlHtml(it) {
+    var p = it && it.pnl;
+    if (!p) return "";
+    var o = p.outcome || "unknown";
+    var srcTxt = (p.src === "gross")
+      ? "毛盈亏（pnl_gross，未扣手续费）" : "净盈亏（pnl_net，已扣手续费）";
+    if (p.known && PNL_LABEL[o]) {
+      return '<span class="xf-wl" data-o="' + esc(o) + '"' +
+             ' data-src="' + esc(p.src || "") + '"' +
+             ' title="' + esc((PNL_LABEL[o]) + " · " + srcTxt) + '">' +
+             esc(PNL_LABEL[o]) + ' <b>' + esc(fmtU(p.u)) + '</b></span>';
+    }
+    /* 不知道就说"不知道"，而且说清是哪一种不知道 ——
+       「价未知」「无成交」「盈亏未知」三者在用户眼里是三条不同的处置。 */
+    var txt = p.reason === "price_unknown" ? "价未知"
+            : (p.reason === "no_trade" ? "无成交" : "盈亏未知");
+    return '<span class="xf-wl" data-o="unknown" data-why="' +
+           esc(p.reason || "") + '" title="' +
+           esc(PNL_WHY[p.reason] || "盈亏未知") + '">' + esc(txt) + '</span>';
+  }
+
   function cardHtml(it, isLive) {
     var v = it.verdict_code || "waiting";
     var sideChar = it.side === "做多" ? "多" : (it.side === "做空" ? "空" : "?");
@@ -118,6 +168,10 @@
         '<span class="xf-time">' + esc(it.signal_at && it.signal_at !== "--" ? it.signal_at : "--") + '</span>' +
         '<span class="xf-verdict">' + esc(VERDICT_LABEL[v] || v) + '</span>' +
       '</button>' +
+      /* ★ 2026-12-08：胜/负 + U 数**独占一行**，不挤进上面那条读数线。
+         头行已经很满（方向/数量/时间/判定），再塞一个金额必然把某一格挤掉；
+         而这一格是用户专门要来看的，不能被挤。折叠态同样可见。 */
+      pnlHtml(it) +
       '<span class="xf-kind" title="' + esc(it.kind) + '">' + esc(it.kind || "--") + '</span>';
 
     /* 折叠态：仍然给最近一步的说明，收起不等于看不见 */

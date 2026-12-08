@@ -284,6 +284,33 @@
 }
 .xf-card[data-open="0"] .xf-kind { padding-bottom: 9px; }
 
+/* ---- 终态盈亏：胜/负/平 + U 数（2026-12-08 用户要求） ----
+   ★ 为什么单独占一行：头行已经有方向/数量/时间/判定四格，金额挤进去
+     必然把某一格裁掉；而这一格是用户专门要来看的，不能被挤。
+   ★ 「价未知 / 无成交」用暗黄或灰、且**不给数字**：出场价是占位价
+     （exit_price_known=0）时，显示一个假数字比不显示危险得多
+     —— T162（2026-12-06）事故就是这个形状。 */
+.xf-wl {
+  display: block;
+  padding: 1px 10px 4px 2px;
+  font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .02em;
+  white-space: nowrap;
+  color: var(--xf-dim);
+}
+.xf-wl b { font-weight: 600; margin-left: 2px; }
+.xf-wl[data-o="win"]  { color: #8ff0c0; }
+.xf-wl[data-o="win"]  b { color: #3ddc97; }
+.xf-wl[data-o="loss"] { color: #ffb0b8; }
+.xf-wl[data-o="loss"] b { color: #ff5d6c; }
+.xf-wl[data-o="flat"] { color: var(--xf-dim); }
+.xf-wl[data-o="flat"] b { color: #b9cbdb; }
+.xf-wl[data-o="unknown"] { color: var(--xf-warn); font-size: 11.5px; }
+.xf-wl[data-o="unknown"][data-why="no_trade"] { color: var(--xf-idle); }
+.xf-card[data-open="0"] .xf-wl { padding-bottom: 2px; }
+
 /* 收起时的一行附注：最近发生了什么（不展开也能读到） */
 .xf-brief {
   display: block;

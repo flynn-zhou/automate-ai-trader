@@ -1955,6 +1955,18 @@ class Plan:
     #: 结果就是把「反转」和「做多」当成一回事（§23.23，4/6 条反转空单白死）。
     #: 默认 ``trend``：没传就照判，保守方向，不许静默豁免。
     family: str = T.FAMILY_TREND
+    #: ★★ T189（2026-12-08 用户裁定）：三引线**挂单未成交就原地抬价**的配置。
+    #:
+    #: 计划这一侧只记「配置」，不记「当前价」—— 当前价由 thesis._chase_price()
+    #: 按「从挂单那一刻流逝了几根 5m」**纯因果**算出（见那里的长注释）。
+    #: 基准价就是 order_price 本身（= 真正挂出去的价格），不另存一份
+    #: —— 同一件事两个来源迟早会分叉。
+    #:
+    #: 默认全 0 / 1 = **不抬价**：只有三引线的 5m 路径会填这三个值，
+    #: 其它形态（倒V / EMA 拒绝 / 反包K ...）逐字不变。
+    chase_step_pts: float = 0.0
+    chase_max_pts: float = 0.0
+    chase_every_bars: int = 1
 
     @property
     def effective_claim_ts(self) -> int:
@@ -2092,6 +2104,25 @@ def _space_ms(space: str) -> int:
 
 
 # ---------------------------------------------------------------- 形态 1
+
+#: ★★ T189（2026-12-08 用户裁定）：三引线挂单**未成交就原地抬价**。
+#:
+#: 用户原话：
+#:   「B 之后每过 1 根 5m 未成交，限价朝成交方向抬 10U；最多抬 70U
+#:     （= 35 分钟 = 7 根）；超过 35 分钟由现有 horizon 机制撤单
+#:     （horizon_min=35），你只管抬价，不管撤单。」
+#:
+#: 为什么只在 **5m 路径**启用：这三条都是 5m 根数/分钟口径。
+#: 15m 路径上「每根 10U」是 15 分钟一步，与用户的「35 分钟 7 步」不符 ——
+#: 两条路径共用一个数字而不报错，正是本项目反复吃亏的那类缺陷
+#: （同一个 horizon_bars 在 5m 是 60 分钟、15m 是 180 分钟）。
+#: 所以非 5m 路径保持 0（不启用），行为逐字不变。
+WICK_CHASE_STEP_PTS: float = 10.0
+#: 封顶 70U = 7 步（35 分钟）。再往上抬就是换成「市价追」，那不是这个形态。
+WICK_CHASE_MAX_PTS: float = 70.0
+#: 每 1 根 5m 抬一次。
+WICK_CHASE_EVERY_BARS: int = 1
+
 
 def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
                              direction: str = UP
@@ -2316,11 +2347,21 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
     level = float(line.price) if line is not None else None
 
     on_entry = (space == "5m")
+    # ★★ T189（2026-12-08 用户裁定）：只在 **5m 路径**上启用追价。
+    #
+    #   配置存在 Plan 上（而不是这里直接造 Thesis）：本函数的唯一构造入口
+    #   是 _build()，它产出 Plan；Plan → Thesis 的唯一转换点是 to_thesis()。
+    #   在这里「顺手拼一个 Thesis」会绕过 plan.validate() / 四道闸，
+    #   而且两处构造参数迟早会分叉（本仓库最老那类 bug）。
+    _chase_step = WICK_CHASE_STEP_PTS if on_entry else 0.0
     plan, why = _build(kind=KIND_WICKS, direction=direction,
                        order_type=order_type, i=i, ctx=ctx, params=params,
                        order_price=order_price, bar=bar, bar_space=space,
                        claim_ts=int(bar.ts) if on_entry else 0,
                        claim_on_entry=on_entry,
+                       chase_step_pts=_chase_step,
+                       chase_max_pts=WICK_CHASE_MAX_PTS if on_entry else 0.0,
+                       chase_every_bars=WICK_CHASE_EVERY_BARS,
                        evidence={"ref_index": j, "ref_ts": int(a.ts),
                                  "inside_bars": inside_n,
                                  # ★★ 2026-12-04 修：这两个字段以前**记的是同一个
@@ -2930,7 +2971,10 @@ def _build(kind: str, direction: str, order_type: str, i: int,
            decision_ts: Optional[int] = None,
            ref_price: Optional[float] = None,
            claim_ts: int = 0,
-           claim_on_entry: bool = False) -> Tuple[Optional[Plan], str]:
+           claim_on_entry: bool = False,
+           chase_step_pts: float = 0.0,
+           chase_max_pts: float = 0.0,
+           chase_every_bars: int = 1) -> Tuple[Optional[Plan], str]:
     """组装计划并做出口校验。返回 ``(plan, reason)``。
 
     Args:
@@ -2949,6 +2993,10 @@ def _build(kind: str, direction: str, order_type: str, i: int,
             倒V 必须传信号那根 5m 的收盘 —— 用了 15m 收盘就会系统性偏高
             （15m 收盘比 5m 收盘晚 10 分钟），把机会判成早就没了。
         claim_ts / claim_on_entry: 声明落在哪根 K 上。见 `Plan`。
+        chase_step_pts / chase_max_pts / chase_every_bars: **挂单未成交就抬价**
+            的配置（T189，用户 2026-12-08 裁定）。全默认 0 = 不抬价；
+            只有三引线的 5m 路径会传（每根 5m +10U、封顶 +70U）。
+            基准价由 `to_thesis()` 取 `plan.order_price`，这里不重复传。
 
     ★ 为什么 `_build` 返回 reason 而不是「失败就 None」：真实数据上踩到过 ——
       倒 V 的触发价是用**5m** 的两根高点算的，但声明却落在**下一根 15m**
@@ -3055,6 +3103,15 @@ def _build(kind: str, direction: str, order_type: str, i: int,
     if trend is not None:
         ev["trend_ctx"] = trend
         ev["target_cap"] = target_cap
+    if float(chase_step_pts or 0.0) > 0:
+        # ★ T189：把追价配置写进证据 —— 事后复盘「挂单价为什么一直在变」
+        #   必须能从这里直接读出来，而不是去猜当时的参数。
+        #   基准价 = pp.order_price（真正挂出去的那一价），不是调用方传进来的
+        #   那个（后者可能被 tick 取整改过）。
+        ev["chase"] = {"base_price": round(float(pp.order_price), 2),
+                       "step_pts": float(chase_step_pts),
+                       "max_pts": float(chase_max_pts),
+                       "every_bars": int(chase_every_bars or 1)}
     ev.update({"price_plan": pp.evidence, "stop_distance": pp.stop_distance,
                "h1_amp": pp.h1_amp, "amp5": pp.amp5,
                "order_type": order_type, "tick_size": params.tick_size,
@@ -3082,7 +3139,11 @@ def _build(kind: str, direction: str, order_type: str, i: int,
                 stop_price=pp.stop_price, target_price=pp.target_price,
                 evidence=ev, claim_ts=int(claim_ts or 0),
                 claim_on_entry=bool(claim_on_entry),
-                family=PATTERN_FAMILY[kind])
+                family=PATTERN_FAMILY[kind],
+                # ★ T189：追价配置（默认 0 = 不抬价，其它形态逐字不变）。
+                chase_step_pts=float(chase_step_pts or 0.0),
+                chase_max_pts=float(chase_max_pts or 0.0),
+                chase_every_bars=int(chase_every_bars or 1))
 
     # 1) 价位自洽（止损/挂单/止盈三者的先后）—— 这里必须是硬错误。
     plan.validate()
@@ -3487,10 +3548,20 @@ def to_thesis(plan: Plan, thesis_id: str = "",
     if plan.family == T.FAMILY_REVERSAL:
         sd = float(plan.evidence.get("stop_distance") or 0.0)
         stale = round(sd * float(params.stale_stop_mult), 4)
+    # ★★ T189：追价配置从计划透传到预期。
+    #
+    #   基准价取 plan.order_price 本身（= 真正挂出去的那一价），不另存一份；
+    #   不启用（step<=0）时写 0 = 哨兵值，thesis._chase_price 会直接原样返回。
+    _chase_step = float(getattr(plan, "chase_step_pts", 0.0) or 0.0)
     th = T.Thesis(thesis_id=tid, kind=plan.kind, direction=plan.direction,
                   order_price=plan.order_price, stop_price=plan.stop_price,
                   target_price=plan.target_price,
                   order_type=plan.order_type,
+                  chase_step_pts=_chase_step,
+                  chase_max_pts=float(getattr(plan, "chase_max_pts", 0.0) or 0.0),
+                  chase_base_price=(float(plan.order_price) if _chase_step > 0
+                                    else 0.0),
+                  chase_every_bars=int(getattr(plan, "chase_every_bars", 1) or 1),
                   # ★ HORIZON-1：新行只写分钟口径；`horizon_bars` 留给
                   #   2026-12-02 之前落库的老行退回旧语义（见 Thesis 注释）。
                   horizon_min=int(params.horizon_min),

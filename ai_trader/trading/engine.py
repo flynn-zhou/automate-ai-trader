@@ -732,6 +732,33 @@ def pending_client_id(thesis_id) -> str:
     return cid
 
 
+#: 抬价判「已经对齐」的容差（点）。
+#:
+#: ★ 为什么可以用 1e-9 这么小的数：两边都已经落在**交易所的 tick 网格**上
+#:   （一侧过 `ex.round_price()`、一侧是交易所原样返回的价），
+#:   所以任何**非零**差值都至少是一个 tick —— 「相差超过一个 tick」
+#:   就等于「不相等」。取 1e-12 会被 double 的有效位吞掉（6e4 量级时
+#:   相邻可表示值差 ~1e-11），于是每根 K 都判「不一样」、每 5 分钟撤挂一次。
+_CHASE_PRICE_TOL = 1e-9
+
+
+def _order_still_working(order) -> bool:
+    """这张单**还挂着、还能成交**吗（NEW / PARTIALLY_FILLED）。
+
+    ★ 为什么状态优先、`working` 属性兜底：
+      真执行器返回 `exchange.base.PendingOrder`（有 `working` 属性）；
+      纸面/测试替身可能只有一个 `status` 字符串。两边都拿不到
+      就当「不能成交」—— 宁可不动单子，也不许把已撤的单当成活的、
+      每根 K 都去撤一次。
+    """
+    if order is None:
+        return False
+    st = str(getattr(order, "status", "") or "").upper()
+    if st:
+        return st in ("NEW", "PARTIALLY_FILLED")
+    return bool(getattr(order, "working", False))
+
+
 async def _clamp_qty_to_real_pos(ex, log_risk, qty: float, what: str,
                                  step: float = 0.0) -> float:
     """下单前用**交易所真实持仓**钳住数量。
@@ -7251,6 +7278,10 @@ class DecisionEngine:
         #   否则决策流上二者长得一样，用户又要靠猜。
         _blocked_any = False
         _gates_all = []
+        #: ★★ T189 接线（2026-12-08）：抬价要问交易所「那张单现在挂在哪」。
+        #:   同一轮的**所有**预期共用一次拉取结果（这一步是 HTTP 请求），
+        #:   免得每条 ARMED 的 thesis 各打一次 `open_orders()`。
+        _chase_cache = {"loaded": False, "rows": None}
         for row in rows:
             tid = str(row.get("thesis_id") or "")
             try:
@@ -7801,6 +7832,44 @@ class DecisionEngine:
                         "[挂单] %s 挂单未成功 → 丢弃本批剩余的 %d 个动作",
                         tid, len(res.actions) - len(placed) - 1)
                     break
+
+            # ★★★ T189 接线（2026-12-08）：挂单**未成交** → 按交易所上那张单的
+            #     **实际价**决定要不要撤旧挂新（三引线抬价落地）。
+            #
+            # ★ 为什么放在动作循环**之后**：本批若已经成交 / 已过期撤单 /
+            #   刚刚挂单，那件事必须优先，抬价不许和它们抢同一根 K。
+            #   （刚 arming 的那一根 `want_price` 恰好等于挂单价，撤挂也没有意义。）
+            #
+            # ★ 为什么要求「**原状态**已经是 ARMED」：只有那种情况交易所上才
+            #   **应该**已经有一张单。EXPECTED → ARMED 的那一根由本批的
+            #   `place_order` 负责，抬价在这里插一脚会重复下单。
+            #
+            # ★ 为什么用 `getattr`：`_step_pending` 的大量测试用
+            #   `SimpleNamespace` 冒充引擎（见 `_st_for_step_pending`），
+            #   那些桩没有这个方法。用 getattr 让「桩上没有」= 「这条特性不生效」，
+            #   而不是把它们全弄红。
+            _chase_fn = getattr(self, "_pending_chase_reprice", None)
+            _want_px = float(getattr(res, "want_price", 0.0) or 0.0)
+            if (_chase_fn is not None and _want_px > 0
+                    and not placed and not failed_place and not suppressed
+                    and not _batch_terminal
+                    and str(newp.get("state") or "") == _T.ARMED
+                    and str(row.get("state") or "") == _T.ARMED):
+                try:
+                    if await _chase_fn(tid, th, _want_px, ts, _chase_cache):
+                        # 记进 `placed`：落库的 note 列要能看出「这一根抬过价」，
+                        # 否则事后翻库只看到「什么都没做」。
+                        placed.append("chase_reprice")
+                except Exception as e:                # noqa: BLE001
+                    # ★ 抬价失败不许冒到外面把整轮推进搞崩：那会连带吞掉
+                    #   本轮的成交落账/出场判决（外面的 except 只记一条 ERROR）。
+                    logger.error("[挂单] %s 抬价（撤旧挂新）失败：%s", tid, e,
+                                 exc_info=True)
+                    try:
+                        self.db.log_risk("pending_chase_error",
+                                         "%s: %s" % (tid, str(e)[:200]))
+                    except Exception:                 # noqa: BLE001
+                        pass
 
             # ★★ 挂单没成功 → 状态**退回 EXPECTED**，绝不落成 ARMED。
             #
@@ -9373,7 +9442,11 @@ class DecisionEngine:
                 #   kind 判断「单仓门只对反包K 生效」。从 `thesis_id` 里解析
                 #   是最糟的做法 —— 那是拼接字符串，改命名格式就静默失效，
                 #   而失效方向恰好是「少拦了一道」，不会报错。
-                "kind": str(getattr(thesis_obj, "kind", "") or "")},
+                "kind": str(getattr(thesis_obj, "kind", "") or ""),
+                # ★★ T189（2026-12-08）：抬价重挂要**沿用原单手数**。
+                #   动作上带了 qty 就压给仓位闸（见 `_gate_pending_size`），
+                #   没带（0）就照老规矩现算 —— 既有调用点行为逐字不变。
+                "fixed_qty": float(getattr(act, "qty", 0.0) or 0.0)},
         )
         # ctx 只承载"闸门之间要传递的数据"（手数），不放任何交易状态。
         ctx = {"qty": 0.0, "size_why": ""}
@@ -9519,6 +9592,29 @@ class DecisionEngine:
                        "%s\n%s" % (intent.thesis_id, str(why)[:300]),
                        key="pending_unaffordable", min_gap_s=3600)
             return GateResult(gate=GATE_SIZING, ok=False, detail=str(why or ""))
+        # ★★ T189（2026-12-08）：抬价重挂时**手数必须原样沿用**。
+        #
+        #   用户口径（两次裁决）：「抬价只改挂单价，stop_price / target_price /
+        #   qty 一个字节都不能变」。
+        #
+        #   ★ 为什么不能不管：手数**不在 Thesis 上**，它在这里按
+        #     (入场价, 止损价) 现算。挂单价朝成交方向让 70 点之后，
+        #     止损距离与保证金上限都跟着变 —— 实测 100U 本金下
+        #     0.008 → 0.007 张（12%）。那不是「抬价」，那是**顺手改仓**。
+        #
+        #   ★ 为什么仍然先把定仓算完再覆盖手数：这个函数还负责把
+        #     leverage / 实际风险 / 保证金需要的结论写进 ctx。
+        #     少了 leverage，`_place_pending_order` 就不会按这笔单的止损
+        #     去交易所设杠杆 —— 那是「止损落在爆仓价之外」的老事故。
+        #
+        #   ★ 缺省 0 = 老行为逐字不变；写入方只有 `_pending_chase_reprice`。
+        _fixed_qty = float(_meta.get("fixed_qty", 0.0) or 0.0)
+        if _fixed_qty > 0 and abs(_fixed_qty - qty) > 1e-12:
+            logger.info(
+                "[挂单] %s 抬价重挂：手数沿用原单 %.6f 张"
+                "（现价定仓算的是 %.6f，**不采用** —— 抬价只改挂单价）",
+                intent.thesis_id, _fixed_qty, qty)
+            qty = _fixed_qty
         ctx["qty"] = qty
         ctx["size_why"] = why
         # ★ 半仓必须**看得见**：仓位被静默减半、而日志只说「0.5 张」，
@@ -10204,6 +10300,245 @@ class DecisionEngine:
             logger.error("[挂单] %s 撤单失败（%s）", tid, getattr(act, "reason", ""))
             self.db.log_risk("pending_cancel_failed", tid)
         return bool(ok)
+
+    async def _pending_chase_working_order(self, cid: str, cache=None):
+        """拿到这条 thesis **当前真实挂在交易所上**的那张单（查不到返回 None）。
+
+        ★★ 为什么优先扫 `open_orders()`，而不是 `query_order(client_id=)`：
+
+          撤旧挂新会**复用同一个 client_id**（`pending_client_id()` 是确定性的），
+          而按 cid 点查可能拿到**已经撤掉的上一张**。同样的坑
+          `_query_system_target_order` 的事故注释里记过一次：止盈单因此每 3 秒
+          撤挂一次、空转 30 分钟（879 行日志）。
+          未成交单列表里同一时刻只可能有一张同 cid 的单，价格是确定的。
+          `open_orders()` 不可用（纸面 / 测试替身 / 基类未实现）时才退回点查。
+
+        Args:
+            cid: 这条 thesis 的挂单 client_id（必须与下单处**同一个函数**算出）。
+            cache: 可选的**本轮共享**缓存 `{"loaded": bool, "rows": list|None}`。
+                同一轮里多条预期只拉一次挂单列表 —— 这一步是 HTTP 请求，
+                按条数各拉一次没有意义。
+
+        Returns: 还挂着（NEW / PARTIALLY_FILLED）的那张单对象；否则 None。
+        """
+        rows = None
+        loaded = False
+        if isinstance(cache, dict):
+            if not cache.get("loaded"):
+                cache["loaded"] = True
+                cache["rows"] = None
+                fn = getattr(self.ex, "open_orders", None)
+                if fn is not None:
+                    try:
+                        cache["rows"] = list(await fn() or ())
+                    except Exception as e:            # noqa: BLE001
+                        logger.warning(
+                            "[挂单] 拉未成交单失败（本轮不判抬价）：%s", e)
+            rows = cache.get("rows")
+            loaded = rows is not None
+        else:
+            fn = getattr(self.ex, "open_orders", None)
+            if fn is not None:
+                try:
+                    rows = list(await fn() or ())
+                except Exception as e:                # noqa: BLE001
+                    logger.warning(
+                        "[挂单] 拉未成交单失败（本轮不判抬价）：%s", e)
+                    rows = None
+            loaded = rows is not None
+        for o in (rows or ()):
+            if (str(getattr(o, "client_id", "") or "") == cid
+                    and _order_still_working(o)):
+                return o
+        if loaded:
+            # 列表拿到了、里面没有这张 → 已成交 / 已撤 / 从未挂出。
+            return None
+        # 列表拿不到（纸面执行器 / 测试替身 / 基类未实现）→ 退回点查。
+        q = getattr(self.ex, "query_order", None)
+        if q is None:
+            return None
+        try:
+            o = await q(client_id=cid)
+        except Exception as e:                        # noqa: BLE001
+            logger.warning("[挂单] 查单失败 %s（本轮不判抬价）：%s", cid, e)
+            return None
+        return o if _order_still_working(o) else None
+
+    async def _pending_chase_reprice(self, tid: str, thesis_obj,
+                                     want_price: float, bar_ts: int,
+                                     cache=None) -> bool:
+        """T189 接线：挂单未成交 → 按**交易所上那张单的实际价**决定撤旧挂新。
+
+        用户口径（2026-12-08）：
+
+            「B 之后每过 1 根 5m 未成交，限价朝成交方向抬 10U；最多抬 70U；
+              超过 35 分钟由 horizon 撤单。」
+
+        `thesis.run()` 已经在 ARMED 分支算出「这一根该挂的价」
+        （`RunResult.want_price`，同一个价也用于成交判定）。本函数只做它做不到
+        的那一半：**把交易所上的单改成那个价**。
+
+        ★★ 为什么比的是「交易所上的实际价」，而不是库里的 `order_price`：
+
+          库里的 `order_price` 是**计划价**，抬价后不会自动更新（也不许更新，
+          它是止损/止盈的几何基准）。拿它比，每根 K 都会判出「变了」→
+          每 15 分钟撤挂一次的无谓抖动。拿交易所实际价比是**天然幂等**的：
+          只有在真的该抬的时候才动手。
+
+        ★★ 三条不变量（用户两次明确裁决的口径，改错就废掉风控）：
+
+          1. 抬价**只改挂单价**。`stop_price` / `target_price` / 手数一个字节
+             都不动 —— 本函数只改 `Action.price`，其余字段原样透传。
+          2. **撤旧必须成功才挂新**。撤单没成还去挂新单 = 同一笔仓两张单
+             （两张都会成交 → 双开）。撤单失败就记风险事件并返回。
+          3. 幂等。两个动作都走 `_apply_pending_action()` →
+             `put_action(thesis_id, kind, bar_ts)`：同一根 K 里
+             `cancel` 与 `place_order` 是两条不同 kind（都能发），
+             而同一种发两次会被挡住（重启重算不会撤挂两遍）。
+
+        ★ 为什么这条路径不新增 action kind：撤单和挂单是既有的两条路
+          （`_pending_cancel` / `_pending_place`），它们已经把 client_id 口径、
+          幂等键、风控闸门、失败留痕全都做对了。新写一条「改价」的旁路，
+          等于把这四件事各写第二份 —— 那正是本项目反复出事的形状。
+
+        Args:
+            tid: thesis_id。
+            thesis_obj: `pending_thesis_store.thesis_of()` 重建出来的 Thesis。
+            want_price: 这一根该挂的价（`RunResult.want_price`）。
+            bar_ts: 本轮 5m 的开盘时刻（幂等键的一部分）。
+            cache: 见 `_pending_chase_working_order`。
+
+        Returns:
+            True = 真的做了「撤旧 + 挂新」；False = 没动单子
+            （没启用抬价 / 已对齐 / 查不到那张单 / 撤单没成 / 挂单没成）。
+        """
+        from . import thesis as _T
+
+        want = float(want_price or 0.0)
+        if not (want > 0):
+            return False
+        # ★ 抬价没启用 → 一个请求都不发（老行 / 其它形态行为逐字不变）。
+        #   判据与 `_chase_price()` 的前置条件同源：**它不抬价的情况，
+        #   这里也不许动单子**，否则这条新路会顺手替别的形态重挂。
+        if not (float(getattr(thesis_obj, "chase_step_pts", 0.0) or 0.0) > 0
+                and float(getattr(thesis_obj, "chase_base_price",
+                                 0.0) or 0.0) > 0):
+            return False
+
+        # ★ 幂等前置闸：同一根 K 上已经登记过 cancel 动作 = 这条已经处理过
+        #   （进程重启后同一根会被重算一次）。此时直接返回，**不要太早说话** ——
+        #   不然后面 `_apply_pending_action` 的「动作不新鲜」会被我们写成
+        #   `pending_chase_cancel_failed`，留下一条与事实相反的风险记录。
+        _hist = getattr(self.pending, "actions", None)
+        if callable(_hist):
+            try:
+                _rows = _hist(tid) or ()
+            except Exception:                        # noqa: BLE001
+                _rows = ()
+            for _a in _rows:
+                try:
+                    if (str(_a.get("kind") or "") == "cancel"
+                            and int(_a.get("bar_ts") or 0) == int(bar_ts)):
+                        return False
+                except Exception:                    # noqa: BLE001
+                    continue
+
+        cid = pending_client_id(tid)
+        order = await self._pending_chase_working_order(cid, cache)
+        if order is None:
+            # 查不到 = 已成交 / 已撤 / 查询失败 → **什么都不做**。
+            # 成交要落账、幽灵成交要自愈，两件事都有各自的既有路径，
+            # 这里插一脚只会变成「同一事实两个处置」。
+            return False
+        actual = float(getattr(order, "price", 0.0) or 0.0)
+        if not (actual > 0):
+            actual = float(getattr(order, "stop_price", 0.0) or 0.0)
+        if not (actual > 0):
+            return False                  # 拿不到实际价 → 不猜，不动单子
+
+        # ★ 价格量化口径只有执行器知道（tick + price_precision），所以问它 ——
+        #   与地板单 / 止盈单那两处**同一个口径**（见它们的「价格量化」注释）。
+        want_q = want
+        _rp = getattr(self.ex, "round_price", None)
+        if _rp is not None:
+            try:
+                want_q = float(await _rp(want))
+            except Exception:                        # noqa: BLE001
+                want_q = want
+
+        # ① 已经挂在「这一根该挂的价」上 → 不撤不挂。**幂等靠这一行。**
+        if abs(float(actual) - float(want_q)) <= _CHASE_PRICE_TOL:
+            return False
+
+        # ② 先撤旧单（复用既有 cancel 路径 + 既有幂等键）
+        _cancel = _T.Action(kind="cancel", thesis_id=tid,
+                            reason="thesis_chase", state_after=_T.ARMED)
+        if not await self._apply_pending_action(_cancel, thesis_obj, int(bar_ts)):
+            # ★★ 撤单没成 = **绝不许挂新单**（否则同一笔仓两张单 = 双开）。
+            #   旧单还在原价挂着，下一根重算出同一个结论再试一次；
+            #   这里只留痕，不猜原因、也不去「补挂一张」。
+            logger.error(
+                "[挂单] %s 抬价想挂 %.2f，但撤旧单（原价 %.2f）没成功"
+                " → 本根不挂新单（避免同一笔仓两张单）", tid, want_q, actual)
+            try:
+                self.db.log_risk(
+                    "pending_chase_cancel_failed",
+                    "%s: 抬价到 %.2f，撤旧单（%.2f）失败 → 不挂新单"
+                    % (tid, want_q, actual))
+            except Exception:                        # noqa: BLE001
+                pass
+            return False
+
+        # ③ 撤掉之后才按新价挂 —— 除了 price，其余字段与首次挂单逐字相同：
+        #    side / order_type / stop_price / target_price 都不动。
+        #
+        # ★★ 手数必须**从那张真正挂着的单上抄下来**（剩下的、还能成交的那部分），
+        #   而不是让仓位闸按新价现算。现算会把「抬价」变成「顺手改仓」：
+        #   挂单价往成交方向让 70 点之后，止损距离与保证金上限都变了，
+        #   实测 100U 本金下 0.008 → 0.007 张（12%）。
+        #   ★ 减掉已成交部分是必须的：部分成交的单还剩多少，交易所说了算。
+        _kept_qty = 0.0
+        try:
+            _kept_qty = float(getattr(order, "qty", 0.0) or 0.0)
+            _filled = float(getattr(order, "executed_qty", 0.0) or 0.0)
+            if _kept_qty > 0 and _filled > 0:
+                _kept_qty = max(0.0, _kept_qty - _filled)
+        except (TypeError, ValueError):
+            _kept_qty = 0.0
+        _place = _T.Action(
+            kind="place_order", thesis_id=tid, reason="thesis_chase",
+            price=float(want_q),
+            side=str(getattr(thesis_obj, "side", "") or ""),
+            order_type=str(getattr(thesis_obj, "order_type", "") or ""),
+            state_after=_T.ARMED,
+            qty=_kept_qty)
+        if not await self._apply_pending_action(_place, thesis_obj, int(bar_ts)):
+            logger.error(
+                "[挂单] %s 抬价：旧单已撤，但按 %.2f 挂新单没成功 → "
+                "本仓位此刻在交易所上没有进场单（下一根重试）",
+                tid, want_q)
+            try:
+                self.db.log_risk(
+                    "pending_chase_place_failed",
+                    "%s: 旧单已撤，按 %.2f 挂新单失败（本根无进场挂单）"
+                    % (tid, want_q))
+            except Exception:                        # noqa: BLE001
+                pass
+            return False
+
+        logger.warning(
+            "[挂单] %s 抬价：挂单价 %.2f → %.2f（止损 %.2f / 止盈 %.2f 不动）",
+            tid, actual, want_q,
+            float(getattr(thesis_obj, "stop_price", 0.0) or 0.0),
+            float(getattr(thesis_obj, "target_price", 0.0) or 0.0))
+        try:
+            self.db.log_risk(
+                "pending_chase_repriced",
+                "%s: 挂单价 %.2f → %.2f（%s）"
+                % (tid, actual, want_q, "抬价"))
+        except Exception:                            # noqa: BLE001
+            pass
+        return True
 
     async def _book_pending_exit(self, tid: str, pos: dict, qty: float,
                                  exit_price: float, fill_fee: float,

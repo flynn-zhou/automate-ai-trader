@@ -146,7 +146,15 @@ CREATE TABLE IF NOT EXISTS pending_theses (
     -- 记账
     ambiguous       INTEGER NOT NULL DEFAULT 0,
     note            TEXT NOT NULL DEFAULT '',
-    updated_ts      INTEGER NOT NULL DEFAULT 0
+    updated_ts      INTEGER NOT NULL DEFAULT 0,
+    -- ★★ 2026-12-08（T189 三引线抬价）：追价参数。
+    --   0 = 这条 thesis 不追价（老行、非 5m 路径、以及非三引线形态都写 0）。
+    --   chase_base_price 是抬价的基准（= 两引线极值 + 10），
+    --   chase_step_pts 每 chase_every_bars 根加一次，加到 chase_max_pts 封顶。
+    chase_step_pts   REAL NOT NULL DEFAULT 0,
+    chase_max_pts    REAL NOT NULL DEFAULT 0,
+    chase_base_price REAL NOT NULL DEFAULT 0,
+    chase_every_bars INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS pending_thesis_actions (
@@ -167,7 +175,14 @@ CREATE INDEX IF NOT EXISTS idx_pta_thesis ON pending_thesis_actions(thesis_id);
 #: 落库时跟着 thesis 一起存的字段名（顺序即建表顺序）
 FIELDS = ("kind", "direction", "family", "order_price", "stop_price",
           "target_price", "order_type", "horizon_bars", "stale_distance",
-          "surprise_pts", "bar_ts")
+          "surprise_pts", "bar_ts",
+          # ★★ 2026-12-08（T189 三引线抬价）：追价四字段必须落库。
+          #   引擎每根 K 都用 `thesis_of(row)` 逐字段重建 Thesis，
+          #   少了这几列就退回默认 0 —— 抬价在实盘**静默失效**：
+          #   不报错、不告警，只是永远按原价挂着。
+          #   这就是「功能实现了但没接线」的典型形态。
+          "chase_step_pts", "chase_max_pts", "chase_base_price",
+          "chase_every_bars")
 
 
 def is_priced_row(row) -> bool:
@@ -271,6 +286,26 @@ class PendingThesisStore:
         #     只能由状态机亲眼看到成交时写出；从 `filled_ts` 或
         #     `pos.entry_ts` 反推都是**猜测**（那正是这次要替掉的坏口径）。
         #     老行保持 0，由引擎的推断兜底 —— 与补列之前的行为一致。
+        # ★★ 2026-12-08（T189）：追价四字段。与下面几条同款 ——
+        #   SCHEMA 只对新库有效，生产库那张表早就存在，必须显式 ALTER；
+        #   而 `upsert_thesis` 的 SQL 一旦引用这四列就会「表里没这列」抛错，
+        #   那个抛错发生在下单路径上，会变成每轮一条 ERROR。
+        for _col, _ddl in (
+                ("chase_step_pts",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "chase_step_pts REAL NOT NULL DEFAULT 0"),
+                ("chase_max_pts",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "chase_max_pts REAL NOT NULL DEFAULT 0"),
+                ("chase_base_price",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "chase_base_price REAL NOT NULL DEFAULT 0"),
+                ("chase_every_bars",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "chase_every_bars INTEGER NOT NULL DEFAULT 1")):
+            if _col not in have:
+                self._conn.execute(_ddl)
+                self._conn.commit()
         if "fill_bar_ts" not in have:
             self._conn.execute(
                 "ALTER TABLE pending_theses"
@@ -666,6 +701,12 @@ def row_of(thesis, *, state: str, next_index: int,
         "stale_distance": float(thesis.stale_distance),
         "surprise_pts": float(getattr(thesis, "surprise_pts", 0.0) or 0.0),
         "bar_ts": int(bar_ts or 0),
+        # ★★ 2026-12-08（T189）：追价四字段原样落库，
+        #   口径与 thesis 上的属性一一对应，不做任何换算。
+        "chase_step_pts": float(getattr(thesis, "chase_step_pts", 0.0) or 0.0),
+        "chase_max_pts": float(getattr(thesis, "chase_max_pts", 0.0) or 0.0),
+        "chase_base_price": float(getattr(thesis, "chase_base_price", 0.0) or 0.0),
+        "chase_every_bars": int(getattr(thesis, "chase_every_bars", 1) or 1),
         "state": state, "next_index": int(next_index),
         "next_bar_ts": int(next_bar_ts or 0),
         "armed_at_bar": armed_at_bar, "armed_at_sub_ts": armed_at_sub_ts,
@@ -691,6 +732,11 @@ def thesis_of(row: Dict[str, Any]):
         horizon_bars=int(row["horizon_bars"]),
         stale_distance=float(row["stale_distance"]),
         surprise_pts=float(row.get("surprise_pts") or 0.0),
+        # ★★ 2026-12-08（T189）：原样重建。少接一个，抬价就退化成不抬价。
+        chase_step_pts=float(row.get("chase_step_pts") or 0.0),
+        chase_max_pts=float(row.get("chase_max_pts") or 0.0),
+        chase_base_price=float(row.get("chase_base_price") or 0.0),
+        chase_every_bars=int(row.get("chase_every_bars") or 1),
         family=row["family"])
 
 

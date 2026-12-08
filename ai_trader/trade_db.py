@@ -231,7 +231,26 @@ CREATE TABLE IF NOT EXISTS trades (
     --   （一个 thesis 只允许有一笔真实持仓），趋势策略用入场单的 order_id。
     --
     --   空串 = 老数据/未接线，不参与唯一约束（否则一次迁移就会撞死）。
-    fill_key     TEXT DEFAULT ''
+    fill_key     TEXT DEFAULT '',
+    -- ★★★ 2026-12-08（-2022 根因）：这一行账对应**哪一条 pending thesis**。
+    --
+    --   为什么必须落库，而不能只活在内存里：
+    --     引擎的 `_pending_book_fill` 有守卫「这条 thesis 已经记进系统仓了吗」
+    --     （`_thesis_in_pos`），判据是 `pos["thesis_id"] == tid`。
+    --     但 `self.pos` 每 5 分钟会被 `_reconcile_positions` 用 `_pos_from_row`
+    --     从这行账重建一次，而重建时不带 thesis_id —— 守卫于是**永远 False**。
+    --     结果：每 5 分钟把同一笔成交重新落账一次，`_push_lot` 每次追加一整腿，
+    --     `pos["qty"]` 从 0.02 一路涨到 0.18、0.26……
+    --     而交易所真实持仓一直是 0.02。本地手数与真实持仓脱钩之后，
+    --     止盈单/地板单的「已对齐」判据永远不成立 → 每 3 秒撤旧挂新 →
+    --     撞减仓额度 → -2022 一天 532 次。
+    --
+    --   生产实录（2026-12-08）：17:40 本地 0.18 / 真实 0.02；17:50 本地 0.26 /
+    --   真实 0.02；35 分钟内止盈单被撤挂 122 次，撤单原因全是同一个
+    --   「止盈价/手数变化 46960.5→46960.5 / 0.020000→0.260000」（价格没变，只有手数在涨）。
+    --
+    --   空串 = 非挂单策略开的仓（趋势/剥头皮）或老数据，不猜。
+    thesis_id   TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_trade_entry ON trades(entry_ts);
 
@@ -676,6 +695,11 @@ class TradeDB:
     #   1 = 真实成交价；0 = 价未知（按入场价占位，盈亏不可信）。
     ("trades", "exit_price_known",
      "ALTER TABLE trades ADD COLUMN exit_price_known INTEGER DEFAULT 0"),
+    # ★ 2026-12-08：挂单策略的 thesis 归属。老库必须迁移 ——
+    #   CREATE TABLE IF NOT EXISTS 不会给已存在的表加列（本文件 238 行那个坑），
+    #   不迁移的话 `_pos_from_row` 读不到这一列，守卫照样失效。
+    ("trades", "thesis_id",
+     "ALTER TABLE trades ADD COLUMN thesis_id TEXT DEFAULT ''"),
 
         ("equity", "paper", "ALTER TABLE equity ADD COLUMN paper INTEGER DEFAULT 1"),
         # 第 127 轮。guard_state 是第 123 轮才建的表，线上那个库现在是【老表】，
@@ -1002,8 +1026,8 @@ class TradeDB:
                             #   而 A4 的统计过滤正是靠这一列 —— 不修这里，
                             #   所有新交易都会被判成占位行，胜率会变成 0 笔。
                             #   判据与 `_unpriced` 同源：有 exit_ts 且 exit_price>0 才算已知价。
-                            "exit_price_known)"
-                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "exit_price_known,thesis_id)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (d["symbol"], d["side"], d["qty"], d["entry_ts"],
                              d["entry_price"], d.get("exit_ts"), d.get("exit_price"),
                              d.get("stop_price"), d.get("target_price"),
@@ -1013,7 +1037,10 @@ class TradeDB:
                              d.get("max_hold_bars"), int(d.get("paper", 1)),
                              d.get("strategy", ""), d.get("origin", ""), _fk,
                              1 if (d.get("exit_ts") and float(d.get("exit_price") or 0) > 0)
-                             else 0))
+                             else 0,
+                             # ★ 2026-12-08：thesis 归属必须落库，否则 pos 每 5 分钟重建一次就丢，
+                             #   守卫（_thesis_in_pos）永久失效 → 同一笔成交被反复落账。
+                             str(d.get("thesis_id") or "")))
                         if _fk and int(cur.rowcount or 0) == 0:
                             # 拦下一次重复记账。写进 risk 表是为了**可审计**：
                             # 这是"真实成交被记了两遍"的原始证据，比日志活得更久。

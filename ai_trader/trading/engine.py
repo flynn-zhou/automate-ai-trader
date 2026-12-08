@@ -790,6 +790,30 @@ async def _clamp_qty_to_real_pos(ex, log_risk, qty: float, what: str,
                 % (what, float(qty), real))
         except Exception:                                   # noqa: BLE001
             pass
+        # ★★★ 2026-12-08（修复 4 · 不变量）：超过一个步长的偏差不是钳位，
+        #   是本地账坏了。以前它和「取整差一点」共用同一条 WARNING ——
+        #   生产一天刷几千行，把真正的异常彻底淹没。
+        #
+        #   实测：每 3 秒一条「本地手数 0.26 > 真实 0.02」，连刷 122 轮
+        #   没人发现。0.26 是真实持仓的 13 倍，任何取整都解释不了。
+        #
+        #   ★ 刻意不拒绝挂单：这里同时服务于地板单（止损保护）。拒绝挂
+        #     地板单 = 仓位在交易所上没有任何止损，比数量偏大危险得多。
+        #     正确做法是按真实持仓挂上保护 + 用 CRITICAL 让人去看账。
+        _dev = abs(float(qty) - real)
+        _tol = float(step) if step > 0 else max(real * 0.01, 1e-9)
+        if _dev > _tol + 1e-12:
+            logger.critical(
+                "[%s] 不变量被打破：本地手数 %.6f 与交易所真实持仓 %.6f "
+                "相差 %.6f（超过一个步长 %.6f）—— 本地账错了，不是需要钳位",
+                what, float(qty), real, _dev, _tol)
+            try:
+                log_risk(
+                    "pos_qty_diverged",
+                    "%s: 本地 %.6f vs 真实 %.6f 差 %.6f（超一个步长，疑似重复落账）"
+                    % (what, float(qty), real, _dev))
+            except Exception:                               # noqa: BLE001
+                pass
         return float(clamped)
     return float(qty)
 
@@ -2200,6 +2224,15 @@ class DecisionEngine:
                       #   不带的话同一毫秒的两行会被写成同一行（BOOK-1 的
                       #   那个 bug），重启后剩下那行还是 open → 又接管一次。
                       "id": open_trade.get("id")}],
+            # ★★★ 2026-12-08（修复 1b）：把 thesis 归属从账里带出来。
+            #
+            #   这是整条因果链的断点：落账时把 thesis_id 写进了 pos，但 pos
+            #   每 5 分钟被这里重建一次，重建的字典里没有这个字段 →
+            #   _thesis_in_pos() 判「没记过」→ 同一笔成交被重新落账 →
+            #   _push_lot 追加一整腿 → pos qty 膨胀（0.02→0.18→0.26）。
+            #   而 DB 里那一行始终正确（fill_key 唯一索引挡住了重复 INSERT），
+            #   所以是「库对、内存错」。
+            "thesis_id": str(open_trade.get("thesis_id") or ""),
         }
 
     # ------------------------------------------------------------------
@@ -8681,6 +8714,9 @@ class DecisionEngine:
                 #   两次的 entry_ts 差 10 分钟（重挂单时刻）—— 所以按时间戳
                 #   去重根本拦不住，只有 thesis 身份拦得住。
                 "fill_key": ("P|%s" % th.thesis_id)[:120],
+                # ★ 2026-12-08（修复 1c）：thesis 归属必须落库。只记在内存里
+                #   没用 —— pos 每 5 分钟从这行账重建一次，归属就丢了。
+                "thesis_id": str(th.thesis_id),
                 "max_hold_bars": self.tcfg.max_hold_bars})
         except Exception as e:
             logger.error("[挂单] %s 成交落账失败：%s", th.thesis_id, e, exc_info=True)
@@ -8695,9 +8731,33 @@ class DecisionEngine:
         #   用户 2026-11-24：「假如已存在的单子是系统单子，属于加仓行为，
         #   当然要执行」—— 执行，而且必须记成系统仓，不是覆盖整笔仓。
         if self.pos and norm_side(self.pos.get("side")) == side:
-            # ★ BOOK-1：同向加仓 = 追加一个 lot（不同价的两次成交不能被压成均价，
-            #   否则 R 倍数和单腿盈亏都失真）。
-            self._push_lot(self.pos, book_qty, entry, now_ms, fee=open_fee)
+            # ★★ 2026-12-08（修复 2）：这里必须记增量，不能记全量。
+            #
+            #   book_qty 是这条 thesis 的【累计】成交量（来自
+            #   pending_own_filled_qty），不是「这次新成交多少」。以前无条件
+            #   _push_lot(self.pos, book_qty, ...)：只要这个函数被再次调用
+            #   （守卫失效时每 5 分钟一次），就再追加一整腿。
+            #   生产实录：pos qty 0.02 → 0.18 → 0.26，真实持仓一直 0.02。
+            #
+            #   按 thesis 记「已经落账多少」，每次只补差额。重复调用差额为 0 →
+            #   什么都不加。这是守卫之外的第二道保险。
+            _led = self.pos.get("thesis_qty")
+            if not isinstance(_led, dict):
+                _led = {}
+                self.pos["thesis_qty"] = _led
+            _tid_k = str(th.thesis_id)
+            _prev = float(_led.get(_tid_k) or 0.0)
+            _add = float(book_qty) - _prev
+            _led[_tid_k] = float(book_qty)
+            if _add > 1e-12:
+                _add_fee = (float(open_fee) * (_add / float(book_qty))
+                            if float(book_qty) > 0 else 0.0)
+                # ★ BOOK-1：同向加仓 = 追加一个 lot（不同价的两次成交不能被
+                #   压成均价，否则 R 倍数和单腿盈亏都失真）。
+                self._push_lot(self.pos, _add, entry, now_ms, fee=_add_fee)
+            else:
+                logger.info("[挂单] %s 这笔成交已经记过（累计 %.6f），本次不再追加",
+                            th.thesis_id, float(book_qty))
             _nq = float(self.pos.get("qty") or 0.0)
             # 止损/止盈取**更近的那一条**（更保守的一侧）：
             # 加仓后暴露变大，保护必须跟着收紧的方向走，不能放宽。
@@ -8750,6 +8810,9 @@ class DecisionEngine:
                         "origin": ORIGIN_SYSTEM,
                         # ★ OWN-1：归属标记（见加仓那一段的注释）
                         "thesis_id": str(th.thesis_id),
+                        # ★ 2026-12-08（修复 2）：按 thesis 记「已落账多少」。
+                        #   两条分支建出来的 pos 必须字段一致。
+                        "thesis_qty": {str(th.thesis_id): float(book_qty)},
                         # ★ BOOK-1：这一腿就是一个 lot
                         "lots": [{"qty": abs(book_qty), "entry": float(entry),
                                   "ts": now_ms, "fee": abs(float(open_fee or 0.0))}],
@@ -11902,6 +11965,17 @@ class DecisionEngine:
         _sweep = getattr(self, "_cancel_foreign_system_stops", None)
         if _sweep is not None:
             await _sweep(cid)
+        # ★★★ 2026-12-08（修复 3 · 地板单）：钳位必须在对齐比较之前 ——
+        #   与止盈单同一个 bug。存的是钳位后的量、比的是钳位前的量，
+        #   两者永不相等，于是每 3 秒撤旧挂新。
+        #   生产实录：17:40~17:56 每 3 秒一条
+        #   「[地板单] 本地手数 0.180000 > 交易所真实持仓 0.020000」。
+        qty = await _clamp_qty_to_real_pos(
+            self.ex, self.db.log_risk, qty, "地板单", step)
+        if qty <= 0:
+            await self._cancel_system_stop_order("按真实持仓钳位后手数不足")
+            return
+
         state = self._system_stop_state()
         if (state.get("oid") and abs(float(state.get("px") or 0.0) - stop_q) < 1e-9
                 and abs(float(state.get("qty") or 0.0) - qty) < 1e-12):
@@ -11939,14 +12013,6 @@ class DecisionEngine:
                     return
                 if st2.get("oid"):
                     await self._cancel_system_stop_order("重启后参数已变")
-
-        # ★★ T163：algo 条件单**不会被交易所裁剪**（实测 AI-SLP 挂着 0.052
-        #   而真实持仓 0.026），所以必须自己先按真实持仓钳住。
-        qty = await _clamp_qty_to_real_pos(
-            self.ex, self.db.log_risk, qty, "地板单", step)
-        if qty <= 0:
-            await self._cancel_system_stop_order("按真实持仓钳位后手数不足")
-            return
 
         try:
             order, err = await place_fn(
@@ -12592,6 +12658,43 @@ class DecisionEngine:
             except Exception:                 # noqa: BLE001
                 target_q = target
 
+        # ★★★ 2026-12-08（修复 3 · B1）：钳位与额度校核必须在对齐比较之前。
+        #
+        #   改之前：算 qty（本地 pos.qty）→ 比对齐 → 撤单 → 钳位 → 挂。
+        #   存进去的是钳位后的量，用来比的是钳位前的量 —— 永远不等，
+        #   于是每个 tick 都判「手数变化」并撤旧挂新。
+        #
+        #   生产实录（2026-12-08）：35 分钟内止盈单被撤挂 122 次，撤单原因
+        #   全是同一个「止盈价/手数变化 46960.5000→46960.5000 /
+        #   0.020000→0.260000」—— 价格一个 tick 都没动，只有手数在涨。
+        #
+        #   顺序改成：钳位 → 额度校核 → 对齐比较 → 撤单 → 挂单。
+        #   这样「用来比的值」就是「要挂的值」，对齐判据才可能成立。
+
+        qty = await _clamp_qty_to_real_pos(
+            self.ex, self.db.log_risk, qty, "止盈单", step)
+        if qty <= 0:
+            await self._cancel_system_target_order("按真实持仓钳位后手数不足")
+            return
+
+        _room = await _reduce_only_room(
+            self.ex, self.db.log_risk, "止盈单",
+            exclude_oids=(str(st.get("oid") or ""),))
+        if _room is not None:
+            if _room <= 0:
+                self._stop_fail_once(
+                    "pending_target_no_headroom",
+                    "止盈单被同仓位的其他 reduceOnly 单占满额度（真实持仓 %.6f）"
+                    % (float(qty),))
+                logger.warning(
+                    "[止盈单] 本仓位减仓额度已满 → 暂不挂止盈单（不是失败，不重试）")
+                return
+            if qty > _room:
+                logger.warning(
+                    "[止盈单] 本仓位剩余额度 %.6f < 想挂 %.6f → 按剩余额度挂",
+                    _room, float(qty))
+                qty = _room
+
         # ★ 已对齐 = 记录里的价/量与**这次要挂的**一致。
         #   只比价和量，**不比 cid**：cid 每次挂新都不同（见下），
         #   拿 cid 参与相等判断会让"已对齐"永远不成立 —— 那是空转的另一半原因。
@@ -12620,42 +12723,6 @@ class DecisionEngine:
         self._target_seq = int(getattr(self, "_target_seq", 0) or 0) + 1
         if int(self._target_seq) > 1:
             cid = "%s-%d" % (base_cid, int(self._target_seq))
-        # ★★ T163：与地板单同理 —— 下单前按**交易所真实持仓**钳住数量。
-        #   止盈单（普通 LIMIT）交易所确实会裁剪，但依赖对方兜底意味着
-        #   "本地记录的量"与"交易所上的量"长期不一致，而这个不一致正是
-        #   12-05 那次事故的根。自己先 min()，账和交易所才对得上。
-        qty = await _clamp_qty_to_real_pos(
-            self.ex, self.db.log_risk, qty, "止盈单", step)
-        if qty <= 0:
-            await self._cancel_system_target_order("按真实持仓钳位后手数不足")
-            return
-
-        # ★★ 12-08：按【仓位】校核减仓额度，不只看单张。
-        #   上面的 _clamp_qty_to_real_pos 保证「这张单不超过真实持仓」；
-        #   这里再保证「加上已经挂着的 reduceOnly 单，合计不超过真实持仓」。
-        #   少了这一步，同仓位挂两张满额保护单时，第三张必然被 -2022 拒，
-        #   而 -2022 的根因（额度已满）被判成「仓位还在」，于是无限重试：
-        #   12-08 实测一天 242 次。
-        _room = await _reduce_only_room(
-self.ex, self.db.log_risk, "止盈单",
-exclude_oids=(str(st.get("oid") or ""),))
-        if _room is not None:
-            if _room <= 0:
-                # 额度已被别的 reduceOnly 单占满。再挂必然 -2022，且重试
-                # 永远不会成功 —— 明确收口，别每 3 秒烧一次请求。
-                self._stop_fail_once(
-                    "pending_target_no_headroom",
-                    "止盈单被同仓位的其他 reduceOnly 单占满额度（真实持仓 %.6f）"
-                    % (float(qty),))
-                logger.warning(
-                    "[止盈单] 本仓位减仓额度已满 → 暂不挂止盈单（不是失败，不重试）")
-                return
-            if qty > _room:
-                logger.warning(
-                    "[止盈单] 本仓位剩余额度 %.6f < 想挂 %.6f → 按剩余额度挂",
-                    _room, float(qty))
-                qty = _room
-
         try:
             order, err = await place_fn(
                 close_side, qty, order_type="LIMIT", price=target_q,

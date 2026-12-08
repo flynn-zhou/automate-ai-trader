@@ -124,17 +124,46 @@
     return String(n);
   }
 
-  /** 从一轮扫描统计里，挑出这条通道的拒绝原因（取计数最大的那个）。
+  /** 不是拒绝原因的那些统计键（**唯一一份**判据）。
    *
    *  ★★ 2026-12-04（CAL-1）：这里原来只按「包含通道名」筛，于是 `ok`
    *    （形态命中）也会参选，而它是**最大**的那个 —— 塔上就变成
    *    「卡在 命中 721 次」，读起来像在干活，实际一条都没落库。
-   *    「命中」不是拒绝原因，必须排除。
    *
-   *  ★ 同时排除 `本轮:` 前缀：那些是本轮流水（候选/落库/重复），
-   *    混进排名会把真正的闸挤下去。
+   *  ★★ 2026-12-09（策略塔上真的出现了这行错文案）。`break_support` 的
+   *    统计键是「<kind>:扫描总数 / <kind>:候选 / <kind>:合计扫描总数 /
+   *    <kind>:合计候选」—— 其中**没有一个是拒绝原因**，全是计数。
+   *    可旧规则只排除了 ok / 命中，于是这两格显示成
+   *        全历史卡在 合计扫描总数
+   *        全历史卡在 扫描总数
+   *    读起来像「被扫描总数这道闸卡住了」，而那是句废话。
+   *
+   *  ★ 为什么只有这一处判据：第一版同时写了「精确表」和「后缀正则」，
+   *    两者互相兜底 —— 变异验证时删掉任何一边行为都不变，于是**测不出**
+   *    回归（两条变异都漏报）。判据必须唯一，否则它就是不可测的。
+   *    现在：前缀类（ok/命中/本轮）用表，计数类用后缀，各管各的、不重叠。
    */
   var NOT_A_REASON = { ok: 1, "命中": 1 };
+
+  /** 计数类后缀：`扫描总数` / `候选` 结尾的键都不是闸门。
+   *
+   *  用后缀而不是写死通道名 —— 以后任何通道加 `<kind>:扫描总数`
+   *  都能自动排除，不需要回来维护白名单。`合计扫描总数` 也以
+   *  `扫描总数` 结尾，所以同一规则就覆盖了。
+   */
+  var COUNTER_SUFFIX = /(扫描总数|候选)$/;
+
+  /** 这个统计键是不是「不是拒绝原因」的那一类？
+   *
+   *  `本轮:` 前缀的流水（候选/落库/重复也不参选 —— 它们会
+   *  把真正的闸挤下去）。
+   */
+  function isCounterKey(key) {
+    var tail = String(key).split(":").pop();
+    if (String(key).indexOf("本轮:") === 0) return true;
+    if (NOT_A_REASON[tail]) return true;
+    return COUNTER_SUFFIX.test(tail);
+  }
 
   function scanReason(round, ch) {
     if (!round || !round.stats) return null;
@@ -142,8 +171,7 @@
     Object.keys(round.stats).forEach(function (k) {
       if (String(k).indexOf(ch.scan) < 0) return;
       if (String(k).indexOf("本轮:") === 0) return;
-      var tail = String(k).split(":").pop();
-      if (NOT_A_REASON[tail]) return;
+      if (isCounterKey(k)) return;
       var n = num(round.stats[k]);
       if (n > bestN) { bestN = n; best = k; }
     });

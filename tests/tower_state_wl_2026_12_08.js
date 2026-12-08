@@ -55,12 +55,22 @@ function extractFn(src, name) {
 const src = fs.readFileSync(SRC, "utf8");
 const box = {};
 vm.createContext(box);
-for (const name of ["stateLineText", "whyHint"]) {
+// `isCounterKey` 依赖两个模块级常量（NOT_A_REASON 表 + COUNTER_SUFFIX
+// 正则），必须一起求值 —— 少求一个就是 ReferenceError。
+for (const pat of [/var NOT_A_REASON = \{[^}]*\};/,
+                   /var COUNTER_SUFFIX = \/[^;]*;/]) {
+  const hit = src.match(pat);
+  if (!hit) throw new Error("抠不到模块级常量：" + pat);
+  vm.runInContext(hit[0], box, { filename: "account_flow.js:const" });
+}
+for (const name of ["stateLineText", "whyHint", "isCounterKey"]) {
   vm.runInContext(extractFn(src, name), box, { filename: "account_flow.js:" + name });
 }
 const stateLineText = box.stateLineText;
 const whyHint = box.whyHint;
-if (typeof stateLineText !== "function" || typeof whyHint !== "function") {
+const isCounterKey = box.isCounterKey;
+if (typeof stateLineText !== "function" || typeof whyHint !== "function"
+    || typeof isCounterKey !== "function") {
   throw new Error("纯函数没有暴露出来");
 }
 
@@ -113,6 +123,40 @@ check(whyHint(null) === "", "没有原因时不给说明（不编空话）");
 const idleTxt = stateLineText(0, 0, true, { label: "非内包", n: 1083 });
 check(idleTxt === "全历史卡在 非内包", "空转时的主文案保持原样", idleTxt);
 
+
+console.log("");
+console.log("【3 · 计数键不许被当成拒绝原因】");
+
+/* ★★ 2026-12-09 生产实测：策略塔上真的出现了这两行
+ *      「全历史卡在 合计扫描总数」
+ *      「全历史卡在 扫描总数」
+ *   break_support 的统计键全是计数（扫描总数/候选），一个都不是闸门。
+ *   而旧规则只排除了 ok / 命中 —— 于是最大的那个计数被当成拒绝原因。 */
+check(isCounterKey("跌破左侧支撑回撤挂单:扫描总数") === true,
+      "★ 扫描总数 是计数，不许当拒绝原因");
+check(isCounterKey("跌破左侧支撑回撤挂单:合计扫描总数") === true,
+      "★ 合计扫描总数 是计数，不许当拒绝原因");
+check(isCounterKey("跌破左侧支撑回撤挂单:候选") === true,
+      "候选 是计数，不许当拒绝原因");
+check(isCounterKey("跌破左侧支撑回撤挂单:合计候选") === true,
+      "合计候选 是计数，不许当拒绝原因");
+check(isCounterKey("下跌三引线:ok") === true, "ok 仍然排除（CAL-1 的老账）");
+check(isCounterKey("下跌三引线:命中") === true, "命中 仍然排除");
+/* 本轮流水的「落库」尾段不在计数后缀里，也不在表里 ——
+ * 而它是**每轮都写**的小计数。不排除它，真正的主导闸就会被
+ * 一堆「落库 1」挤下去（CAL-1 就是这类误读）。 */
+check(isCounterKey("本轮:下跌三引线:落库") === true,
+      "★ 本轮: 前缀的流水一律不参选");
+check(isCounterKey("本轮:下跌三引线:候选") === true,
+      "本轮: 前缀即使尾段像计数也不参选");
+
+/* 真的拒绝原因一个都不能被误排除 —— 否则通道永远显示「空转」。 */
+const realReasons = ["not_inside_bar", "wick_too_short", "outside_window",
+                     "no_tag", "trend_wrong_side", "ref_too_far"];
+realReasons.forEach(function (r) {
+  check(isCounterKey("下跌三引线:" + r) === false,
+        "拒绝原因 " + r + " 必须仍参选");
+});
 console.log("");
 console.log("-".repeat(64));
 if (failures === 0) {

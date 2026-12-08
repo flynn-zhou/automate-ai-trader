@@ -794,6 +794,109 @@ async def _clamp_qty_to_real_pos(ex, log_risk, qty: float, what: str,
     return float(qty)
 
 
+def _order_field(o, *names):
+    """从交易所返回的单子里取一个字段，兼容 dict 与对象两种形状。
+
+    为什么要有这个：本仓库的 ex 层在 live/paper/测试替身三种实现下，
+    返回的可能是 dataclass 也可能是 dict。取字段时混用 getattr 与 .get
+    会静默得到默认值 0（而不是报错），正是失败被吞掉那一类隐患。
+    """
+    for n in names:
+        if isinstance(o, dict):
+            v = o.get(n)
+            if v is not None:
+                return v
+        else:
+            v = getattr(o, n, None)
+            if v is not None:
+                return v
+    return None
+
+
+async def _reduce_only_room(ex, log_risk, what: str, exclude_oids=()):
+    """本仓位还剩多少「减仓额度」可以挂 reduceOnly 单。
+
+    ## 为什么需要它（2026-12-08，一天 242 次 -2022）
+
+      _clamp_qty_to_real_pos 是【按单】钳位：它只保证「这一张单不许超过真实持仓」。
+      而真实的缺陷是【按仓】的：一个 0.02 的空仓，同时挂着
+        地板单 AI-SLP-1796721858766  BUY 0.02 reduceOnly STOP_MARKET
+        地板单 AI-SLP-1796721859189  BUY 0.02 reduceOnly STOP_MARKET
+      两张单各自都「不超过 0.02」，合起来 0.04 > 0.02；此时再挂止盈单
+      BUY 0.02 reduceOnly → 交易所答 -2022 ReduceOnly Order is rejected。
+
+      -2022 不是误报，是实话：没有可减的量了。两张地板单都合法，加起来超额 ——
+      缺的正是「按仓位累计」这一层。
+
+      主因是两个 entry_ts 身份（858766 与 859189，相差 423 毫秒）盯着同一个真实
+      仓位，各自挂了一张满额保护单。858766 在 trades / pending_theses 里都不存在，
+      是孤儿身份（见 _sweep_orphan_exit_orders）。
+
+    ## 返回值
+      float = 还能挂多少（0 表示额度已满，再挂必然 -2022）
+      None  = 查不清（任何一次查询失败）。调用方必须按原值处理并记日志 ——
+              不许把「查不清」当成「额度是 0」，那会让保护单静默消失。
+
+    ## 为什么自己算，不靠交易所兜底
+      与 _clamp_qty_to_real_pos 同一条理由：依赖对方兜底意味着「本地记录」与
+      「交易所实际」长期不一致，而这个不一致正是 12-05 事故的根。
+    """
+    pfn = getattr(ex, "position", None)
+    if pfn is None:
+        return None
+    try:
+        pos = await pfn()
+        real = abs(float(_order_field(pos, "qty") or 0.0))
+    except Exception as e:                                  # noqa: BLE001
+        logger.warning("[%s] 取不到真实持仓，减仓额度**未经核对**：%s",
+                       what, str(e)[:80])
+        return None
+    if real <= 0:
+        # 交易所上已经没有仓位。**不能返回 0**：那会让调用方把「无仓」
+        # 当成「额度已满」而静默跳过挂单，于是 T170 那条
+        # 「无仓 → 对账 → 收口」的路径永远走不到（它的测试当场就会变红）。
+        # 无仓是另一件事，交回调用方原有的分支处理。
+        return None
+
+    committed = 0.0
+    seen = 0
+    excl = set(str(x) for x in exclude_oids if x)
+    for name in ("open_orders", "open_algo_orders"):
+        fn = getattr(ex, name, None)
+        if fn is None:
+            continue
+        try:
+            rows = await fn()
+        except Exception as e:                              # noqa: BLE001
+            logger.warning("[%s] 拉 %s 失败，减仓额度**未经核对**：%s",
+                           what, name, str(e)[:70])
+            return None
+        seen += 1
+        for o in rows or []:
+            if not bool(_order_field(o, "reduce_only", "reduceOnly")):
+                continue
+            # closePosition 的单（整仓平）不按手数占额度，跳过。
+            if bool(_order_field(o, "close_position", "closePosition")):
+                continue
+            oid = str(_order_field(o, "order_id", "algo_id", "algoId") or "")
+            if oid and oid in excl:
+                continue
+            try:
+                committed += abs(float(_order_field(o, "qty", "quantity") or 0.0))
+            except Exception:                               # noqa: BLE001
+                return None
+    if seen == 0:
+        return None
+    room = real - committed
+    if room < 0:
+        room = 0.0
+    if room < real - 1e-12:
+        logger.warning(
+            "[%s] 本仓位减仓额度：真实持仓 %.6f − 已挂 reduceOnly %.6f = 剩 %.6f",
+            what, real, committed, room)
+    return room
+
+
 def _trend_fill_key(fill, symbol: str, side_txt: str, now_ms: int) -> str:
     """趋势仓的「这笔真实成交」身份：优先交易所给的 order_id。
 
@@ -11609,7 +11712,87 @@ class DecisionEngine:
             logger.warning(
                 "[收口] %s：交易所已无仓位（-2022 是真话）→ 放弃挂单，"
                 "等对账把这一笔记完；不再重试", what)
-        return gone
+            return True
+
+        # ★★ 12-08：-2022 有**第二种**真话，以前完全没识别。
+        #   仓位还在，但减仓额度已被别的 reduceOnly 单占满 —— 再挂同样必被拒。
+        #   以前的判据只有 gone = q <= 0，于是这种情况被判成「仓位仍在，继续重试」，
+        #   每 3 秒重挂一次：12-08 实测 242 次收口、0 次判成无仓、全部继续重试。
+        #   两个 entry_ts 身份（858766/859189）各挂一张满额地板单就是这个形状。
+        try:
+            _q = abs(float((p or {}).get("qty") or 0.0))
+        except Exception:                                # noqa: BLE001
+            _q = 0.0
+        _room = await _reduce_only_room(self.ex, self.db.log_risk, what)
+        if _room is not None and _room <= 1e-12 and _q > 0:
+            logger.warning(
+                "[收口] %s：仓位 %.6f 还在，但减仓额度已被同仓位的其他 reduceOnly "
+                "单占满 → -2022 是真话，不再重试（去查是不是有孤儿保护单）",
+                what, _q)
+            try:
+                self.db.log_risk(
+                    "reduce_only_quota_exhausted",
+                    "%s: 仓位 %.6f 已满额度，停止重试" % (what, _q))
+            except Exception:                            # noqa: BLE001
+                pass
+            return True
+        return False
+
+
+    async def _cancel_foreign_system_stops(self, keep_cid: str) -> None:
+        """撤掉 AI-SLP- 前缀里不属于当前 entry_ts 的孤儿地板单。
+
+        ## 为什么需要（2026-12-08，一天 242 次 -2022 的主因）
+          真实仓位只该有一张地板单。817866 与 859189 相差 423 毫秒，是同一个
+          真实仓位的两个 entry_ts 身份；旧实现只按内存里的 oid 撤自己那张，
+          对「交易所上还躺着一张我没记着的 AI-SLP-」完全无感。
+          于是两张满额 reduceOnly 单长期共存，减仓额度被占满，
+          止盈单从挂上的那一刻起就注定被 -2022 拒。
+
+        ## 安全边界（三条都必须满足才撤）
+          ① 只处理 AI-SLP- 前缀（AI-SL- 是接管仓的，前缀必须分开，见 606 行）
+          ② keep_cid 必须非空 —— 拿不到当前身份就一张都不撤
+          ③ cid 去掉前缀后必须能解析出一个数字 ts，且与 keep 的不同
+          否则宁可不撤：错撤保护单比多一张严重得多（那是裸露仓位）。
+        """
+        if not keep_cid:
+            return
+        if str(getattr(self.ex, "name", "") or "") != "live":
+            return
+        fn = getattr(self.ex, "open_algo_orders", None)
+        if fn is None:
+            return
+        try:
+            rows = await fn()
+        except Exception as e:                          # noqa: BLE001
+            logger.warning("[地板] 拉条件单失败（跳过孤儿清理）：%s", str(e)[:80])
+            return
+        # ★ 归属判定必须走 provenance.classify（唯一权威载体）：
+        #   项目有硬性测试（tests/test_account_single_source.py）禁止在别处
+        #   自己比前缀 ——「非我方」会被当成「可丢弃」，那是撤错单的入口。
+        from ..account import provenance as _prov
+        prefix = "AI-SLP-"
+        keep_ts = str(keep_cid[len(prefix):]).split("-", 1)[0]
+        for o in rows or []:
+            c = str(_order_field(o, "client_id") or "")
+            if not c or c == keep_cid:
+                continue
+            if _prov.classify(c, set(), prefix="AI-SLP-") != _prov.SYSTEM:
+                continue
+            ts_part = c[len(prefix):].split("-", 1)[0]
+            if not ts_part.isdigit():
+                continue                            # 解析不出身份，不动
+            if ts_part == keep_ts:
+                continue                            # 同一个身份，不动
+            oid = str(_order_field(o, "algo_id", "algoId", "order_id") or "")
+            logger.warning(
+                "[地板] 孤儿地板单 %s（entry_ts=%s 与当前 %s 不同）→ 撤掉，"
+                "否则它与当前那张合计超额，止盈单必被 -2022 拒",
+                c, ts_part, keep_ts)
+            try:
+                await self.ex.cancel_order(client_id=c, order_id=oid)
+            except Exception as e:                      # noqa: BLE001
+                logger.warning("[地板] 撤孤儿单 %s 失败：%s", c, str(e)[:80])
 
 
     async def _maintain_system_protection(self, price: float) -> None:
@@ -11695,6 +11878,17 @@ class DecisionEngine:
                 stop_q = stop
 
         cid = _system_stop_cid(pos.get("entry_ts"))
+
+        # ★★ 12-08：挂之前先清掉【同前缀但别的 entry_ts】的孤儿地板单。
+        #   现场：真实仓位 entry_ts=1796721859189，交易所上却同时躺着
+        #   AI-SLP-1796721858766（相差 423ms，在 trades / pending_theses 里
+        #   都查不到）。两张各 0.02 合计 0.04 > 持仓 0.02 —— 之后每张
+        #   止盈单都会被 -2022 拒，一天 242 次。
+        #   只在【能确定当前 entry_ts】时才清，且只清 AI-SLP- 前缀
+        #   （AI-SL- 是接管仓的，前缀必须分开，见 606 行注释）。
+        _sweep = getattr(self, "_cancel_foreign_system_stops", None)
+        if _sweep is not None:
+            await _sweep(cid)
         state = self._system_stop_state()
         if (state.get("oid") and abs(float(state.get("px") or 0.0) - stop_q) < 1e-9
                 and abs(float(state.get("qty") or 0.0) - qty) < 1e-12):
@@ -12422,6 +12616,32 @@ class DecisionEngine:
         if qty <= 0:
             await self._cancel_system_target_order("按真实持仓钳位后手数不足")
             return
+
+        # ★★ 12-08：按【仓位】校核减仓额度，不只看单张。
+        #   上面的 _clamp_qty_to_real_pos 保证「这张单不超过真实持仓」；
+        #   这里再保证「加上已经挂着的 reduceOnly 单，合计不超过真实持仓」。
+        #   少了这一步，同仓位挂两张满额保护单时，第三张必然被 -2022 拒，
+        #   而 -2022 的根因（额度已满）被判成「仓位还在」，于是无限重试：
+        #   12-08 实测一天 242 次。
+        _room = await _reduce_only_room(
+self.ex, self.db.log_risk, "止盈单",
+exclude_oids=(str(st.get("oid") or ""),))
+        if _room is not None:
+            if _room <= 0:
+                # 额度已被别的 reduceOnly 单占满。再挂必然 -2022，且重试
+                # 永远不会成功 —— 明确收口，别每 3 秒烧一次请求。
+                self._stop_fail_once(
+                    "pending_target_no_headroom",
+                    "止盈单被同仓位的其他 reduceOnly 单占满额度（真实持仓 %.6f）"
+                    % (float(qty),))
+                logger.warning(
+                    "[止盈单] 本仓位减仓额度已满 → 暂不挂止盈单（不是失败，不重试）")
+                return
+            if qty > _room:
+                logger.warning(
+                    "[止盈单] 本仓位剩余额度 %.6f < 想挂 %.6f → 按剩余额度挂",
+                    _room, float(qty))
+                qty = _room
 
         try:
             order, err = await place_fn(

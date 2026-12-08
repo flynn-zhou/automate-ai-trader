@@ -134,6 +134,38 @@ def test_带令牌打开账户页200且令牌位留空(mk):
         "就已经进了浏览器历史和访问日志")
 
 
+def test_登录后的浏览器必须能访问api(mk):
+    """★ 2026-12-08 回归：审计 A1 关掉令牌泄漏后，人用通道断了。
+
+    现场：点导航进 /account，页面上每个 fetch 都返回 {"error":"unauthorized"}。
+    原因：A1 把 `data-token` 清空、导航链接去掉 `?token=`，于是浏览器侧
+    唯一的令牌来源只剩 localStorage；新浏览器/清缓存的人整页失联。
+
+    而 `web/auth.py` 的模块注释早就写明分工——
+    「登录 session -> 人用：浏览器输一次，之后靠 cookie，
+      页面之间跳转不再带 token」。
+    所以 /api/* 认已登录 session 是**补回声明的设计**，不是放宽安全。
+    """
+    c, _g, _e = mk()
+    # 未登录 + 不带令牌 → 必须 401
+    assert c.get("/api/trade/state").status_code == 401
+    # 登录之后，浏览器跳转不再带令牌，但 /api/* 必须能通
+    with c.session_transaction() as s:
+        s["logged_in"] = True
+    r = c.get("/api/trade/state")
+    assert r.status_code != 401, (
+        "登录后仍被判未授权 → 页面会显示 unauthorized，人用通道又断了：%r"
+        % (r.status_code,))
+
+
+def test_匿名仍然不能碰api(mk):
+    """反向锚点：加人用通道**不许**顺带把匿名放进来。"""
+    c, _g, _e = mk()
+    for path in ("/api/trade/state", "/api/config/sizing"):
+        assert c.get(path).status_code == 401, (
+            "%s 匿名可访问 → 令牌校验被绕过了" % (path,))
+
+
 def test_导航链接不再把令牌写进URL(mk):
     """★ 专门盯「令牌进 URL」这条：它比「进 HTML」更隐蔽。
 

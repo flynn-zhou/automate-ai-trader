@@ -11,7 +11,7 @@ import time
 from typing import Optional
 
 from flask import (Flask, current_app, jsonify, render_template, request,
-                   send_from_directory)
+                   send_from_directory, session)
 
 from ..config import INTERVAL_NAMES, INTERVALS_MS, AppCfg
 from ..feed import Feed
@@ -441,8 +441,36 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         logger.warning("=" * 62)
 
     def _check_token() -> bool:
+        """这个请求能不能碰 /api/*。两条通道，缺一不可。
+
+        ## 通道 1：令牌（机器用）
+          `X-Auth-Token` 头或 `?token=` —— 看板、脚本、外部集成用的。
+          无状态、可轮换，不需要 cookie。
+
+        ## 通道 2：已登录 session（人用）—— ★ 2026-12-08 补回
+          用户点导航在页面之间跳转时，浏览器**不会**自动带令牌头。
+          审计 A1 把 `data-token` 从 HTML 里清掉、导航链接也去掉了
+          `?token=`（防令牌泄漏到历史/Referer/access log），
+          于是人这一头**唯一**的令牌来源只剩下 localStorage；
+          新浏览器/清过缓存的人一进 /account，页面上每个 fetch 都没令牌，
+          整页显示 {"error":"unauthorized"}。
+
+          这是「把口子关了却没修通道」——而 `web/auth.py` 的模块注释
+          早就写明分工：「登录 session -> 人用：浏览器输一次，之后靠
+          cookie，页面之间跳转不再带 token」。所以这里认 session
+          不是放宽安全，是**补回文档里已经声明的设计**。
+
+          安全性没有下降：拿到 session cookie 的前提是先过 /login 的
+          用户名口令（`AI_WEB_PASS` 没配就登不进去），强度不低于令牌。
+        """
         if not cfg.web.auth_token:
             return True
+        # 人用通道：已经过 /login 的浏览器。
+        try:
+            if session.get("logged_in"):
+                return True
+        except Exception:  # noqa: BLE001  无 session 上下文时按匿名处理
+            pass
         tok = request.headers.get("X-Auth-Token") or request.args.get("token")
         return tok == cfg.web.auth_token
 

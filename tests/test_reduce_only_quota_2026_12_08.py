@@ -58,14 +58,41 @@ def _o(**kw):
 # ---------------------------------------------------------------- 额度计算
 
 @pytest.mark.asyncio
-async def test_两张满额保护单会把额度占满():
-    """这就是 12-08 的现场：额度剩 0，再挂必然 -2022。"""
+async def test_两张满额限价单会把额度占满():
+    """12-08 17:56:20 的现场：已有一张止盈单占满额度，再挂第二张必然 -2022。
+
+    注意这里用 LIMIT 单（open_orders），不是 algo 条件单 ——
+    见下面 test_条件单不占限价单的额度，那一对才是这次真正的坑。
+    """
     ex = _Ex(qty=-0.02,
-             algo=[_o(client_id="AI-SLP-1", reduce_only=True, qty=0.02),
-                   _o(client_id="AI-SLP-2", reduce_only=True, qty=0.02)])
+             orders=[_o(client_id="AI-TPT-1", reduce_only=True, qty=0.02),
+                     _o(client_id="AI-TPT-2", reduce_only=True, qty=0.02)])
     room = await E._reduce_only_room(ex, _log, "止盈单")
     assert room == pytest.approx(0.0), (
         "两张 0.02 已占满 0.02 的仓位，额度必须是 0，实际 %r" % (room,))
+
+
+@pytest.mark.asyncio
+async def test_条件单不占限价单的额度():
+    """★ 审核反证出来的回归：algo 条件单不许算进 LIMIT 单的额度。
+
+    证据（2026-12-08 17:56 生产日志）：
+      17:56:15 挂上地板单 AI-SLP-...（algo STOP_MARKET 0.02 reduceOnly）
+      17:56:16 止盈单 AI-TPT-...-625（LIMIT 0.02 reduceOnly）挂成功了
+    两张各 0.02 = 0.04 > 持仓 0.02。若 algo 也占额度，这张止盈单当场就该
+    被 -2022 拒 —— 它没有。历史 trades 里大量 CLOSED_TP 同样证明：
+    地板单与止盈单长期共存、止盈正常成交。
+
+    如果这里把 algo 算进来，额度恒为 0 → 止盈单被永久跳过，
+    那不是修 bug，是悄悄砍掉全部止盈。
+    """
+    ex = _Ex(qty=-0.02,
+             algo=[_o(client_id="AI-SLP-1796721858766", algo_id="1",
+                      reduce_only=True, qty=0.02)])
+    room = await E._reduce_only_room(ex, _log, "止盈单")
+    assert room == pytest.approx(0.02), (
+        "algo 条件单不该占 LIMIT 单的额度，否则止盈单永远挂不上，实际 %r"
+        % (room,))
 
 
 @pytest.mark.asyncio
@@ -95,11 +122,11 @@ async def test_非reduceOnly的单不占额度():
 
 
 @pytest.mark.asyncio
-async def test_closePosition单不占额度():
-    """整仓平的条件单不按手数占额度。"""
+async def test_closePosition的限价单不占额度():
+    """整仓平的单没有固定手数，不该占额度。"""
     ex = _Ex(qty=-0.02,
-             algo=[_o(client_id="AI-SLP-x", reduce_only=True, qty=0.02,
-                      close_position=True)])
+             orders=[_o(client_id="AI-TPT-x", reduce_only=True, qty=0.02,
+                        close_position=True)])
     room = await E._reduce_only_room(ex, _log, "止盈单")
     assert room == pytest.approx(0.02)
 

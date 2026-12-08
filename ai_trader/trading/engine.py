@@ -861,7 +861,20 @@ async def _reduce_only_room(ex, log_risk, what: str, exclude_oids=()):
     committed = 0.0
     seen = 0
     excl = set(str(x) for x in exclude_oids if x)
-    for name in ("open_orders", "open_algo_orders"):
+    # ★★ 只统计普通 LIMIT 挂单，**不统计条件单（algo）**。
+    #
+    #   生产实测（2026-12-08 17:56）：17:56:15 挂上地板单 AI-SLP-...（algo
+    #   STOP_MARKET 0.02 reduceOnly），17:56:16 止盈单 AI-TPT-...-625
+    #   （LIMIT 0.02 reduceOnly）**挂成功了**。两张各 0.02 = 0.04 > 持仓 0.02，
+    #   若 algo 也占额度，这张止盈单当场就该被 -2022 拒 —— 它没有。
+    #   而 17:56:20 那次被拒，是「第二张止盈单」撞上了额度。
+    #
+    #   所以：algo 条件单与 LIMIT 单各算各的额度。把 algo 算进来会让
+    #   额度恒为 0，于是**止盈单被永久跳过** —— 那不是修 bug，是悄悄
+    #   砍掉全部止盈（仓位只能等地板单止损或被超时平掉）。
+    #   这条是审核时反证出来的：历史 trades 里大量 CLOSED_TP 证明
+    #   地板单与止盈单长期共存且止盈正常成交。
+    for name in ("open_orders",):
         fn = getattr(ex, name, None)
         if fn is None:
             continue

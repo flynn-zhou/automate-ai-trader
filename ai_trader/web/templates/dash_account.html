@@ -31,7 +31,13 @@
 {# ★ A1（2026-12-08 审计）：**令牌不许再渲染进 HTML**。
    这里曾经是 `data-token="{{ token|default(...)|e }}"`，而 /account 又不校验令牌，
    等于把真令牌匿名送给任何人。前端取值优先级是「地址栏 ?token= > 本属性 >
-   localStorage」，所以留空后 /account?token=xxx 照旧可用。 #}
+   localStorage」，所以留空后 /account?token=xxx 照旧可用。
+
+   ★ 2026-12-08（A1 的回归）：留空之后，**用登录 session 打开**这一页的人
+   没有任何令牌来源，ws 地址裸连、服务端 401，页面永远「断开，重连中…」。
+   现在由 account.js 在令牌为空时先向 /api/ws-token 换一次（那条端点走
+   _check_token 的双通道：令牌 或 session），拿到再建连 —— 令牌仍然
+   **不进这份 HTML**，所以 A1 关掉的口子没有被重新打开。 #}
 <div id="acct-root" data-token="">
 
   <canvas id="acct-canvas" aria-label="账户数据流场：核心=权益，轨道=挂单，河流=事件"></canvas>

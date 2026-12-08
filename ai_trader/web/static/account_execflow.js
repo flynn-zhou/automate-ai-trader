@@ -28,7 +28,9 @@
 
   var POLL_MS = 4000;         // 数据轮询
   var TICK_MS = 1000;         // 倒计时本地步进
-  var LIST_MAX = 12;
+  /* 2026-12-08: 原来 12 条，历史全在窗口外（用户实测：已结束的翻不到）。
+   放到 30 —— 竖排卡片，30 条仍在可滚动范围内。 */
+  var LIST_MAX = 30;
   var DEFAULT_OPEN = 3;       // 默认展开最近几条
 
   var elList = null, elDot = null, elSub = null, elStats = null;
@@ -119,7 +121,8 @@
   var PNL_WHY = {
     price_unknown: "出场价是占位价（exit_price_known=0），这一笔的盈亏不可信，不显示数字",
     no_trade: "没有对应的成交记录（这条计划没有真的成交）",
-    no_pnl: "有成交记录，但盈亏字段是空的"
+    no_pnl: "有成交记录，但盈亏字段是空的",
+    r_only: "这一笔只有 R 倍数记录，没有可靠的成交金额"
   };
 
   function fmtU(v) {
@@ -133,13 +136,30 @@
     var p = it && it.pnl;
     if (!p) return "";
     var o = p.outcome || "unknown";
+    /* 毛/净按后端给的口径说，不自己猜：row_gross 是「由出场价与入场价算得」，
+       同样不含手续费；row_r 只有 R 倍数，根本没有金额。 */
     var srcTxt = (p.src === "gross")
-      ? "毛盈亏（pnl_gross，未扣手续费）" : "净盈亏（pnl_net，已扣手续费）";
+      ? "毛盈亏（pnl_gross，未扣手续费）"
+      : (p.src === "row_gross"
+         ? "毛盈亏（由出场价与入场价算得，未扣手续费）"
+         : (p.src === "row_r"
+            ? "只有 R 倍数，没有可靠的金额"
+            : "净盈亏（pnl_net，已扣手续费）"));
     if (p.known && PNL_LABEL[o]) {
       return '<span class="xf-wl" data-o="' + esc(o) + '"' +
              ' data-src="' + esc(p.src || "") + '"' +
              ' title="' + esc((PNL_LABEL[o]) + " · " + srcTxt) + '">' +
              esc(PNL_LABEL[o]) + ' <b>' + esc(fmtU(p.u)) + '</b></span>';
+    }
+    /* 只有 R 倍数：胜负照显示，金额位置写 R，不拿 R 冒充 U。
+       历史行（trades.thesis_id 是今天才加的列，老成交配不上）走这条。 */
+    if (p.reason === "r_only" && PNL_LABEL[o]) {
+      var _r = Number(p.net_r);
+      var _rtxt = isFinite(_r)
+        ? ((_r > 0 ? "+" : "") + _r.toFixed(2) + "R") : "R";
+      return '<span class="xf-wl" data-o="' + esc(o) + '"' +
+             ' data-src="row_r" title="' + esc(PNL_LABEL[o] + " · " + srcTxt) + '">' +
+             esc(PNL_LABEL[o]) + ' <b>' + esc(_rtxt) + '</b></span>';
     }
     /* 不知道就说"不知道"，而且说清是哪一种不知道 ——
        「价未知」「无成交」「盈亏未知」三者在用户眼里是三条不同的处置。 */

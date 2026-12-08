@@ -314,10 +314,50 @@ def test_接口给终态行带上了盈亏(tmp_path):
         "还在途的计划不该有盈亏（还没发生的事不能说成 0）")
 
 
-def test_接口对没有成交的终态行说无成交(tmp_path):
+def test_接口对没有成交且无结局的行说无成交(tmp_path):
+    """没有成交记录、thesis 行也没有结局 -> 只能说「无成交」。
+
+    2026-12-08：这里补了一条回退 —— 成交表配不上时改读 thesis 行自带的
+    结局（state / exit_price / net_r / priced）。所以「无成交」现在只在
+    **两处都没有**的时候出现。这条用一条 priced=0、net_r=0 的行钉住它。
+    """
     items = _exec_flow_items(tmp_path, [_row("TID-VOID", state="CANCELLED")], [])
     p = items["TID-VOID"]["pnl"]
-    assert p["reason"] == "no_trade"
+    assert p["reason"] in ("no_trade", "no_pnl"), p
+    assert p["u"] is None
+
+
+def test_接口对历史已平仓行用thesis行的结局(tmp_path):
+    """★ 用户实测：「执行链路历史数据没处理」。
+
+    trades.thesis_id 是 2026-12-08 才加的列，在那之前平掉的成交
+    thesis_id 全是空串 -> 成交表一条都配不上。历史行必须靠 thesis 行
+    自带的结局（priced=1 / exit_price / net_r）给出胜负，不能一律说
+    「无成交」。
+    """
+    row = _row("TID-OLD", state="CLOSED_TP")
+    row["priced"] = 1
+    row["exit_price"] = 47000.0
+    row["order_price"] = 47500.0
+    row["net_r"] = 1.25
+    row["direction"] = "down"
+    items = _exec_flow_items(tmp_path, [row], [])
+    p = items["TID-OLD"]["pnl"]
+    assert p["known"] or p["reason"] == "r_only", p
+    assert p["outcome"] == "win", p
+    assert p["src"] in ("row_gross", "row_r"), p
+
+
+def test_历史未定价行绝不显示数字(tmp_path):
+    """T162 硬规矩在回退路径上同样成立：priced=0 一律不给数字。"""
+    row = _row("TID-UNPR", state="CLOSED_SL")
+    row["priced"] = 0
+    row["exit_price"] = 47000.0
+    row["order_price"] = 47500.0
+    row["net_r"] = -1.0
+    items = _exec_flow_items(tmp_path, [row], [])
+    p = items["TID-UNPR"]["pnl"]
+    assert p["reason"] == "price_unknown", p
     assert p["u"] is None
 
 

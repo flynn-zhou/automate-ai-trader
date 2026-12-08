@@ -77,6 +77,18 @@
      只是把「人这一头怎么拿到凭证」这条通道补回来。
      换不到就照原样连（匿名本就该被拒，行为不变）。 */
   var wsTokenTries = 0, wsTokenFetching = false;
+  /* ★★ 2026-12-08（用户实测：带上地址里的 ?token= 就一直「断开，重连中」）。
+
+     上面那条换凭证的路只在 TOKEN **为空**时才走。可地址栏或 localStorage
+     里一旦有个**错/过期**的令牌，TOKEN 就永远非空 —— 于是永远不去换新的，
+     拿着坏令牌无限重连：服务端 401 -> onclose -> 重连 -> 401 ……
+     实测服务端本身是好的：带正确令牌 400（握手头不全，鉴权已过）、
+     带错令牌 401、裸连 401。所以死循环完全出在「不肯换掉手里的坏令牌」。
+
+     修法：**握手没成功**（onopen 从未触发）就丢掉缓存的令牌，允许重新换一次。
+     限 2 次：真的是匿名/服务端没配令牌时，不能变成刷鉴权端点。 */
+  var wsHealTries = 0, WS_HEAL_MAX = 2;
+  var wsOpened = false;
 
   function fetchWsToken(done) {
     var finish = function (v) { try { done(v || ""); } catch (e) {} };
@@ -2730,6 +2742,7 @@
       });
       return;
     }
+    wsOpened = false;                 /* 每次建连重置：onopen 才算真的通了 */
     try {
       ws = new WebSocket(WS_URL);
     } catch (e) {
@@ -2740,6 +2753,8 @@
     setConn("连接中…", false);
 
     ws.onopen = function () {
+      wsOpened = true;
+      wsHealTries = 0;   /* 通了就清零，下次断了还能再自愈 */
       S.reconnect = 0;
       setConn("已连接", true);
       refreshHud();
@@ -2775,7 +2790,21 @@
       }
     };
     ws.onclose = function () {
-      setConn(S.reconnect >= 2 ? "断开，重连中…（连不上请检查地址里的 ?token=）" : "断开，重连中…", false);
+      /* ★ 握手都没成功 = 十有八九是握手阶段就被拒（401）：手里的令牌是坏的。
+         丢掉它，下一轮 connect() 会重新向 /api/ws-token 换一次。
+         这条**不能**只在 TOKEN 为空时做 —— 坏令牌恰恰是"非空"的那种。 */
+      if (!wsOpened && wsHealTries < WS_HEAL_MAX) {
+        wsHealTries++;
+        TOKEN = "";
+        wsTokenTries = 0;
+        try { localStorage.removeItem("ai_token"); } catch (e) {}
+        WS_URL = buildWsUrl("");
+      }
+      var _hint = wsOpened ? "" :
+        (wsHealTries >= WS_HEAL_MAX
+         ? "（已自动更换凭证仍连不上：地址栏若有 ?token= 请删掉它）"
+         : "（正在更换连接凭证…）");
+      setConn(S.reconnect >= 2 ? ("断开，重连中…" + _hint) : "断开，重连中…", false);
       scheduleReconnect();
     };
     ws.onerror = function () {

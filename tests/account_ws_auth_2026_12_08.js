@@ -259,6 +259,33 @@ async function run() {
   check(wsUrls(s6)[0] && wsUrls(s6)[0].indexOf("token=") < 0,
         "空令牌不往地址里塞 token=", wsUrls(s6)[0]);
   check(s6.sockets.length >= 1, "照样建连（全裸部署本来就该连上）");
+
+  /* ---------- 场景 7：手里是**坏令牌**，握手就被拒 ---------- */
+  /* 用户症状的第二种形态，也更隐蔽：地址栏/浏览器里存着一个错或过期的令牌，
+     于是 TOKEN 非空 -> 换凭证那段被跳过 -> 一直拿坏令牌重连，永远 401。
+     正确行为：握手没成功（onopen 从未触发）就丢掉缓存的令牌，重新换一次。 */
+  const s7 = await runOnce({ search: "?token=STALE-TOKEN" });
+  console.log("\n【场景 7 · 地址栏是坏令牌（401 死循环的现场）】");
+  check(wsUrls(s7)[0] && wsUrls(s7)[0].indexOf("STALE-TOKEN") >= 0,
+        "第一次确实用地址栏那个令牌去连了", wsUrls(s7)[0]);
+  const before7 = s7.fetches.filter((f) => String(f.url).indexOf("/api/ws-token") >= 0).length;
+  check(before7 === 0, "有令牌时一开始不去换（场景 2 的老行为不变）", "fetch=" + before7);
+  /* 模拟握手失败：只调 onclose，从不调 onopen。 */
+  const h7 = s7.sockets[0] && s7.sockets[0].handle;
+  check(!!h7, "拿到了 socket 句柄");
+  if (h7) h7.onclose();
+  await new Promise((r) => setTimeout(r, 1300));   /* 等一次重连（1s 退避） */
+  const after7 = s7.fetches.filter((f) => String(f.url).indexOf("/api/ws-token") >= 0).length;
+  check(after7 >= 1,
+        "★ 握手失败后会去 /api/ws-token 换新凭证（坏令牌自愈）", "fetch=" + after7);
+  const again = wsUrls(s7).slice(1);
+  check(again.length >= 1, "换凭证之后重新建连了", "sockets=" + s7.sockets.length);
+  check(again.length >= 1 && again[0].indexOf("STALE-TOKEN") < 0,
+        "★ 重连不再用那个坏令牌", again[0]);
+  check(again.length >= 1 && again[0].indexOf(TOK) >= 0,
+        "重连用的是服务端给的正确令牌", again[0]);
+  check(s7.store["ai_token"] === TOK,
+        "坏令牌被清掉、换成正确的写回 localStorage", s7.store["ai_token"]);
 }
 
 run().then(function () {

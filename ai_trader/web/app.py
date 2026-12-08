@@ -288,6 +288,74 @@ def _pnl_payload(rec):
     return dict(base, known=True, u=u, outcome=outcome, reason="ok", src=src)
 
 
+def _thesis_row_pnl(row, qty=0.0):
+    """pending_theses 行自己带着结果 -> 执行链路的盈亏块。
+
+    2026-12-08（用户实测：执行链路历史全是「无成交」）。
+
+      为什么必须有这条回退：_thesis_pnl_map() 是拿 trades.thesis_id 去成交表里
+      查的，而 trades.thesis_id 是 2026-12-08 才加上的列。在这之前平掉的那
+      十几笔成交，thesis_id 全是空串 —— 一条都配不上，于是历史上所有已结束
+      的计划在页面上都显示成「没有对应的成交记录」。用户判断是对的：
+      历史数据确实没处理。
+
+      为什么从 thesis 行取而不是去猜：pending_theses 每行就记着自己的结局
+      —— state（CLOSED_TP / CLOSED_SL）、exit_price、net_r、和 PRICED-1 的
+      priced。这是**同一件事的既有事实来源**；在这里另算一遍（比如拿 K 线
+      回放推平仓价）就是造第二个事实源，那是本项目最贵的 bug 类型。
+
+    口径：
+      · priced=0  -> 出场价是占位价，**绝不显示数字**（T162 硬规矩）；
+      · 只有 net_r 没有 U -> 显示 R 倍数，u 留 None（不拿 R 冒充 U）；
+      · 有 order_price/exit_price 且知道 qty -> 用价差算**毛** U。
+
+    U 一律标成毛盈亏：这条路算不出真实手续费，把毛的说成净的比不显示更糟。
+    """
+    if not row:
+        return None
+    try:
+        priced = int(row.get("priced") or 0)
+    except (TypeError, ValueError):
+        priced = 0
+    exit_px = float(row.get("exit_price") or 0.0)
+    net_r = float(row.get("net_r") or 0.0)
+    state = str(row.get("state") or "")
+    order_px = float(row.get("order_price") or 0.0)
+    base = {"trade_id": 0, "exit_price_known": priced,
+            "close_reason": state, "paper": 0}
+    # 状态说明它**从未成交** -> 说「无成交」，别拿「价未知」去糊。
+    #   CANCELLED / EXPIRED / INVALIDATED 都是没进场就结束了；只有
+    #   CLOSED_* 才是「成交过、然后平掉」。这两类对用户的处置完全不同：
+    #   前者不用查账，后者必须看盈亏。
+    if not state.startswith("CLOSED"):
+        return dict(base, known=False, u=None, outcome="unknown",
+                    reason="no_trade", src="row", net_r=None)
+    if not priced:
+        return dict(base, known=False, u=None, outcome="unknown",
+                    reason="price_unknown", src="row", net_r=None)
+    u = None
+    try:
+        _q = abs(float(qty or 0.0))
+        if _q > 0 and order_px > 0 and exit_px > 0:
+            _dir = str(row.get("direction") or "").lower()
+            _sign = 1.0 if _dir in ("up", "long") else -1.0
+            u = round((exit_px - order_px) * _q * _sign, 4)
+    except (TypeError, ValueError):
+        u = None
+    if u is not None:
+        outcome = ("flat" if abs(u) < 0.005
+                   else ("win" if u > 0 else "loss"))
+        return dict(base, known=True, u=u, outcome=outcome, reason="ok",
+                    src="row_gross", net_r=round(net_r, 4))
+    if abs(net_r) > 1e-12:
+        outcome = ("flat" if abs(net_r) < 0.005
+                   else ("win" if net_r > 0 else "loss"))
+        return dict(base, known=False, u=None, outcome=outcome,
+                    reason="r_only", src="row_r", net_r=round(net_r, 4))
+    return dict(base, known=False, u=None, outcome="unknown",
+                reason="no_pnl", src="row", net_r=None)
+
+
 def _fmt_ms(ts) -> str:
     ts = int(ts or 0)
     if ts <= 0:
@@ -928,8 +996,19 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
             it["qty"] = round(_q, 6)
             # 盈亏只对**终态**有意义：在途/被拦的计划还没有结果，
             # 给它一个 0 就是拿"还没发生"冒充"没赚没亏"。
-            it["pnl"] = (_pnl_payload(_pnl_by_tid.get(tid))
-                         if it.get("terminal") else None)
+            if not it.get("terminal"):
+                # 在途/被拦的计划还没有结果。给它 0 就是拿「还没发生」
+                # 冒充「没赚没亏」。
+                it["pnl"] = None
+            else:
+                _rec = _pnl_by_tid.get(tid)
+                if _rec is not None:
+                    it["pnl"] = _pnl_payload(_rec)
+                else:
+                    # 2026-12-08：成交表里配不上（trades.thesis_id 是今天
+                    # 才加的列，历史成交全是空串）-> 回退到 thesis 行自带
+                    # 的结局（state / exit_price / net_r / priced）。
+                    it["pnl"] = _thesis_row_pnl(r, _q)
             items.append(it)
         return jsonify({"items": items, "now": now,
                         "max_attempts": MAX_PLACE_ATTEMPTS})

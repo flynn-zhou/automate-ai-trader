@@ -2432,6 +2432,39 @@ MUTATIONS = [
         "所有新成交都落成占位行，大屏战绩变成 0 笔",
         "tests/test_adopted_position_not_managed.py",
     ),
+    (
+        # ★ 2026-12-08（1+2）：收单闸退回「精确相等」。
+        #   生产连续 18 天「检视 1156（历史计划 1156｜候选 0）」：
+        #   数据迟到一根，那根的计划就永久丢失 —— 倒V/EMA 全历史只有
+        #   35/14 条计划，撞不上就永远是 0 单。
+        "修复12_收单闸退回精确相等",
+        "ai_trader/trading/engine.py",
+        "            if _lag is None or _lag < 0 or _lag > _step:",
+        "            if _lag is None or _lag != 0:",
+        "数据迟到一根的计划被永久丢弃，稀疏形态永远开不出单",
+        "tests/test_pending_harvest_stats.py::test_迟到一根的计划必须被收下",
+    ),
+    (
+        # ★ 2026-12-08（1+2 反向）：宽限被放大成「任意迟都收」。
+        #   迟到的过期计划会被当成今天的信号挂出去 —— 比漏单危险得多。
+        "修复12_宽限被放大成任意迟",
+        "ai_trader/trading/engine.py",
+        "            if _lag is None or _lag < 0 or _lag > _step:",
+        "            if _lag is None or _lag < 0:",
+        "三天前的过期计划会被当成新挂单发出去",
+        "tests/test_pending_harvest_stats.py::test_迟到两根的计划必须被丢掉",
+    ),
+    (
+        # ★ 2026-12-08（1+2）：探测器扫描退回全历史。
+        #   每轮产出上千条历史计划、白扫 7 个月，日志里「候选 0」被
+        #   「历史计划 1156」淹没，真问题看不出来。
+        "修复12_探测器扫描退回全历史",
+        "ai_trader/trading/plan_source.py",
+        "        b15 = self._evolution(900_000, dn)",
+        "        b15 = self._evolution(900_000, None)",
+        "每轮白扫全历史，日志被上千条历史计划淹没",
+        "tests/test_pending_harvest_stats.py::test_探测器扫描范围有界且窗口仍用全历史",
+    ),
 ]
 
 

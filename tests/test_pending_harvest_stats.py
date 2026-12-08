@@ -136,12 +136,18 @@ def test_variant_label_falls_back_for_unknown_kind():
 
 
 def test_clock_mismatch_is_counted_not_silent():
-    """计划产出了但时钟不是当前这根 → 必须记进 `本轮:时钟不匹配`。
+    """计划产出了但时钟不是当前这根 → 必须记进 `本轮:历史计划`。
 
     这条是缺陷 2 的回归锚点：改回 `continue` 而不加计数，本测试立刻变红。
+
+    ★ 1+2（2026-12-08）：偏移量从 1 根改成 **6 根**。
+      改这一处是因为收单闸新增了「宽限一个周期」—— 差 1 根现在是
+      **合法可收**（迟到但未过期），不再是「历史计划」。
+      本测试要守的不变量没变：**非当前根的计划必须被计数、不许静默丢弃**。
+      用 6 根来触发它，语义比原来的 1 根更准确（那才是真正的历史计划）。
     """
     cur15 = int(_bars15(3, start_ts=1795500000000)[-1].ts)
-    st = _env([_plan(bar_ts=cur15 - 900000, claim_ts=cur15 - 900000)])
+    st = _env([_plan(bar_ts=cur15 - 900000 * 6, claim_ts=cur15 - 900000 * 6)])
     row = _run_harvest(st)
 
     assert row is not None, "统计行根本没落库（缺陷 3 回归？）"
@@ -154,16 +160,22 @@ def test_clock_mismatch_is_counted_not_silent():
 
 
 def test_clock_mismatch_shows_up_in_log(caplog):
-    """日志必须把「本轮」写出来，而不是只给一个全历史 TOP。"""
+    """日志必须把「本轮」写出来，而不是只给一个全历史 TOP。
+
+    ★ 1+2：偏移量取 6 根 —— 差 1 根现在属于宽限内、会被收下。
+    """
     cur15 = int(_bars15(3, start_ts=1795500000000)[-1].ts)
-    st = _env([_plan(bar_ts=cur15 - 900000, claim_ts=cur15 - 900000)])
+    st = _env([_plan(bar_ts=cur15 - 900000 * 6, claim_ts=cur15 - 900000 * 6)])
     with caplog.at_level("WARNING"):
         _run_harvest(st)
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "历史计划 1" in text, (
         "日志里看不到「历史计划」的条数：\n%s" % (text,))
-    assert "探测器累计 TOP（全历史" in text, (
-        "全历史口径没有标注 → 又会被读成「本轮 721 个信号被卡住」：\n%s" % (text,))
+    # ★ 1+2（2026-12-08）：扫描范围从「全历史」收窄到最近 600 根 15m，
+    #   标签必须跟着走 —— 否则日志又开始说谎（口径标错比不写更坏）。
+    #   本测试守的不变量没变：**非本轮口径必须有醒目标注**。
+    assert "探测器累计 TOP（近 600 根 15m" in text, (
+        "累计口径没有标注 → 又会被读成「本轮 N 个信号被卡住」：\n%s" % (text,))
 
 
 # -------------------------------------------- 3. 落库 / 重复 / 自洽不过
@@ -284,9 +296,11 @@ def test_candidate_count_is_separate_from_history():
       报警的名字，等于把「看不懂的视觉编码」再造一遍。
     """
     cur15 = int(_bars15(3, start_ts=1795500000000)[-1].ts)
+    # ★ 1+2：差 1 根现在属于宽限内（迟到但未过期，会被收下），
+    #   所以「历史计划」这条夹具用差 6 根 —— 那才是真正的历史计划。
     st = _env([
-        _plan(bar_ts=cur15 - 900000, claim_ts=cur15 - 900000),   # 历史
-        _plan(bar_ts=cur15, claim_ts=cur15),                     # 本轮
+        _plan(bar_ts=cur15 - 900000 * 6, claim_ts=cur15 - 900000 * 6),  # 历史
+        _plan(bar_ts=cur15, claim_ts=cur15),                            # 本轮
     ])
     row = _run_harvest(st)
     stats = row["stats"]
@@ -311,6 +325,140 @@ def test_history_is_not_named_like_an_alarm():
         "统计键里出现了「时钟不匹配」→ 正常现象被写成故障")
     assert "候选" in E._ROUND_CN.values(), (
         "缺「候选」计数器 → 无法区分「本轮没有候选」与「历史计划很多」")
+
+# --------------------------------- 3. 1+2：宽限一个周期（2026-12-08）
+#
+# 生产实证：『检视 1156（历史计划 1156｜候选 0）』连续 18 天 —— 倒V 全历史
+# 只有 35 条计划、EMA 只有 14 条，严格『claim_ts == cur』时基本撞不上。
+# 更要命的是数据迟到：本轮的 5m 还没入库时，那根的计划**根本不存在**；
+# 等下一轮 cur5 前进一根，它的 claim_ts 就永远落后一根 → 永久丢弃。
+#
+# 宽限 = 该形态自己 claim 时钟的一个步长，不放大：晚一个周期是调度/数据
+# 迟到（收下是对的），晚三个周期就是过期计划（收下等于把过期信号挂出去）。
+
+
+def test_迟到一根的计划必须被收下():
+    """差 1 根 15m 的计划在宽限窗内 → 必须落库，不许再当历史计划丢掉。"""
+    cur15 = int(_bars15(3, start_ts=1795500000000)[-1].ts)
+    st = _env([_plan(bar_ts=cur15 - 900000, claim_ts=cur15 - 900000)])
+    row = _run_harvest(st)
+
+    stats = row["stats"]
+    assert stats.get("本轮:候选") == 1, (
+        "迟到一根的计划被丢在时钟闸 → 数据迟到时会永久丢失信号：%r" % (stats,))
+    assert stats.get("本轮:落库") == 1, stats
+    assert stats.get("本轮:历史计划") == 0, stats
+    assert stats.get("本轮:偏移:迟到但收下") == 1, (
+        "收下了迟到计划却没计数 → 宽限窗救回多少条永远是个谜：%r" % (stats,))
+
+
+def test_迟到两根的计划必须被丢掉():
+    """差 2 根超过宽限（= 1 个周期）→ 必须仍算历史计划。
+
+    ★ 这是上一条的**反向锚点**：只把闸放宽到「任意迟都收」会
+      让三天前的计划突然变成今天的挂单 —— 那比漏单危险得多。
+    """
+    cur15 = int(_bars15(3, start_ts=1795500000000)[-1].ts)
+    st = _env([_plan(bar_ts=cur15 - 900000 * 2, claim_ts=cur15 - 900000 * 2)])
+    row = _run_harvest(st)
+
+    stats = row["stats"]
+    assert stats.get("本轮:历史计划") == 1, (
+        "宽限窗被放大成了「任意迟」→ 过期计划会被当成新信号：%r" % (stats,))
+    assert stats.get("本轮:落库") == 0, stats
+
+
+def test_时钟偏移必须分桶可见():
+    """偏移量必须按桶分开记：差 1 根和差 3000 根的处置方向相反。"""
+    for key in ("lag_noclock", "lag_future", "lag_2_5", "lag_gt5",
+                "lag_late_ok"):
+        assert key in E._ROUND_CN, (
+            "新增的偏移桶 %r 没登记中文名 → 整张统计表会在 except 里丢掉"
+            % (key,))
+
+
+def test_未登记的计数键不许让整张统计表消失():
+    """『_ROUND_CN』查不到时必须退回英文键，不许抛。
+
+    ★ 实测踩过：加了『lag_*』却忘了登记，『_ROUND_CN[_k]』抛 KeyError，
+      被外层『except』吞成「本轮统计汇总失败」→ **整张表**都没落库。
+      观测代码自己变成静默失败源，正是它要防的那类 bug。
+    """
+    cur15 = int(_bars15(3, start_ts=1795500000000)[-1].ts)
+    st = _env([_plan(bar_ts=cur15, claim_ts=cur15)])
+
+    orig = dict(E._ROUND_CN)
+    try:
+        E._ROUND_CN.pop("added")          # 模拟「新键忘了登记」
+        row = _run_harvest(st)
+        assert row is not None, "整张统计表被丢了（又变成静默失败）"
+        assert row["stats"].get("本轮:added") == 1, (
+            "未知键没有退回英文键：%r" % (row["stats"],))
+    finally:
+        E._ROUND_CN.clear()
+        E._ROUND_CN.update(orig)
+
+
+# --------------------------------- 4. 1+2：探测器扫描必须有界
+
+
+def test_探测器扫描范围有界且窗口仍用全历史():
+    """两个回看必须分开：窗口靠全历史（否则永远碰不到窗口），
+    探测器靠有界（否则每轮扫 7 个月、产出上千条历史计划）。
+
+    生产实测：有界前 1156 条/轮，有界后 67 条/轮；窗口数不变（仍是 51）。
+    """
+    from ai_trader.trading import plan_source as PS
+
+    assert PS.DETECT_LOOKBACK_15M is not None, (
+        "探测器扫描范围又变回「全历史」→ 每轮上千条历史计划白扫")
+    assert 100 <= int(PS.DETECT_LOOKBACK_15M) <= 5000, (
+        "扫描范围离谱：%r。太小会截断形态判据需要的回看，"
+        "太大会退回全历史扫描。" % (PS.DETECT_LOOKBACK_15M,))
+
+    # ★★ 只断言常量值是不够的 —— 变异验证实测：把 context() 里的
+    #   self._evolution(900_000, dn) 改成 (900_000, None)，
+    #   常量还在、这条测试依然全绿，而生产照旧每轮白扫全历史。
+    #   所以必须断言**常量真的被用于取数**：用真实实例 + 截获取数调用。
+    calls = []
+    _real_evo = PS.PlanSource._evolution
+
+    def _spy_evo(self, iv, limit=None):
+        calls.append((int(iv), limit))
+        return []
+
+    _patch = {
+        "_evolution": _spy_evo,
+        "_bars_1h": lambda self, limit=None: [],
+        "_tags": lambda self: [],
+        "_h1_volumes": lambda self: {},
+        "_h1_src_map": lambda self: None,
+    }
+    _saved = {k: getattr(PS.PlanSource, k) for k in _patch}
+    for k, v in _patch.items():
+        setattr(PS.PlanSource, k, v)
+    try:
+        PS.PlanSource.context(
+            PS.PlanSource(kbar_db="x", range_db="x", symbol="BTCUSDT"))
+    finally:
+        for k, v in _saved.items():
+            setattr(PS.PlanSource, k, v)
+
+    d15 = [c for c in calls if c[0] == 900_000]
+    d5 = [c for c in calls if c[0] == 300_000]
+    assert d15, "context() 没取 15m 序列"
+    assert d5, "context() 没取 5m 序列"
+    assert d15[-1][1] == int(PS.DETECT_LOOKBACK_15M), (
+        "15m 取数没用 DETECT_LOOKBACK_15M（传了 %r）→ 扫描范围失控"
+        % (d15[-1][1],))
+    assert d5[-1][1] == int(PS.DETECT_LOOKBACK_15M) * 4, (
+        "5m 取数没按 15m 的 4 倍对齐（传了 %r）→ 两周期覆盖不一致"
+        % (d5[-1][1],))
+    # 窗口回看必须仍是全历史（None），否则「180 天只有 7 个窗口」的事实会让
+    # 短回看永远碰不到窗口 —— 那正是这条常量当初被设成 None 的理由。
+    assert PS.LOOKBACK_15M is None, (
+        "窗口回看被收窄 → 窗口会静默变成 0（180 天只有 7 个）")
+
 
 
 def test_round_keys_never_win_the_reason_ranking():

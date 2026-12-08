@@ -73,6 +73,25 @@ RANGE_DB_CANDIDATES = ("market_range.db", "market_range_rebuilt.db")
 #:   真要限制就显式传，不要用一个“看起来合理”的默认值。
 LOOKBACK_15M: Optional[int] = None
 
+#: ★★ 1+2 修复（2026-12-08）：**探测器扫描**用多少根 15m。
+#:
+#:   为什么不能只靠 `LOOKBACK_15M`：那个是**窗口构建**的回看，必须全历史
+#:   （180 天只有 7 个窗口，砍短就永远碰不到窗口 —— 见上一条注释）。
+#:   但同一个切片也被拿去给探测器逐根扫描，于是每轮产出 **1156 条**计划，
+#:   而引擎只收 `claim_ts == 当前根` 的那一条 → 99.9% 当场丢弃，
+#:   每轮白扫 7 个月。
+#:
+#:   所以两件事必须分开：
+#:     · `LOOKBACK_15M`     → 窗口构建（保持 None = 全历史）
+#:     · `DETECT_LOOKBACK_15M` → 探测器扫描（有界）
+#:
+#:   取 600 根 15m（≈ 6 天）：三条形态最长的回看需求是
+#:   `reject_window=10`（EMA 拒绝）、`v_lookback=3`（倒V）、
+#:   `wick_tolerance_bars=2`（三引线），再加 100m 的重定价窗口，
+#:   600 根留有 50 倍余量。**探测器只看过去**（`series[k] for k < i`），
+#:   所以切片不影响任何一根的判据 —— 这一点由现有测试锁住。
+DETECT_LOOKBACK_15M: int = 600
+
 #: 建窗口用的量能口径。
 #:
 #: ★★ 2026-11-29 修正（D 批）：这里原来写死 `1.5`，与
@@ -274,15 +293,23 @@ class PlanSource:
     # ------------------------------------------------------------ 上下文
 
     def context(self) -> P.PlanContext:
-        """把三个库拼成一个 `PlanContext`（含开仓窗口）。"""
-        n = self.lookback_15m
+        """把三个库拼成一个 `PlanContext`（含开仓窗口）。
+
+        ★ 1+2（2026-12-08）：**窗口用全历史、探测器用短回看**，两者分开。
+          以前同一个 `self.lookback_15m` 同时决定这两件事，于是要么窗口碰不到
+          （短），要么每轮产出上千条历史计划（长）—— 二选一都是错。
+        """
+        n = self.lookback_15m           # 窗口构建的回看（默认 None = 全历史）
         b1h = self._bars_1h(None if n is None else max(96, n // 4 + 96))
-        b15 = self._evolution(900_000, n)
-        b5 = self._evolution(300_000, None if n is None else n * 4)
         book = self.book_provider() if self.book_provider else T.LineBook()
         if book is None:
             book = T.LineBook()
+        # 窗口必须先按**全历史** 1h 建好，否则会漏掉几个月前的突破。
         windows = self._windows(b1h, book)
+        # 探测器只在其上扫最近 `DETECT_LOOKBACK_15M` 根。
+        dn = int(DETECT_LOOKBACK_15M)
+        b15 = self._evolution(900_000, dn)
+        b5 = self._evolution(300_000, dn * 4)
         return P.PlanContext(bars15=b15, book=book, bars_1h=b1h, bars_5m=b5,
                              windows=windows, h1_src=self._h1_src_map())
 

@@ -318,7 +318,32 @@ _ROUND_CN = {
     "invalid": "自洽不过",
     "dup": "重复",
     "added": "落库",
+    #: ★ 1+2（2026-12-08）：时钟偏移分桶。
+    #:
+    #:   只有一个总数时，「1156 条被丢」看不出差多少 —— 差 1 根（调度迟到）
+    #:   和差 3000 根（三个月前的计划）在日志里完全同形，而这两件事的
+    #:   处置方式相反。生产就是靠这组桶才发现「候选 0」不是因为没信号。
+    "lag_noclock": "偏移:无时钟",
+    "lag_future": "偏移:未来",
+    "lag_2_5": "偏移:2~5根",
+    "lag_gt5": "偏移:>5根",
+    "lag_late_ok": "偏移:迟到但收下",
 }
+
+
+def _detect_bars() -> int:
+    """探测器扫描范围（根 15m）—— 只用于日志标签。
+
+    ★ 懒 import：顶层 import `plan_source` 会卷进
+      `pending_plan → thesis` 的初始化顺序（同 `_engulf_kind` 的理由）。
+    ★ **不许写死 600**：标签一旦和真实扫描范围脱钩，这条日志就成了
+      观测面的假信息 —— 它本来是用来判「到底有没有信号」的。
+    """
+    try:
+        from .plan_source import DETECT_LOOKBACK_15M
+        return int(DETECT_LOOKBACK_15M)
+    except Exception:  # noqa: BLE001  观测绝不许影响交易
+        return 600
 
 
 def _engulf_kind() -> str:
@@ -5506,8 +5531,16 @@ class DecisionEngine:
         #:   `_round` 的五个键就是「一个计划从产出到落库」的全部出口。
         #:   每个 `continue` 都必须在其中留下计数：静默过滤是这个项目
         #:   最贵的一类 bug（少了一千条没人知道，比报错难查得多）。
+        #: ★ 1+2（2026-12-08）新增 `lag_*` 五个桶。
+        #:
+        #:   以前只有一个总数 `clock_mismatch`，于是「1156 条被丢」看不出
+        #:   差多少 —— 差 1 根（调度慢了）和差 3000 根（三个月前的计划）
+        #:   在日志里同形。生产就是这样漏了整整 18 天：
+        #:   `检视 1156（历史计划 1156｜候选 0）`，看起来像「行情清淡」。
         _round = {"checked": 0, "clock_mismatch": 0, "cand": 0,
-                  "invalid": 0, "dup": 0, "added": 0}
+                  "invalid": 0, "dup": 0, "added": 0,
+                  "lag_noclock": 0, "lag_future": 0,
+                  "lag_2_5": 0, "lag_gt5": 0, "lag_late_ok": 0}
         #: 按**变体名**（区分基准版/镜像版）分组 —— 不能按 `pl.kind` 分：
         #: `kind` 不带方向，上涨/下跌两条通道同名，按它分组会把镜像方向
         #: 整批并进基准方向（ZERO-5 踩过：n=448 只覆盖做多方向）。
@@ -5515,14 +5548,46 @@ class DecisionEngine:
         added = 0
         for pl in (plans or ()):
             _round["checked"] += 1
-            # ★ 只收「决策时刻 = 当前这根」的计划，时钟跟着形态自己的周期
+            # ★ 收「决策时刻 = 当前这根，或刚过去的那一根」的计划。
+            #
+            #   ## 为什么原来要求**精确相等**（已修，1+2）
+            #
+            #   计划源每轮扫全历史，返回上千条计划；引擎只认
+            #   `claim_ts == cur5(或 cur15)` 的那一条。于是「这条计划能否落库」
+            #   = 「信号恰好出现在最近这一根上」。密集形态（三引线、反包K）
+            #   总能撞上；稀疏形态撞不上的概率极高 ——
+            #   倒V 全历史只有 35 条计划、EMA 只有 14 条，摊到 4 个月里，
+            #   生产 18 天一条 thesis 都没有。日志是
+            #   `检视 1156（历史计划 1156｜候选 0）`：不是没信号，是**没撞上**。
+            #
+            #   ## 为什么宽限只给**一个周期**
+            #
+            #   `claim_ts` 的语义是「这根 K 收盘时该信号可被观测」。
+            #   晚一个周期 = 调度/数据迟到，收下是对的；
+            #   晚三个周期 = 计划已过期，收下就是把过期信号当新信号挂单。
+            #   所以宽限 = 该形态自己 claim 时钟的步长，不放大。
             _claim_ts = int(getattr(pl, "effective_claim_ts", 0) or 0)
-            _want = cur5 if bool(getattr(pl, "claim_on_entry", False)) else cur15
-            if not _want or _claim_ts != _want:
+            _claim_on_5m = bool(getattr(pl, "claim_on_entry", False))
+            _want = cur5 if _claim_on_5m else cur15
+            _step = 300_000 if _claim_on_5m else 900_000
+            _lag = (_want - _claim_ts) if _want else None
+            if _lag is None or _lag < 0 or _lag > _step:
                 # ★ 原来是纯 `continue`，连一个计数器都没有 —— 谁也不知道
                 #   它吞了多少。这是「静默过滤」，必须留痕。
                 _round["clock_mismatch"] += 1
+                if _lag is None:
+                    _round["lag_noclock"] += 1
+                elif _lag < 0:
+                    _round["lag_future"] += 1
+                elif _lag <= 5 * _step:
+                    _round["lag_2_5"] += 1
+                else:
+                    _round["lag_gt5"] += 1
                 continue
+            if _lag:
+                # 迟到一个周期内但还是收下了 —— 必须可见，否则
+                # 「宽限窗到底救回多少条」永远是个谜。
+                _round["lag_late_ok"] += 1
             _label = _P.variant_label(pl)
             _round["cand"] += 1
             _lab = _by_label.setdefault(
@@ -5579,7 +5644,11 @@ class DecisionEngine:
                 # `stats` 其它键同一种语言：`未启用` / `空` / `无时钟`）。
                 # 对不上的后果是界面显示 `checked` 这种半截英文。
                 for _k, _v in _round.items():
-                    stats["本轮:" + _ROUND_CN[_k]] = _v
+                    # ★ 查不到中文名就退回英文键，**不许抛**。
+                    #   原来直接 `_ROUND_CN[_k]` 索引，新增一个计数桶而忘了
+                    #   登记，就会在 `except` 里把**整张统计表**丢掉 ——
+                    #   观测代码自己变成静默失败源，正是它要防的那类 bug。
+                    stats["本轮:" + _ROUND_CN.get(_k, _k)] = _v
                 for _lbl, _c in _by_label.items():
                     stats["本轮:%s:候选" % _lbl] = _c["cand"]
                     stats["本轮:%s:落库" % _lbl] = _c["added"]
@@ -5592,11 +5661,17 @@ class DecisionEngine:
         # ★ 必须写清「检视 N 里有多少是历史计划、多少是本轮候选」。
         #   只说「1457 条被时钟丢了」会让人以为信号被扔掉，而历史计划
         #   本来就不该在本根落库 —— 那是全历史扫描的正常产物。
+        #: ★ 1+2：时钟偏移必须分桶可见，否则「丢了 1156 条」看不出差多少。
+        _lagtext = ("时钟偏移：无时钟 %d｜未来 %d｜2~5根 %d｜>5根 %d"
+                    "｜迟到但收下 %d"
+                    % (_round["lag_noclock"], _round["lag_future"],
+                       _round["lag_2_5"], _round["lag_gt5"],
+                       _round["lag_late_ok"]))
         _rtext = ("检视 %d（历史计划 %d｜候选 %d）｜"
-                  "自洽不过 %d｜重复 %d｜落库 %d"
+                  "自洽不过 %d｜重复 %d｜落库 %d｜%s"
                   % (_round["checked"], _round["clock_mismatch"],
                      _round["cand"], _round["invalid"], _round["dup"],
-                     _round["added"]))
+                     _round["added"], _lagtext))
         if added:
             logger.warning("[挂单] 采集到 %d 条新计划（bar_ts=%s）。本轮：%s",
                            added, cur15, _rtext)
@@ -5640,13 +5715,21 @@ class DecisionEngine:
                     if _tagged:
                         _why += "｜反包源：" + "；".join(
                             "%s=%d" % (k, v) for k, v in _tagged[:6])
+                # ★ 1+2（2026-12-08）：口径标签必须跟着扫描范围走。
+                #   扫描范围已被 `DETECT_LOOKBACK_15M` 收窄到最近 600 根 15m，
+                #   再写「全历史」就是观测面说谎 —— 而这条日志正是用来判
+                #   「到底有没有信号」的，口径标错比不写更坏。
                 logger.warning(
                     "[挂单] 本轮 0 条新计划（bar_ts=%s）。本轮：%s｜"
-                    "探测器累计 TOP（全历史，不是本轮）：%s",
-                    cur15, _rtext, _why or "（计划源未给出任何统计）")
+                    "探测器累计 TOP（近 %d 根 15m，不是本轮）：%s",
+                    cur15, _rtext, _detect_bars(),
+                    _why or "（计划源未给出任何统计）")
+                # ★ 口径同样要跟着扫描范围走 —— 落库文本也是观测面，
+                #   写「全历史」而实际只扫了 600 根，等于给库塞假信息。
                 self.db.log_risk("pending_no_plan",
-                                 "bar_ts=%s %s｜全历史TOP %s"
-                                 % (cur15, _rtext, _why[:360]))
+                                 "bar_ts=%s %s｜近%d根TOP %s"
+                                 % (cur15, _rtext, _detect_bars(),
+                                    _why[:360]))
             elif stats:
                 # ★ 2026-12-01 修：这里原来写 `now_ms`，而 `_pending_harvest`
                 #   的签名是 `(b15, b5=None)` —— **这个作用域里根本没有 now_ms**。

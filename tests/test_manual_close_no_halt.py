@@ -141,8 +141,15 @@ async def test_差额比槽还大_不许糊过去():
 
 
 @pytest.mark.asyncio
-async def test_平仓价未知时按入场价占位_不编价():
-    """成交流水没有价格 → 传 0 给 `_settle_close`，它用入场价占位、盈亏记 0。"""
+async def test_平仓价未知时不编价_记0且盈亏为空():
+    """成交流水没有价格 → 传 0 给 `_settle_close`：**价未知就别假装有价**。
+
+    ★★ 2026-12-09 改了这里的口径（原来是"用入场价占位、盈亏记 0"）：
+      事故 trades#129 的真实净亏是 -7.0979，而账本记成 -0.5092（只有手续费）
+      —— 因为平仓价被入场价占位，价差盈亏恒为 0，只剩手续费。
+      「占位」在报表里看起来像真数据，比留空更危险。
+      现在：exit_price=0（价未知）、盈亏列 NULL（没有结论）、标的价照记不进。
+    """
     eng = _engine({"pos": _slot(0.01, PX)})
     ok = await eng._align_manual_shrink(
         0.004, [{"qty": 0.004, "price": 0.0, "ts": 2000}], "why")
@@ -150,9 +157,12 @@ async def test_平仓价未知时按入场价占位_不编价():
     rows = eng.db.closed_trades
     assert rows, "应该有关账记录"
     for r in rows:
-        assert abs(float(r["exit_price"]) - PX) < 1e-6, \
-            "价未知时必须用入场价占位，不能是现价/0"
-        assert float(r["pnl_net"]) == 0.0, "价未知时盈亏必须记 0，不许编"
+        assert float(r["exit_price"]) == 0.0, (
+            "价未知时把入场价 %.2f 写进了 exit_price —— 又造了一条假平仓价" % PX)
+        assert int(r["exit_price_known"]) == 0, "价未知却标成可信"
+        assert r.get("pnl_net") is None, (
+            "价未知时盈亏列必须为空（写 0/-fee 都会被读成真实结果），实际 %r"
+            % (r.get("pnl_net"),))
 
 
 # ======================================================================

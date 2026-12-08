@@ -29,9 +29,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_theses (
@@ -463,8 +466,74 @@ class PendingThesisStore:
             pass
 
     # ---------------------------------------------------------------- 写
+    #: ★★ 2026-12-09：这些状态表示「这条预期已经不能重新武装了」。
+    #:   ARMED / EXPECTED 之前的两个前置状态 —— 一旦走到后面，往回写
+    #:   就等于宣布"那笔单还没挂出去 / 还没成交"，而交易所那头可能
+    #:   已经有了一张成交过的单，或者这笔仓已经平掉了。
+    _NO_REWIND_TO = ("ARMED", "EXPECTED")
+
+    def _block_state_rewind(self, thesis_id: str, want_state: str
+                            ) -> Optional[str]:
+        """★★ 2026-12-09：拦截「已有成交/平仓事实的行被写回 ARMED」。
+
+        事故（12-09，pending_theses 里的
+        "15m反包K|down|1796748300000|46287.7900" 那一行）：
+        它已经有 filled_ts（02:11:45）和 exit_ts（02:11:46@47763.2），
+        但 state 又被写回 **ARMED / 期望态**。后果不是显示不好看：
+
+          · 状态机认为"单还挂着"，于是每一轮都重算一次挂单/撤单/平仓；
+          · 平仓重试因此**永不终止**（界面上的「尝试 1/12」就是它）；
+          · 已成交的单被重新挂出去，等于同一笔风险下两次（反手开仓）。
+
+        ★ 判据只用**事实列**（filled_ts / exit_ts）与现有终态，
+          不看 note 的中文措辞 —— 自由文本不能当判据（T162 的教训）。
+        ★ 拒绝时**只拦 state 这一列**：其余字段（游标、锚点）照常写入。
+          整条拒绝会让状态机失去游标推进，反而制造新的冻结。
+
+        Returns: 实际应当写入的 state（要么是 want_state，要么是原值的回退）。
+        """
+        try:
+            cur = self._conn.execute(
+                "SELECT state, filled_ts, exit_ts FROM pending_theses"
+                " WHERE thesis_id=?", (str(thesis_id),)).fetchone()
+        except Exception:                           # noqa: BLE001
+            return want_state
+        if cur is None:
+            return want_state
+        old_state = str(cur[0] or "")
+        try:
+            filled_ts = int(cur[1] or 0)
+            exit_ts = int(cur[2] or 0)
+        except (TypeError, ValueError):
+            filled_ts = exit_ts = 0
+        want = str(want_state or "")
+        if want not in self._NO_REWIND_TO:
+            return want_state
+        from .thesis import TERMINAL_STATES
+        reason = ""
+        if filled_ts > 0:
+            reason = "filled_ts=%d" % filled_ts
+        elif exit_ts > 0:
+            reason = "exit_ts=%d" % exit_ts
+        elif str(old_state).upper() in {str(s).upper() for s in TERMINAL_STATES}:
+            reason = "state=%s 已是终态" % old_state
+        if not reason:
+            return want_state
+        logger.error(
+            "[挂单] 拒绝把 %s 的状态写回 %s（%s）—— 已有成交/平仓事实的行"
+            "不许重新武装，保持 %s", thesis_id, want, reason, old_state)
+        # 留痕只用日志：本模块只持有 pending_theses 这一个库，
+        # risk_events 在另一本账上（trades DB）—— 硬插会静默失败，
+        # 那种"以为留了痕其实没有"比不留更糟。
+        return old_state
+
     def upsert_thesis(self, row: Dict[str, Any]) -> None:
-        """把一条 thesis 的当前状态写进去（按 thesis_id 覆盖）。"""
+        """把一条 thesis 的当前状态写进去（按 thesis_id 覆盖）。
+
+        ★★ 2026-12-09：**状态迁移要守门**。已经有 filled_ts / exit_ts
+        的行不许被写回 ARMED / EXPECTED（见 `_block_state_rewind`，
+        事故见那段注释）。
+        """
         cols = ", ".join(FIELDS)
         marks = ", ".join("?" for _ in FIELDS)
         sets = ", ".join("%s=excluded.%s" % (f, f) for f in FIELDS)
@@ -481,7 +550,10 @@ class PendingThesisStore:
         marks2 = marks + ", " + ", ".join("?" for _ in extra)
         sets2 = sets + ", " + ", ".join("%s=excluded.%s" % (f, f) for f in extra)
         vals = [row.get(f, 0) for f in FIELDS]
-        vals += [row.get("state", "EXPECTED"), int(row.get("next_index", 0)),
+        # ★★ 2026-12-09：状态迁移守门（只影响 state 这一列，其余字段照写）。
+        _state = self._block_state_rewind(row["thesis_id"],
+                                          row.get("state", "EXPECTED"))
+        vals += [_state, int(row.get("next_index", 0)),
                  int(row.get("next_bar_ts") or 0),
                  row.get("armed_at_bar"), row.get("armed_at_sub_ts"),
                  int(row.get("horizon_min") or 0),

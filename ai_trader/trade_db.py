@@ -1011,6 +1011,18 @@ class TradeDB:
                         #   记第二遍**，必须留痕，不能静默吞掉（否则我们会以为
                         #   "从来没有重复"，就像这次一样没人发现）。
                         _fk = str(d.get("fill_key") or "")
+                        # ★★ 2026-12-09：一次 INSERT 就带着"已平仓"的行，
+                        #   也必须守同一条纪律 —— 有 exit_ts 但出场价未知时，
+                        #   盈亏列写 NULL，不写一个看起来可信的数字。
+                        #   （判据与下面 trade_close 那一支**同一个**：只在
+                        #    「有 exit_ts 且价未知」时清空，未平仓行不受影响。）
+                        _k_ins = 1 if (d.get("exit_ts")
+                                       and float(d.get("exit_price") or 0) > 0) else 0
+                        if d.get("exit_ts") and not _k_ins:
+                            _pg_ins = _pn_ins = None
+                        else:
+                            _pg_ins, _pn_ins = (d.get("pnl_gross"),
+                                                d.get("pnl_net"))
                         cur = c.execute(
                             ("INSERT OR IGNORE" if _fk else "INSERT") +
                             " INTO trades(symbol,side,qty,entry_ts,entry_price,"
@@ -1031,13 +1043,12 @@ class TradeDB:
                             (d["symbol"], d["side"], d["qty"], d["entry_ts"],
                              d["entry_price"], d.get("exit_ts"), d.get("exit_price"),
                              d.get("stop_price"), d.get("target_price"),
-                             d.get("pnl_gross"), d.get("fee", 0), d.get("pnl_net"),
+                             _pg_ins, d.get("fee", 0), _pn_ins,
                              d.get("mfe"), d.get("mae"), d.get("open_reason"),
                              d.get("close_reason"), d.get("decision_id"),
                              d.get("max_hold_bars"), int(d.get("paper", 1)),
                              d.get("strategy", ""), d.get("origin", ""), _fk,
-                             1 if (d.get("exit_ts") and float(d.get("exit_price") or 0) > 0)
-                             else 0,
+                             _k_ins,
                              # ★ 2026-12-08：thesis 归属必须落库，否则 pos 每 5 分钟重建一次就丢，
                              #   守卫（_thesis_in_pos）永久失效 → 同一笔成交被反复落账。
                              str(d.get("thesis_id") or "")))
@@ -1101,14 +1112,32 @@ class TradeDB:
                         if _k is None:
                             _k = 1 if d.get("exit_price") else 0
                         _k = 1 if int(_k) else 0
+                        # ★★ 2026-12-09：价未知（_k=0）时盈亏列一律写 **NULL**。
+                        #
+                        #   事故：12-09 trades#129（15m反包K 做空 0.022）
+                        #   exit_price 被写成入场价 46287.79、pnl_net=-0.5092
+                        #   （只减了手续费），而交易所的真实结果是
+                        #   -6.0764 的价差 + 1.0214 的费用 = **净亏 -7.10U**。
+                        #   6.6U 的真实亏损在账本里消失，且行内自相矛盾
+                        #   （价是假的、盈亏是"看起来可信"的小数）。
+                        #
+                        #   为什么要在这里再拦一道（引擎已经不再传了）：
+                        #   这一列是**写入侧的唯一收口**，将来任何新调用点
+                        #   （脚本、补账工具、对账兜底）都不会再造出
+                        #   「价未知但带着一个可信数字」的行。
+                        #   方向是单向的：真价永远比占位权威，反过来不行。
+                        if not _k:
+                            _pg = _pn = None
+                        else:
+                            _pg, _pn = d.get("pnl_gross"), d.get("pnl_net")
                         if _tid:
                             _cur.execute(
                                 "UPDATE trades SET exit_ts=?, exit_price=?, qty=?, pnl_gross=?,"
                                 " fee=?, pnl_net=?, mfe=?, mae=?, close_reason=?,"
                                 " stop_price=?, target_price=?, exit_price_known=? WHERE id=?",
                                 (d.get("exit_ts"), d.get("exit_price"), d.get("qty"),
-                                 d.get("pnl_gross"),
-                                 d.get("fee", 0), d.get("pnl_net"), d.get("mfe"),
+                                 _pg,
+                                 d.get("fee", 0), _pn, d.get("mfe"),
                                  d.get("mae"),
                                  d.get("close_reason"), d.get("stop_price"),
                                  d.get("target_price"), _k, int(_tid)))
@@ -1120,8 +1149,8 @@ class TradeDB:
                                 " WHERE id=(SELECT id FROM trades WHERE entry_ts=? AND side=?"
                                 "            AND exit_ts IS NULL ORDER BY id DESC LIMIT 1)",
                                 (d.get("exit_ts"), d.get("exit_price"), d.get("qty"),
-                                 d.get("pnl_gross"),
-                                 d.get("fee", 0), d.get("pnl_net"), d.get("mfe"),
+                                 _pg,
+                                 d.get("fee", 0), _pn, d.get("mfe"),
                                  d.get("mae"),
                                  d.get("close_reason"), d.get("stop_price"),
                                  d.get("target_price"), _k,

@@ -84,6 +84,14 @@ REVERSE_OPEN = "REVERSE_OPEN"
 #: 减风险相关的矛盾
 NO_SUCH_ORDER = "NO_SUCH_ORDER"
 ALREADY_GONE = "ALREADY_GONE"
+#: ★★ 2026-12-09：挂单已不在簿，且**回读持仓**证明确实成交了。
+#
+#   ALREADY_GONE 的旧措辞是「多为已成交/已撤」—— 那是猜。而猜错的方向很糟：
+#   把「已成交」当「已撤」，本地账本被补成 CANCELED，真实成交就此消失，
+#   引擎还会一遍遍重试同一件事（生产事件流里反复出现
+#   ORDER_CONFLICT 放行 ALREADY_GONE | cancel | AI-pend-... 这一条）。
+#   所以这条判据要有一个**有证据的**版本：先看持仓，再看结论。
+GONE_FILLED = "GONE_FILLED"
 MANUAL_NO_WARRANT = "MANUAL_NO_WARRANT"
 REDUCE_ONLY_CANCEL = "REDUCE_ONLY_CANCEL"
 
@@ -121,6 +129,12 @@ class Verdict:
     code: str = OK
     severity: str = ALLOW
     detail: str = ""
+    #: ★★ 2026-12-09：这个结论要求账本写什么状态。
+    #
+    #   `None` = 没意见（调用方按自己的成功语义写 CANCELED）；
+    #   `""`   = **明确不写** —— 证据不足，绝不许把本地状态推进成终态
+    #            （"在拿到交易所定论前不许结案"这条纪律的落地点）。
+    ledger_status: Optional[str] = None
 
     @property
     def allowed(self) -> bool:
@@ -197,6 +211,13 @@ class Facts:
     exchange_alive: Set[str] = None                # type: ignore[assignment]
     positions: List[Dict[str, Any]] = None         # type: ignore[assignment]
     open_orders: int = 0
+    #: ★★ 2026-12-09：`positions` 是**真的空仓**，还是**没取到**？
+    #
+    #   两者在旧结构里长得一模一样（都是空列表），而它们要推出的结论正好相反：
+    #   真空仓 + 出场单不在簿 → 那张单成交了（仓位被它平掉了）；
+    #   没取到 → 什么都不能推，绝不许拿"不知道"去把账本补成终态。
+    #   所以"我取过持仓了"必须是一份**显式的**事实，而不是由空列表去暗示。
+    positions_known: bool = False
 
     def __post_init__(self) -> None:
         # frozen dataclass 不能直接赋值，用 object.__setattr__ 归一默认值
@@ -329,6 +350,32 @@ def judge_place(req: Dict[str, Any], facts: Facts) -> Verdict:
 
 # --------------------------------------------------------------- 撤单
 
+def exit_order_fill_evidence(facts: Facts, row: Dict[str, Any]) -> Optional[bool]:
+    """★★ 2026-12-09：这张**出场单**到底成交了没有？只看持仓，不看挂单簿。
+
+    返回 True = 有证据说明它成交了（它守护的仓位已经不在了）；
+         False = 仓位还在 → 那张单是撤了/过期了，不是成交；
+         None  = 证明不了（没取到持仓、或这张不是减风险单）。
+
+    ★ 为什么必须有这条：挂单簿只回答「现在还挂着吗」，它**不回答**
+      「为什么不在」—— 已成交和已撤在挂单簿里长得完全一样。
+      把两者混为一谈，方向恰好是危险的那一边：已成交被记成已撤，
+      账本补成 CANCELED，真实成交从此没有痕迹，引擎还会反复重试。
+
+    ★ 为什么只对 reduce_only / 带止损的**减风险单**下结论：
+      开仓单不在簿时，"账户里有净持仓"分不清是我这一单成交了、
+      还是别人的手工仓（2026-11-24 事故的教训：账户级净持仓不证明归属）。
+      减风险单没有这个歧义 —— 它的成交结果就是仓位变小或消失。
+    """
+    if not getattr(facts, "positions_known", False):
+        return None                    # 没取到持仓 ≠ 空仓，什么都不能推
+    reduce_only = bool(row.get("reduce_only"))
+    has_stop = _num(row.get("stop_price")) > 0
+    if not (reduce_only or has_stop):
+        return None
+    return facts.net_position() == ""
+
+
 def judge_cancel(req: Dict[str, Any], facts: Facts) -> Verdict:
     """判一笔**撤单**请求。
 
@@ -369,8 +416,33 @@ def judge_cancel(req: Dict[str, Any], facts: Facts) -> Verdict:
         return Verdict(NO_SUCH_ORDER, WARN,
                        "账本与交易所都没有 %s —— 撤一张不存在的单" % cid)
     if cid and known and not alive_on_ex:
+        # ★★ 2026-12-09：不再用「多为已成交/已撤」这种猜法下结论。
+        #
+        #   旧实现只凭挂单簿就返回 ALREADY_GONE，调用方（网关）拿到
+        #   「目的达成」就把账本补成 CANCELED —— 于是一张**已经成交**的
+        #   单子在本地被记成"撤掉了"，成交事实消失；而引擎若在等它撤掉
+        #   才继续（撤旧挂新 / 幽灵单清理），就会一遍遍重试同一件事。
+        #
+        #   现在按证据分三档：
+        #     · 减风险单 + 持仓已不在 → GONE_FILLED（已成交，必须按成交记账）
+        #     · 减风险单 + 持仓还在   → ALREADY_GONE（确实是撤了/过期了）
+        #     · 证明不了             → ALREADY_GONE，但**不许推进账本终态**
+        filled = exit_order_fill_evidence(facts, row)
+        if filled is True:
+            return Verdict(GONE_FILLED, WARN,
+                           "%s 已不在挂单簿，且它守护的持仓已不在"
+                           " → 判为**已成交**（不得记成撤销）" % cid,
+                           ledger_status="FILLED")
+        if filled is False:
+            return Verdict(ALREADY_GONE, WARN,
+                           "%s 已不在挂单簿，但持仓仍在"
+                           " → 判为已撤/已过期（不是成交）" % cid,
+                           ledger_status="CANCELED")
         return Verdict(ALREADY_GONE, WARN,
-                       "%s 账本记着但交易所已不在挂单簿（多为已成交/已撤）" % cid)
+                       "%s 账本记着但交易所已不在挂单簿，持仓无法证明"
+                       "（取不到持仓或不是减风险单）→ 不下结论、账本保持原状"
+                       % cid,
+                       ledger_status="")
     return Verdict(OK, ALLOW, "")
 
 

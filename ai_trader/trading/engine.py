@@ -1390,6 +1390,45 @@ def _should_book_fill(new_state, prog) -> bool:
         return False
 
 
+def _should_roll_back_terminal(p_state, row, pos_qty, closed_now,
+                               terminal_states) -> bool:
+    """★★ 2026-12-09：状态机推出终态、而引擎没有仓位事实时，能不能回退到 ARMED？
+
+    返回 True = 允许回退（重新判）；False = **保持终态**。
+
+    事故（12-09，pending_theses 里的
+    "15m反包K|down|1796748300000|46287.7900"）：
+    该行已有 filled_ts=02:11:45、exit_ts=02:11:46@47763.2，却因为
+    "self.pos 为空"被回退成 ARMED。而 self.pos 为空有两种含义：
+      ① 这笔仓从来没成交（真该退回重新判）；
+      ② **这笔仓刚刚/早就被平掉了**（平仓路径末尾会把 self.pos 置 None）。
+    旧判据只看仓位，把 ② 也当成 ① → 平仓重试永不终止（「尝试 1/12」），
+    已成交的单还会被重新挂出去（同一笔风险下两次）。
+
+    判据只用**事实列**（filled_ts / exit_ts），不看 note 的中文措辞。
+    """
+    try:
+        if str(p_state or "") not in set(terminal_states or ()):
+            return False
+    except TypeError:
+        return False
+    try:
+        if float(pos_qty or 0.0) > 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if closed_now:
+        return False                      # 本轮刚合法平掉，终态成立
+    try:
+        if int(row.get("filled_ts") or 0) > 0:
+            return False                  # 已成交过：不许重新武装
+        if int(row.get("exit_ts") or 0) > 0:
+            return False                  # 已平仓过：不许重新武装
+    except (TypeError, ValueError):
+        return False                      # 判据读不出来时保守：保持终态
+    return True
+
+
 def _batch_has_terminal_cancel(actions) -> bool:
     """本批动作里是否有「终止性撤单」—— 有的话就不该再挂单。
 
@@ -2392,9 +2431,12 @@ class DecisionEngine:
         并把没消耗掉的 lot 留在 `pos["lots"]` 里 —— 下一腿接着用。
 
         `exit_price` 传 0/None 表示**平仓价未知**（对账发现交易所已无此仓、
-        又查不到我方平仓单的成交价）。此时每一腿按**自己的入场价**占位、
-        盈亏记 0 —— 绝不编一个价出来。这条路径以前只关一行，
-        剩下的腿会永远开着，重启后变成"库里有仓、交易所没有"的幽灵仓。
+        又查不到我方平仓单的成交价）。此时：exit_price 写 **0**（**不再**用
+        入场价占位，见 2026-12-09 trades#129 事故）、盈亏列写 **NULL**、
+        close_reason 前置「出场价未知·盈亏未计」。绝不编一个价出来。
+
+        这条路径以前只关一行，剩下的腿会永远开着，重启后变成
+        "库里有仓、交易所没有"的幽灵仓。
         """
         side = str(pos.get("side") or "long")
         d = 1 if side.lower() == "long" else -1
@@ -2419,6 +2461,15 @@ class DecisionEngine:
             plan.append({"lot": l, "q": q})
 
         exit_ts = int(exit_ts or (time.time() * 1000))
+        # ★★ 2026-12-09：价未知的平仓行必须在 close_reason 上**前置**标记。
+        #   标记放前面是因为这一列会被 [:200] 截断 —— 写在尾巴上的说明
+        #   会被真正的理由挤掉，最后又变成"一句话都看不出来"。
+        _reason_txt = str(close_reason or "")
+        if not bool(exit_price):
+            _reason_txt = ("【出场价未知·盈亏未计，仅记录手续费】%s"
+                           % _reason_txt)[:200]
+        else:
+            _reason_txt = _reason_txt[:200]
         best = float(pos.get("best") or pos.get("entry") or 0.0)
         worst = float(pos.get("worst") or pos.get("entry") or 0.0)
         g_tot = f_tot = n_tot = 0.0
@@ -2426,18 +2477,33 @@ class DecisionEngine:
         for item in plan:
             l, q = item["lot"], item["q"]
             if q > 1e-12:
-                # ★ 平仓价未知（0/None）：按这一腿自己的入场价占位，盈亏 0。
+                # ★★ 2026-12-09：平仓价未知（0/None）时**不许把入场价写进
+                #   exit_price**，也不许把盈亏算成一个可信的数字。
+                #
+                #   事故（12-09 trades#129，15m反包K 做空 0.022）：
+                #     真实  入场 46291.50（01:00:11）/ 出场 46567.70（01:24:14）
+                #            realizedPnl -6.0764 + 费 1.0214 → 真亏 -7.10U
+                #     账本  exit_price=46287.79（= 入场价）、pnl_net=-0.5092
+                #            （只有手续费），close_reason 还写着"按入场价占位"。
+                #   于是 6.6U 的真实亏损在账面上消失了，而任何按 exit_price
+                #   复盘的人都会读到一条**看起来像真平仓价**的假价格。
+                #
+                #   现在的口径（三条同时成立）：
+                #     ① exit_price 写 **0**（= 价未知，不伪装成价）
+                #     ② pnl_gross / pnl_net 写 **NULL**（没有数字，不是"打平"）
+                #     ③ close_reason 前置标记，一眼看出"这笔没结算"
+                #   手续费是**真的花了**，照记（fee 列），不因为价未知就丢掉。
                 _known = bool(exit_price)
-                _px = float(exit_price) if _known else float(l["entry"])
+                _px = float(exit_price) if _known else 0.0
                 # 开仓费按这一腿自己承担的部分摊（部分平仓时按比例）
                 _of = float(l["fee"]) * (q / float(l["qty"])) \
                     if float(l["qty"]) > 0 else 0.0
                 # 平仓费按实际卖出量摊
                 _cf = abs(float(fill_fee or 0.0)) * (q / consumed) \
                     if consumed > 0 else 0.0
-                g = (_px - float(l["entry"])) * q * d
+                g = (_px - float(l["entry"])) * q * d if _known else 0.0
                 f = _of + _cf
-                n = g - f
+                n = (g - f) if _known else 0.0
                 g_tot += g
                 f_tot += f
                 n_tot += n
@@ -2469,11 +2535,17 @@ class DecisionEngine:
                         "exit_price_known": 1 if _known else 0,
                         "stop_price": pos.get("stop"),
                         "target_price": pos.get("target"),
-                        "pnl_gross": round(g, 6), "fee": round(f, 6),
-                        "pnl_net": round(n, 6),
+                        # ★★ 2026-12-09：价未知时盈亏列写 **None**（NULL），
+                        #   不写 0、不写 -fee。0 会被读成"打平"，-fee 会被读成
+                        #   "小亏一点"—— 两者都是**看起来可信的假数字**，而
+                        #   12-09 那笔真亏 -7.10U 正是这么变成 -0.51U 的。
+                        #   NULL 在 SQL 里 SUM/AVG 直接跳过，语义就是"没有结论"。
+                        "pnl_gross": (round(g, 6) if _known else None),
+                        "fee": round(f, 6),
+                        "pnl_net": (round(n, 6) if _known else None),
                         "mfe": _mfe, "mae": _mae,
                         "open_reason": str(pos.get("open_reason") or "")[:300],
-                        "close_reason": str(close_reason)[:200],
+                        "close_reason": _reason_txt,
                         "paper": int(paper), "strategy": strategy,
                     })
                 except Exception as e:                # noqa: BLE001
@@ -7991,18 +8063,40 @@ class DecisionEngine:
             #   正确判据：本轮真的执行过 `close`（`placed` 里出现 "close"）
             #   就说明仓位是被**我们**合法平掉的，终态成立。
             _closed_now = "close" in placed
+            # ★★★ 2026-12-09：回退判据抽成 `_should_roll_back_terminal`
+            #   （见该函数的注释）。核心一条：**这一行已经有 filled_ts /
+            #   exit_ts 时绝不许回退到 ARMED** —— 有事实的行退回"等成交"
+            #   会让平仓重试永不终止（生产界面「尝试 1/12」），
+            #   同一笔已成交的单还会被重新挂出去。
+            _roll_back = _should_roll_back_terminal(
+                _p_state, row, (self.pos or {}).get("qty"), _closed_now,
+                (_T.CLOSED_TP, _T.CLOSED_SL, _T.CLOSED_THESIS))
             if (str(_p_state) in (_T.CLOSED_TP, _T.CLOSED_SL,
                                  _T.CLOSED_THESIS)
                     and not float((self.pos or {}).get("qty") or 0.0)
                     and not _closed_now):
-                logger.error(
-                    "[挂单] %s 状态机推出终态 %s，但引擎没有对应的仓位事实"
-                    " → 拦截（不落终态，退回 ARMED 重新判）",
-                    tid, _p_state)
-                self.db.log_risk(
-                    "pending_terminal_without_position",
-                    "%s: 状态机给出 %s，但 self.pos 为空" % (tid, _p_state))
-                _p_state = _T.ARMED
+                if _roll_back:
+                    logger.error(
+                        "[挂单] %s 状态机推出终态 %s，但引擎没有对应的仓位事实"
+                        " → 拦截（不落终态，退回 ARMED 重新判）",
+                        tid, _p_state)
+                    self.db.log_risk(
+                        "pending_terminal_without_position",
+                        "%s: 状态机给出 %s，但 self.pos 为空" % (tid, _p_state))
+                    _p_state = _T.ARMED
+                else:
+                    logger.error(
+                        "[挂单] %s 状态机推出终态 %s，但 self.pos 为空"
+                        "（filled_ts=%s exit_ts=%s）→ **不回退 ARMED**："
+                        "这一行已有成交/平仓事实，回退会让平仓重试永不终止",
+                        tid, _p_state, row.get("filled_ts"),
+                        row.get("exit_ts"))
+                    self.db.log_risk(
+                        "pending_terminal_kept_with_fact",
+                        "%s: 状态机给出 %s，self.pos 为空，但有成交/平仓事实"
+                        "（filled_ts=%s exit_ts=%s）→ 保持终态"
+                        % (tid, _p_state, row.get("filled_ts"),
+                           row.get("exit_ts")))
             if failed_place:
                 _p_state = _T.EXPECTED
                 _p_armed = None
@@ -8411,6 +8505,31 @@ class DecisionEngine:
           状态机误判成交是**危险**的（会凭空给一个不存在的仓位挂保护单），
           必须留痕，不能只是悄悄改回去。
         """
+        # ★★ 2026-12-09：**双保险**。调用方（_attribute_own_fills）已经
+        #   只在 filled_ts=0 时才调这里；但本函数是引擎的公开方法，
+        #   selfcheck / 补单脚本也可能直接调 —— 判据写在**函数自己身上**
+        #   才算数（这一个仓库里「调用方保证了」已经失效过很多次）。
+        #
+        #   有 filled_ts / exit_ts 的行 = 这笔仓确实成交过（甚至已经平了），
+        #   把它写回 ARMED 会让状态机重新挂单、重新平仓（平仓重试永不终止）。
+        try:
+            _f = int(row.get("filled_ts") or 0)
+            _x = int(row.get("exit_ts") or 0)
+        except (TypeError, ValueError):
+            _f = _x = 0
+        if _f > 0 or _x > 0:
+            logger.error(
+                "[对账] 拒绝把 %s 改回 ARMED：已有成交/平仓事实"
+                "（filled_ts=%s exit_ts=%s）—— 交易所状态 %r 与成交事实"
+                "冲突时必须人工核查，不许重新武装", tid, _f, _x, ex_status)
+            try:
+                self.db.log_risk(
+                    "pending_false_fill_refused",
+                    "%s: filled_ts=%s exit_ts=%s 交易所状态=%r"
+                    % (tid, _f, _x, ex_status))
+            except Exception:                        # noqa: BLE001
+                pass
+            return
         try:
             row = dict(row)
             row["state"] = "ARMED"
@@ -10295,11 +10414,58 @@ class DecisionEngine:
         ok = await fn(client_id=cid,
                       **_kw_if_accepted(fn, reason="state"))
         if ok:
-            logger.info("[挂单] %s 已撤单（%s）", tid, getattr(act, "reason", ""))
-        else:
-            logger.error("[挂单] %s 撤单失败（%s）", tid, getattr(act, "reason", ""))
-            self.db.log_risk("pending_cancel_failed", tid)
-        return bool(ok)
+            logger.info("[挂单] %s 已撤单（%s）", tid,
+                        getattr(act, "reason", ""))
+            return True
+        # ★★ 2026-12-09：撤单被拒 / 说"不在簿"时，**先问交易所这张单的下场**，
+        #   不要把"挂单已不在簿"直接当成"撤单失败"。
+        #
+        #   挂单簿只回答「现在还挂着吗」，不回答「为什么不在」。已成交和
+        #   已撤在挂单簿里长得一模一样，而把已成交当成失败的方向最糟：
+        #   状态机每一轮重试同一个动作（界面「尝试 1/12」就是这么来的），
+        #   已成交的单被当成"还挂着"重新挂出去 → 同一笔风险下两次。
+        #
+        #   定论只信交易所：按 client_id 点查这张单（不是拉挂单簿）——
+        #   成交过的单不在簿上，但点查永远查得到 status/executedQty。
+        _filled = await self._cancel_says_filled(tid)
+        _reprice = str(getattr(act, "reason", "") or "") == "thesis_chase"
+        if _filled and not _reprice:
+            logger.error(
+                "[挂单] %s 撤单被拒，但交易所明确这张单**已经成交** →"
+                " 目的已达成（不该当撤单失败重试），成交由对账落账", tid)
+            self.db.log_risk(
+                "pending_cancel_target_already_filled",
+                "%s: reason=%s" % (tid, getattr(act, "reason", ""))[:200])
+            return True
+        if _filled and _reprice:
+            # 抬价路径：撤旧必须真撤成功才能挂新。这笔单其实已经成交了，
+            # **绝不能**再挂一张 → 返回 False（不挂新单），并大声留痕。
+            logger.error(
+                "[挂单] %s 抬价前撤单发现旧单**已成交** → 不挂新单"
+                "（否则同一笔风险下两次）", tid)
+            self.db.log_risk(
+                "pending_chase_cancel_but_filled", tid)
+            return False
+        logger.error("[挂单] %s 撤单失败（%s）", tid,
+                     getattr(act, "reason", ""))
+        self.db.log_risk("pending_cancel_failed", tid)
+        return False
+
+    async def _cancel_says_filled(self, tid: str) -> bool:
+        """★ 2026-12-09：撤单失败时，交易所是不是其实已经成交了？
+
+        判据只认交易所的**单**（status=FILLED 或 executedQty>0）。
+        查不到 / 执行器不支持 / 抛异常 → False（= 不知道，按没成交处理，
+        照旧重试）。「不知道」绝不能当成「成交」，也不能当成「撤不掉」——
+        两种误判各有各的代价，但把它当成成交会伪造一笔平仓。
+        """
+        try:
+            st, got = await pending_own_order_probe(self.ex, tid)
+        except Exception as e:                           # noqa: BLE001
+            logger.warning("[挂单] %s 撤单后回读交易所失败（按未成交处理）：%s",
+                           tid, e)
+            return False
+        return bool(got > 0 or str(st or "").upper() in _FILLED_STATES)
 
     async def _pending_chase_working_order(self, cid: str, cache=None):
         """拿到这条 thesis **当前真实挂在交易所上**的那张单（查不到返回 None）。

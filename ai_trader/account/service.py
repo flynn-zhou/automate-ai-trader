@@ -180,6 +180,10 @@ class AccountService:
             ledger=ledger,
             exchange_alive=alive,
             positions=list(snap.get("positions") or []),
+            # ★★ 2026-12-09：空列表有两种含义（真空仓 / 没取到），
+            #   而它们要推出的结论正好相反。只有镜像**给出了**持仓字段
+            #   才敢说"我知道现在是空仓"（见 consistency.Facts 的注释）。
+            positions_known=("positions" in snap),
             open_orders=len([o for o in orders
                              if str(o.get("status") or "").upper()
                              in CN.WORKING_STATUS]),

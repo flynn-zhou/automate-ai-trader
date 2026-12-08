@@ -418,12 +418,32 @@ class OrderGateway:
             self.stats["cancelled"] = self.stats.get("cancelled", 0) + 1
             if cid:
                 # ★ 这里只改状态，不动别的字段；且只对账本里已有的行生效。
-                #   `ALREADY_GONE` 也走这里：本来就不在挂单簿，账本补成终态，
-                #   否则账本会永远认为那张单还活着（幽灵单的来源）。
-                try:
-                    self._store_ledger_status(cid, "CANCELED")
-                except Exception:
-                    logger.debug("[网关] 撤单后回写账本失败", exc_info=True)
+                #
+                # ★★ 2026-12-09：**不许无条件补成 CANCELED**。
+                #
+                #   旧实现把「本来就不在挂单簿」一律当成"撤掉了"，账本补成
+                #   CANCELED —— 而挂单簿只回答「现在还挂着吗」，不回答
+                #   「为什么不在」。已成交与已撤在挂单簿里长得一模一样，
+                #   猜错的方向恰好是危险的那一边：真实成交被本地抹成"撤销"，
+                #   之后对账看到交易所有平、本地没记，只能硬停。
+                #
+                #   现在由判据按**持仓**给结论（consistency.judge_cancel）：
+                #     FILLED  → 已成交，账本必须说实话
+                #     CANCELED→ 有证据说明确实撤了/过期了
+                #     ""     → 证据不足，**保持原状**（不推进终态）+ 大声留痕
+                _st = (v.ledger_status if v.ledger_status is not None
+                       else "CANCELED")
+                if _st:
+                    try:
+                        self._store_ledger_status(cid, _st)
+                    except Exception:
+                        logger.debug("[网关] 撤单后回写账本失败", exc_info=True)
+                else:
+                    logger.warning(
+                        "[网关] 撤单 %s：%s —— 证据不足，账本状态保持原状"
+                        "（不推进终态，下一轮据持仓再判）", cid, v.code)
+                    self._op(cid, _AFTER, "cancel_undecided", cid,
+                             detail="verdict=%s 不写账本" % v.code)
             self._emit(EV.local_event(
                 EV.ORDER_CANCELED,
                 self._cancel_text(cid, order_id, v),

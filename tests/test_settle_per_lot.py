@@ -178,7 +178,19 @@ def test_unknown_exit_price_closes_every_lot():
     读到它 → 「库里有仓、交易所没有」的幽灵仓 → 又一次接管。
     这是分笔记账引入的新风险面，必须钉住。
 
-    同时：绝不允许为了凑数编一个平仓价 —— 按各腿自己的入场价占位、盈亏 0。
+    同时：绝不允许为了凑数编一个平仓价。
+
+    ★★ 2026-12-09 改了这里的口径（原来是"按各腿自己的入场价占位、盈亏 0"）。
+    理由是一笔真实事故（trades#129，15m反包K 做空 0.022）：
+
+        真实  入场 46291.50 / 出场 46567.70 → 净亏 -7.0979
+        账本  exit_price = 46287.79（入场价）、pnl_net = -0.5092（只有手续费）
+
+    「按入场价占位」做的不只是记错价：它让 exit_price 这一列里同时装着
+    "真平仓价"和"看起来像平仓价的入场价"，任何按它复盘的统计都在读假数据；
+    而「盈亏 0 / 只扣手续费」在报表里看起来像真的。现在：
+
+        exit_price = 0（价未知）   pnl_gross = pnl_net = None（没有结论）
     """
     st = _Stub()
     pos = {"side": "long", "qty": 0.01, "entry": 58000.0, "entry_ts": 1,
@@ -190,8 +202,12 @@ def test_unknown_exit_price_closes_every_lot():
     rows = st.db.closes
     assert len(rows) == 2, "两腿都得关，否则剩下的那行永远开着"
     for r in rows:
-        assert float(r["pnl_gross"]) == pytest.approx(0.0)
-        assert float(r["exit_price"]) == pytest.approx(float(r["entry_price"])), \
-            "价未知时只能按该腿自己的入场价占位，不许编一个价"
+        assert r["pnl_gross"] is None and r["pnl_net"] is None, (
+            "价未知却写了一个可信的盈亏 %r/%r"
+            % (r["pnl_gross"], r["pnl_net"]))
+        assert float(r["exit_price"]) == 0.0, (
+            "价未知时 __不许__ 拿该腿的入场价占位（那会造出一条假平仓价），"
+            "实际 %r" % (r["exit_price"],))
+        assert int(r["exit_price_known"]) == 0
     assert g == pytest.approx(0.0)
     assert "lots" not in pos, "全平之后槽里不该再留 lot"

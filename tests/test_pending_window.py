@@ -73,9 +73,15 @@ def liner(spec):
 
 # ---------------------------------------------------------------- 窗口构建
 
-def test_window_is_the_breakout_plus_the_forming_stretch():
-    """突破那根 + 后面跟着的 forming 段 = 一段窗口。"""
-    # 突破那根必须**带量**，否则窗口根本不开（见下一条测试）
+def test_window_starts_at_first_forming_bar():
+    """★ LA2（2026-12-08 用户裁决 D2=甲）：窗口从**第一根 forming** 开始，
+    不再回填到突破根。
+
+    为什么必须改：判断「这个突破后面有没有长出新区间」得等突破根的**下一根**
+    tag。也就是说窗口最早只能在突破根 +1h 才可知，旧口径却把 start_ms 打回
+    突破根 —— 回测于是能在「窗口此刻还不存在」的那一小时里开仓
+    （45 个窗口 45/45 在突破当根算不出来，17% 的槽位在这个盲区）。
+    """
     h = hours([1000.0, 1000.0, 900.0, 880.0, 870.0, 870.0],
               [1000.0, 1000.0, 9000.0, 1000.0, 1000.0, 1000.0])
     tag_of = tagger({2: ("突破", P.DOWN), 3: ("forming", P.DOWN),
@@ -84,9 +90,24 @@ def test_window_is_the_breakout_plus_the_forming_stretch():
     assert len(wins) == 1, wins
     w = wins[0]
     assert w.direction == P.DOWN
-    assert w.start_ms == T0 + 2 * HOUR, "窗口必须从突破那根开始"
+    assert w.start_ms == T0 + 3 * HOUR, "窗口必须从第一根 forming 开始（不是突破根）"
     assert w.end_ms == T0 + 5 * HOUR, "窗口到 forming 段结束（右开）"
     assert w.contains(T0 + 4 * HOUR)
+    # 突破根本身**不在**窗口内 —— 那一刻窗口还不可知。
+    assert not w.contains(T0 + 2 * HOUR)
+
+
+def test_legacy_breakout_start_kept_for_comparison():
+    """`start_at="breakout"` 保留旧口径，只为回放/对照，生产不再走它。"""
+    h = hours([1000.0, 1000.0, 900.0, 880.0, 870.0, 870.0],
+              [1000.0, 1000.0, 9000.0, 1000.0, 1000.0, 1000.0])
+    tag_of = tagger({2: ("突破", P.DOWN), 3: ("forming", P.DOWN),
+                     4: ("forming", P.DOWN)})
+    wins = P.build_open_windows(h, tag_of, liner({2: 950.0}),
+                                start_at="breakout")
+    assert len(wins) == 1
+    assert wins[0].start_ms == T0 + 2 * HOUR
+    assert wins[0].contains(T0 + 2 * HOUR)
 
 
 def test_a_breakout_without_volume_opens_no_window():

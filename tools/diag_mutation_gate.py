@@ -2391,6 +2391,47 @@ MUTATIONS = [
         "开口窗口退回闭合 → 形成过程中更新的 15m 又被判在窗口外，通路恢复空转",
         "tests/test_window_open_ended.py",
     ),
+    (
+        # ★ 2026-12-08（审计 LA1）：量能闸又向突破根**之后**看 2 小时。
+        #   这是本次审计最贵的一处前视：20% 的窗口纯靠「之后才发生的量」成立。
+        "审计LA1_量能闸又偷看未来",
+        "ai_trader/trading/pending_plan.py",
+        "            near_hi = min(len(all_vols), i + _vf + 1)",
+        "            near_hi = min(len(all_vols), i + _vf + 3)",
+        "回测窗口又建立在未来成交量上（截断不变式会红）",
+        "tests/test_lookahead_invariant.py",
+    ),
+    (
+        # ★ 2026-12-08（审计 LA2）：窗口起点又回填到突破根。
+        #   那一刻窗口还不可知（要等下一根 tag），回测会多算 17% 的槽位。
+        "审计LA2_窗口起点又回填突破根",
+        "ai_trader/trading/pending_plan.py",
+        "                if str(start_at) == \"forming\" and _first_forming is not None:",
+        "                if False:",
+        "窗口起点退回突破根：在「窗口还不存在」的那一小时里就能开仓",
+        "tests/test_lookahead_invariant.py",
+    ),
+    (
+        # ★ 2026-12-08（审计 A3）：对账被跳过时不再回传 False。
+        #   调用方会把「没抛异常」当成「对账通过」，一次都没对账就把硬停清掉。
+        "审计A3_跳过对账不回传False",
+        "ai_trader/trading/engine.py",
+        "            return False\n        self._reconciling = True",
+        "            return\n        self._reconciling = True",
+        "账实不符硬停可以在「一次对账都没跑」时被解除，且回报 reconciled:true",
+        "tests/test_audit_p0_security_2026_12_08.py",
+    ),
+    (
+        # ★ 2026-12-08（审计 A4 补）：INSERT 不写 exit_price_known。
+        #   这一列 DEFAULT 0，于是所有新交易都被当成「出场价未知」的行，
+        #   A4 的胜率过滤会把它们全部排除 —— 胜率变成 0 笔。
+        "审计A4_新交易不写出场价已知标记",
+        "ai_trader/trade_db.py",
+        "                             1 if (d.get(\"exit_ts\") and float(d.get(\"exit_price\") or 0) > 0)",
+        "                             0 if (d.get(\"exit_ts\") and float(d.get(\"exit_price\") or 0) > 0)",
+        "所有新成交都落成占位行，大屏战绩变成 0 笔",
+        "tests/test_adopted_position_not_managed.py",
+    ),
 ]
 
 

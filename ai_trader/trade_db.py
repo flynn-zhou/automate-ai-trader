@@ -14,7 +14,7 @@ import queue
 import sqlite3
 import threading
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -737,7 +737,7 @@ class TradeDB:
                 "trades.fill_key 唯一索引建不起来（重复记账这道闸现在是关着的）：%s", e)
             try:
                 self._conn.execute(
-                    "INSERT INTO risk(ts,kind,detail) VALUES(?,?,?)",
+                    "INSERT INTO risk_events(ts,kind,detail) VALUES(?,?,?)",
                     (int(time.time() * 1000), "trade_fill_index_missing",
                      str(e)[:200]))
                 self._conn.commit()
@@ -908,6 +908,12 @@ class TradeDB:
     def _writer(self) -> None:
         batch: List[tuple] = []
         last = time.time()
+        # ★ B7（2026-12-08 审计）：历史表保留策略（每天最多跑一次）。
+        #   生产实测：`decisions` 约 0.7 万行/天（255867 行 / 897 小时）、
+        #   `equity` 已 53 万行，而**全代码没有任何 prune/VACUUM**
+        #   （只有 `scan_stats` 留 2000 行）。这张库只增不减，磁盘与
+        #   查询都会随时间变慢，而它躺在生产机上没人看。
+        _last_prune = 0.0
         while not self._stop.is_set() or not self._q.empty():
             try:
                 batch.append(self._q.get(timeout=0.2))
@@ -920,6 +926,14 @@ class TradeDB:
             self._flush(batch)
             batch = []
             last = time.time()
+            # 节流判据放在 flush 之后：先写完再做维护，别让清理拖慢落库。
+            now = time.time()
+            if now - _last_prune > 86400:
+                _last_prune = now
+                try:
+                    self.prune_history()
+                except Exception:                        # noqa: BLE001
+                    logger.error("trade_db 历史裁剪失败", exc_info=True)
         if batch:
             self._flush(batch)
 
@@ -927,294 +941,367 @@ class TradeDB:
         c = self._conn
         if not c:
             return
+        # ★ B2（2026-12-08 审计）：**单条失败不许连坐整批**。
+        #
+        #   旧写法是「一个 try 包住整个 for 循环 + 一次 commit」，于是任意一条
+        #   插失败（字段缺失、约束冲突、值超范围）都会把**同批剩余的全部**
+        #   一起丢掉 —— 而且只留一条 ERROR 日志，丢了多少根本看不出来。
+        #   这批里有审计要用的 decision / risk 事件，丢了就是审计链断口。
+        #
+        #   现在：逐条 try，坏的那条计数 + 单独记一条 risk 事件，其余照写；
+        #   commit 仍是一次（事务边界不变，不许半批落库）。
+        bad = 0
+        for kind, d in batch:
+            try:
+                    if kind == "decision":
+                        c.execute(
+                            "INSERT INTO decisions(ts,bar_time,feature_time,symbol,price,signal,action,"
+                            "reason,gate_json,feature_json,risk_json,equity) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (d["ts"], d["bar_time"], d["feature_time"], d["symbol"], d["price"],
+                             d.get("signal"), d["action"], d["reason"],
+                             json.dumps(d.get("gates"), ensure_ascii=False),
+                             json.dumps(d.get("features"), ensure_ascii=False),
+                             json.dumps(d.get("risk"), ensure_ascii=False), d.get("equity")))
+                    elif kind == "order":
+                        c.execute(
+                            "INSERT OR REPLACE INTO orders(ts,client_id,symbol,side,type,qty,price,"
+                            "stop_price,reduce_only,status,exchange_id,reason,decision_id)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (d["ts"], d["client_id"], d["symbol"], d["side"], d["type"], d["qty"],
+                             d.get("price"), d.get("stop_price"), int(d.get("reduce_only", 0)),
+                             d["status"], d.get("exchange_id"), d.get("reason"),
+                             d.get("decision_id")))
+                    elif kind == "fill":
+                        c.execute(
+                            "INSERT INTO fills(order_id,ts,symbol,side,price,qty,fee,fee_asset,paper)"
+                            " VALUES(?,?,?,?,?,?,?,?,?)",
+                            (d.get("order_id"), d["ts"], d["symbol"], d["side"], d["price"],
+                             d["qty"], d.get("fee", 0), d.get("fee_asset"), int(d.get("paper", 1))))
+                    elif kind == "trade":
+                        # ★★ T161：同一笔真实成交只许记一行。
+                        #
+                        #   有 fill_key 时用 INSERT OR IGNORE —— 靠**唯一索引**拦，
+                        #   不靠"先查再插"（先查后插在重放/并发时有窗口，
+                        #   而且这里运行在单写线程里，查一次再插一次也不必更安全）。
+                        #   rowcount == 0 说明撞了唯一索引：那是**又想把同一笔成交
+                        #   记第二遍**，必须留痕，不能静默吞掉（否则我们会以为
+                        #   "从来没有重复"，就像这次一样没人发现）。
+                        _fk = str(d.get("fill_key") or "")
+                        cur = c.execute(
+                            ("INSERT OR IGNORE" if _fk else "INSERT") +
+                            " INTO trades(symbol,side,qty,entry_ts,entry_price,"
+                            "exit_ts,exit_price,stop_price,target_price,pnl_gross,"
+                            "fee,pnl_net,mfe,mae,open_reason,close_reason,decision_id,"
+                            "max_hold_bars,paper,strategy,origin,fill_key,"
+                            # ★★ A4 补（2026-12-08 审计）：**这一列以前从来不写**。
+                            #
+                            #   它只在 `close_trade` 的 UPDATE 里被写，于是：
+                            #     · 平仓时走了 UPDATE 的行 → 1（生产 83 行属于这类）；
+                            #     · 一次 INSERT 就带着 exit_ts 的行 → 落到 DEFAULT 0，
+                            #       被当成「出场价未知」。
+                            #   而 A4 的统计过滤正是靠这一列 —— 不修这里，
+                            #   所有新交易都会被判成占位行，胜率会变成 0 笔。
+                            #   判据与 `_unpriced` 同源：有 exit_ts 且 exit_price>0 才算已知价。
+                            "exit_price_known)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (d["symbol"], d["side"], d["qty"], d["entry_ts"],
+                             d["entry_price"], d.get("exit_ts"), d.get("exit_price"),
+                             d.get("stop_price"), d.get("target_price"),
+                             d.get("pnl_gross"), d.get("fee", 0), d.get("pnl_net"),
+                             d.get("mfe"), d.get("mae"), d.get("open_reason"),
+                             d.get("close_reason"), d.get("decision_id"),
+                             d.get("max_hold_bars"), int(d.get("paper", 1)),
+                             d.get("strategy", ""), d.get("origin", ""), _fk,
+                             1 if (d.get("exit_ts") and float(d.get("exit_price") or 0) > 0)
+                             else 0))
+                        if _fk and int(cur.rowcount or 0) == 0:
+                            # 拦下一次重复记账。写进 risk 表是为了**可审计**：
+                            # 这是"真实成交被记了两遍"的原始证据，比日志活得更久。
+                            logger.error(
+                                "重复记账被拦下：fill_key=%s（同一笔真实成交已有账目）",
+                                _fk)
+                            # ★ 留痕失败绝不能把整批记账回滚掉：_flush 是一个
+                            #   事务，这里抛出去的话，**连本该记的那一行也会丢**。
+                            #   为了报告错误而丢数据，比不报告更糟。
+                            try:
+                                c.execute(
+                                    "INSERT INTO risk_events(ts,kind,detail)"
+                                    " VALUES(?,?,?)",
+                                    (int(time.time() * 1000),
+                                     "trade_duplicate_blocked",
+                                     ("fill_key=%s side=%s qty=%s entry_ts=%s"
+                                      % (_fk, d.get("side"), d.get("qty"),
+                                         d.get("entry_ts")))[:300]))
+                            except Exception as _e:
+                                logger.error("重复记账留痕失败：%s", _e)
+                    elif kind == "trade_close":
+                        # 按 entry_ts + side 精确定位那一笔未平仓，更新而不是插入。
+                        #
+                        # ★ qty 必须一起更新。这一列原来漏在 UPDATE 之外，于是
+                        #   开仓时的【持仓量】永远留在表里，而不是【实际卖出量】。
+                        #   现货卖出按 step 向下取整，两者必然不同（例：
+                        #   持仓 0.00331668，实卖 0.00331，剩 0.00000668 成为卖不掉的粉尘）。
+                        #   后果是这张表内部自相矛盾：
+                        #     pnl_gross 用实卖量算（-9.93）
+                        #     qty       却是持仓量（0.00331668）
+                        #   任何人用 (exit-entry)*qty 重算都会得到 -9.95004，与库里对不上。
+                        #   引擎端（engine.py 的 _close）本来就传了 qty=sold_qty，
+                        #   是写入端把它丢了——参数白传。
+                        # ★★ BOOK-1（2026-11-25）：支持按 `id` 精确定位。
+                        #
+                        #   分笔结算之后，一笔仓在库里通常是**多行**（一个 lot 一行），
+                        #   而同一毫秒被接管的两笔成交 entry_ts 会完全相同。
+                        #   继续用 (entry_ts, side) 模糊匹配，就会把第二腿的
+                        #   平仓数据 UPDATE 到第一腿那行上 —— 两行的 entry_price
+                        #   不同，于是又造出一行「qty 与 entry 不自洽」的脏数据，
+                        #   正是这次要修的那个 bug。
+                        #   引擎手里有精确的 id 时必须用它；没有才退回模糊匹配。
+                        _tid = d.get("id")
+                        # ★ 必须用 cursor：`sqlite3.Connection` 没有 rowcount 属性，
+                        #   直接 c.rowcount 会抛 AttributeError，而它在 flush 线程里，
+                        #   表现成"平仓了但库里没有已平记录"——比不报错更吓人。
+                        _cur = c.cursor()
+                        # ★★ T162（2026-12-06）：这一列**必须显式写**。
+                        #   原来两条 UPDATE 都没有它 → 占位平仓（exit_price 抄入场价、
+                        #   盈亏记 0）会保留开仓时的默认值，于是 close_reason 写「价未知」
+                        #   而 exit_price_known=1，真实亏损在账面上看起来像打平。
+                        #
+                        #   ★ 单一来源：这个值的唯一依据是 **exit_price 本身**
+                        #     （0/None = 价未知，按入场价占位）。调用方传了就用它；
+                        #     没传就由 exit_price 推，绝不从 close_reason 的文案反推
+                        #     —— 自由文本不能当判据（那正是 12-04 改这一列的原因）。
+                        _k = d.get("exit_price_known")
+                        if _k is None:
+                            _k = 1 if d.get("exit_price") else 0
+                        _k = 1 if int(_k) else 0
+                        if _tid:
+                            _cur.execute(
+                                "UPDATE trades SET exit_ts=?, exit_price=?, qty=?, pnl_gross=?,"
+                                " fee=?, pnl_net=?, mfe=?, mae=?, close_reason=?,"
+                                " stop_price=?, target_price=?, exit_price_known=? WHERE id=?",
+                                (d.get("exit_ts"), d.get("exit_price"), d.get("qty"),
+                                 d.get("pnl_gross"),
+                                 d.get("fee", 0), d.get("pnl_net"), d.get("mfe"),
+                                 d.get("mae"),
+                                 d.get("close_reason"), d.get("stop_price"),
+                                 d.get("target_price"), _k, int(_tid)))
+                        else:
+                            _cur.execute(
+                                "UPDATE trades SET exit_ts=?, exit_price=?, qty=?, pnl_gross=?,"
+                                " fee=?, pnl_net=?, mfe=?, mae=?, close_reason=?,"
+                                " stop_price=?, target_price=?, exit_price_known=?"
+                                " WHERE id=(SELECT id FROM trades WHERE entry_ts=? AND side=?"
+                                "            AND exit_ts IS NULL ORDER BY id DESC LIMIT 1)",
+                                (d.get("exit_ts"), d.get("exit_price"), d.get("qty"),
+                                 d.get("pnl_gross"),
+                                 d.get("fee", 0), d.get("pnl_net"), d.get("mfe"),
+                                 d.get("mae"),
+                                 d.get("close_reason"), d.get("stop_price"),
+                                 d.get("target_price"), _k,
+                                 d["entry_ts"], d["side"]))
+                        if _cur.rowcount == 0:
+                            # 不是异常，但必须留痕：说明这一次平仓没有落到任何
+                            # 未平仓行上（时间戳撞了、或那行已经被关过）。
+                            # 静默成功会让库里的 open 行永远开着 → 对账硬停。
+                            logging.getLogger("trade_db").warning(
+                                "trade_close 没匹配到未平仓行：id=%s entry_ts=%s side=%s qty=%s",
+                                _tid, d.get("entry_ts"), d.get("side"), d.get("qty"))
+                    elif kind == "working_order":
+                        # 幂等 upsert，按 client_order_id。挂单会被反复更新
+                        # （挂上 → 部分成交 → 成交/撤单），每次都是一次 upsert。
+                        #
+                        # exchange_order_id 用 COALESCE 保住已有的：本地先落库时
+                        # 这一列是空的（那时交易所还没给 id），后来的更新如果
+                        # 又没带 id，不能把之前拿到的 id 抹掉 —— 抹掉之后就
+                        # 再也查不到这张单了。
+                        c.execute(
+                            "INSERT INTO working_orders(client_order_id,"
+                            "exchange_order_id,symbol,side,otype,qty,executed_qty,"
+                            "price,stop_price,avg_price,reduce_only,status,purpose,"
+                            "strategy,round_key,created_ts,updated_ts,synced_ts,note)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                            " ON CONFLICT(client_order_id) DO UPDATE SET"
+                            " exchange_order_id=COALESCE(NULLIF(excluded.exchange_order_id,''),"
+                            "                              working_orders.exchange_order_id),"
+                            " executed_qty=excluded.executed_qty,"
+                            " avg_price=excluded.avg_price,"
+                            " status=excluded.status,"
+                            " updated_ts=excluded.updated_ts,"
+                            " synced_ts=excluded.synced_ts,"
+                            " note=excluded.note",
+                            (d["client_order_id"],
+                             d.get("exchange_order_id") or "",
+                             d.get("symbol") or "",
+                             d.get("side") or "",
+                             d.get("otype") or d.get("type") or "",
+                             float(d.get("qty") or 0),
+                             float(d.get("executed_qty") or 0),
+                             float(d.get("price") or 0),
+                             float(d.get("stop_price") or 0),
+                             float(d.get("avg_price") or 0),
+                             int(d.get("reduce_only") or 0),
+                             d.get("status") or "NEW",
+                             d.get("purpose") or "",
+                             d.get("strategy") or "",
+                             d.get("round_key") or "",
+                             int(d.get("created_ts") or 0) or int(time.time() * 1000),
+                             int(d.get("updated_ts") or 0) or int(time.time() * 1000),
+                             int(d.get("synced_ts") or 0),
+                             d.get("note") or ""))
+                    elif kind == "equity":
+                        c.execute(
+                            "INSERT OR REPLACE INTO equity(ts,balance,unrealized,equity,position_qty,"
+                            "leverage,paper) VALUES(?,?,?,?,?,?,?)",
+                            (d["ts"], d["balance"], d.get("unrealized", 0), d["equity"],
+                             d.get("position_qty", 0), d.get("leverage"), int(d.get("paper", 1))))
+                    elif kind == "executor":
+                        c.execute(
+                            "INSERT OR REPLACE INTO executor_state(id,ts,balance,pos_qty,pos_entry)"
+                            " VALUES(1,?,?,?,?)",
+                            (d["ts"], d["balance"], d.get("pos_qty", 0), d.get("pos_entry", 0)))
+                    elif kind == "risk":
+                        c.execute("INSERT INTO risk_events(ts,kind,detail) VALUES(?,?,?)",
+                                  (d["ts"], d["kind"], d["detail"]))
+                    elif kind == "engine_state":
+                        c.execute(
+                            "INSERT OR REPLACE INTO engine_state(id,ts,block_bar)"
+                            " VALUES(1,?,?)",
+                            (int(time.time() * 1000), int(d.get("block_bar") or 0)))
+                    elif kind == "guard_state":
+                        c.execute(
+                            "INSERT OR REPLACE INTO guard_state"
+                            "(id,ts,halted_hard,halt_reason,halt_kind,halt_ts,"
+                            " day,day_start_equity,daily_halt_day,close_fail_streak,"
+                            " baseline_ts)"
+                            " VALUES(1,?,?,?,?,?,?,?,?,?,?)",
+                            (int(time.time() * 1000),
+                             1 if d.get("halted_hard") else 0,
+                             d.get("halt_reason") or "",
+                             d.get("halt_kind") or "",
+                             int(d.get("halt_ts") or 0),
+                             d.get("day") or "",
+                             float(d.get("day_start_equity") or 0.0),
+                             d.get("daily_halt_day") or "",
+                             int(d.get("close_fail_streak") or 0),
+                             int(d.get("baseline_ts") or 0)))
+                    elif kind == "live_round_retire":
+                        # 「本次重建覆盖到的那一段」里，凡不是这次写的行都退休。
+                        # 用时间戳水位线而不是 NOT IN(...)：回合数接近 SQLite
+                        # 变量上限（999）时 NOT IN 会抛异常，而 _flush 把异常
+                        # 吞成一行日志 —— 那就成了「退休看起来接好了、其实没生效」。
+                        cur = c.execute(
+                            "DELETE FROM live_rounds WHERE symbol=?"
+                            " AND entry_ts>=? AND synced_ts<?",
+                            (d["symbol"], d["since"], d["stamp"]))
+                        if cur.rowcount:
+                            logger.info(
+                                "真账：退休 %d 条已被重建覆盖的旧回合（%s，"
+                                "开仓时间 >= %d，旧于本次同步）",
+                                cur.rowcount, d["symbol"], d["since"])
+                    elif kind == "live_round":
+                        # 幂等 upsert。同一个回合每个对账周期都会重抓一次，
+                        # 没有 ON CONFLICT 就会一天写 288 条重复（见建表注释）。
+                        #
+                        # 为什么用 ON CONFLICT DO UPDATE 而不是 INSERT OR REPLACE：
+                        # REPLACE 是「删掉再插」，id 每次翻新；看板按 id 锚行时
+                        # 那一行会跳。ON CONFLICT 保留原 id。
+                        #
+                        # 唯一不能覆盖的是 trade_id：引擎可能比交易所晚一拍才写出
+                        # trades 行，先抓到的 round 没有 trade_id。用 COALESCE 保住
+                        # 已经关联上的那个，否则会被后来的空值抹掉。
+                        c.execute(
+                            "INSERT INTO live_rounds(round_key,symbol,side,qty,"
+                            "entry_ts,entry_price,exit_ts,exit_price,gross,fee,funding,"
+                            "net,hold_sec,n_fills,notional,source,trade_id,open_reason,"
+                            "mfe,mae,score_pnl,score_entry,score_exit,score_cost,"
+                            "score_total,grade,analysis,analyzed_ts,synced_ts)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                            " ON CONFLICT(round_key) DO UPDATE SET"
+                            " exit_ts=excluded.exit_ts,"
+                            " exit_price=excluded.exit_price,"
+                            " qty=excluded.qty, gross=excluded.gross,"
+                            " fee=excluded.fee, funding=excluded.funding,"
+                            " net=excluded.net, hold_sec=excluded.hold_sec,"
+                            " n_fills=excluded.n_fills, notional=excluded.notional,"
+                            " source=excluded.source,"
+                            " trade_id=COALESCE(excluded.trade_id, live_rounds.trade_id),"
+                            " open_reason=excluded.open_reason,"
+                            " mfe=excluded.mfe, mae=excluded.mae,"
+                            " score_pnl=excluded.score_pnl,"
+                            " score_entry=excluded.score_entry,"
+                            " score_exit=excluded.score_exit,"
+                            " score_cost=excluded.score_cost,"
+                            " score_total=excluded.score_total,"
+                            " grade=excluded.grade, analysis=excluded.analysis,"
+                            " analyzed_ts=excluded.analyzed_ts,"
+                            " synced_ts=excluded.synced_ts",
+                            (d["round_key"], d["symbol"], d["side"], d["qty"],
+                             d["entry_ts"], d["entry_price"], d.get("exit_ts"),
+                             d.get("exit_price"), d.get("gross", 0),
+                             d.get("fee", 0), d.get("funding", 0), d.get("net", 0),
+                             d.get("hold_sec", 0), d.get("n_fills", 0),
+                             d.get("notional", 0), d.get("source", "manual"),
+                             d.get("trade_id"), d.get("open_reason", ""),
+                             d.get("mfe"), d.get("mae"),
+                             d.get("score_pnl"), d.get("score_entry"),
+                             d.get("score_exit"), d.get("score_cost"),
+                             d.get("score_total"), d.get("grade", ""),
+                             d.get("analysis", ""), int(d.get("analyzed_ts") or 0),
+                             int(d.get("synced_ts") or time.time() * 1000)))
+            except Exception as e:                   # noqa: BLE001
+                bad += 1
+                # 只把头几次和每 50 次记 ERROR，避免一条脏数据刷爆日志；
+                # 但计数一定会带出来，不允许静默。
+                if bad in (1, 5, 20) or bad % 50 == 0:
+                    logger.error("trade_db flush 单条失败（kind=%s）: %s",
+                                 kind, str(e)[:200], exc_info=True)
+        if bad:
+            logger.error("trade_db flush：本批 %d 条中 %d 条写入失败（其余已落库）",
+                         len(batch), bad)
         try:
-            for kind, d in batch:
-                if kind == "decision":
-                    c.execute(
-                        "INSERT INTO decisions(ts,bar_time,feature_time,symbol,price,signal,action,"
-                        "reason,gate_json,feature_json,risk_json,equity) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (d["ts"], d["bar_time"], d["feature_time"], d["symbol"], d["price"],
-                         d.get("signal"), d["action"], d["reason"],
-                         json.dumps(d.get("gates"), ensure_ascii=False),
-                         json.dumps(d.get("features"), ensure_ascii=False),
-                         json.dumps(d.get("risk"), ensure_ascii=False), d.get("equity")))
-                elif kind == "order":
-                    c.execute(
-                        "INSERT OR REPLACE INTO orders(ts,client_id,symbol,side,type,qty,price,"
-                        "stop_price,reduce_only,status,exchange_id,reason,decision_id)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (d["ts"], d["client_id"], d["symbol"], d["side"], d["type"], d["qty"],
-                         d.get("price"), d.get("stop_price"), int(d.get("reduce_only", 0)),
-                         d["status"], d.get("exchange_id"), d.get("reason"),
-                         d.get("decision_id")))
-                elif kind == "fill":
-                    c.execute(
-                        "INSERT INTO fills(order_id,ts,symbol,side,price,qty,fee,fee_asset,paper)"
-                        " VALUES(?,?,?,?,?,?,?,?,?)",
-                        (d.get("order_id"), d["ts"], d["symbol"], d["side"], d["price"],
-                         d["qty"], d.get("fee", 0), d.get("fee_asset"), int(d.get("paper", 1))))
-                elif kind == "trade":
-                    # ★★ T161：同一笔真实成交只许记一行。
-                    #
-                    #   有 fill_key 时用 INSERT OR IGNORE —— 靠**唯一索引**拦，
-                    #   不靠"先查再插"（先查后插在重放/并发时有窗口，
-                    #   而且这里运行在单写线程里，查一次再插一次也不必更安全）。
-                    #   rowcount == 0 说明撞了唯一索引：那是**又想把同一笔成交
-                    #   记第二遍**，必须留痕，不能静默吞掉（否则我们会以为
-                    #   "从来没有重复"，就像这次一样没人发现）。
-                    _fk = str(d.get("fill_key") or "")
-                    cur = c.execute(
-                        ("INSERT OR IGNORE" if _fk else "INSERT") +
-                        " INTO trades(symbol,side,qty,entry_ts,entry_price,"
-                        "exit_ts,exit_price,stop_price,target_price,pnl_gross,"
-                        "fee,pnl_net,mfe,mae,open_reason,close_reason,decision_id,"
-                        "max_hold_bars,paper,strategy,origin,fill_key)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (d["symbol"], d["side"], d["qty"], d["entry_ts"],
-                         d["entry_price"], d.get("exit_ts"), d.get("exit_price"),
-                         d.get("stop_price"), d.get("target_price"),
-                         d.get("pnl_gross"), d.get("fee", 0), d.get("pnl_net"),
-                         d.get("mfe"), d.get("mae"), d.get("open_reason"),
-                         d.get("close_reason"), d.get("decision_id"),
-                         d.get("max_hold_bars"), int(d.get("paper", 1)),
-                         d.get("strategy", ""), d.get("origin", ""), _fk))
-                    if _fk and int(cur.rowcount or 0) == 0:
-                        # 拦下一次重复记账。写进 risk 表是为了**可审计**：
-                        # 这是"真实成交被记了两遍"的原始证据，比日志活得更久。
-                        logger.error(
-                            "重复记账被拦下：fill_key=%s（同一笔真实成交已有账目）",
-                            _fk)
-                        # ★ 留痕失败绝不能把整批记账回滚掉：_flush 是一个
-                        #   事务，这里抛出去的话，**连本该记的那一行也会丢**。
-                        #   为了报告错误而丢数据，比不报告更糟。
-                        try:
-                            c.execute(
-                                "INSERT INTO risk_events(ts,kind,detail)"
-                                " VALUES(?,?,?)",
-                                (int(time.time() * 1000),
-                                 "trade_duplicate_blocked",
-                                 ("fill_key=%s side=%s qty=%s entry_ts=%s"
-                                  % (_fk, d.get("side"), d.get("qty"),
-                                     d.get("entry_ts")))[:300]))
-                        except Exception as _e:
-                            logger.error("重复记账留痕失败：%s", _e)
-                elif kind == "trade_close":
-                    # 按 entry_ts + side 精确定位那一笔未平仓，更新而不是插入。
-                    #
-                    # ★ qty 必须一起更新。这一列原来漏在 UPDATE 之外，于是
-                    #   开仓时的【持仓量】永远留在表里，而不是【实际卖出量】。
-                    #   现货卖出按 step 向下取整，两者必然不同（例：
-                    #   持仓 0.00331668，实卖 0.00331，剩 0.00000668 成为卖不掉的粉尘）。
-                    #   后果是这张表内部自相矛盾：
-                    #     pnl_gross 用实卖量算（-9.93）
-                    #     qty       却是持仓量（0.00331668）
-                    #   任何人用 (exit-entry)*qty 重算都会得到 -9.95004，与库里对不上。
-                    #   引擎端（engine.py 的 _close）本来就传了 qty=sold_qty，
-                    #   是写入端把它丢了——参数白传。
-                    # ★★ BOOK-1（2026-11-25）：支持按 `id` 精确定位。
-                    #
-                    #   分笔结算之后，一笔仓在库里通常是**多行**（一个 lot 一行），
-                    #   而同一毫秒被接管的两笔成交 entry_ts 会完全相同。
-                    #   继续用 (entry_ts, side) 模糊匹配，就会把第二腿的
-                    #   平仓数据 UPDATE 到第一腿那行上 —— 两行的 entry_price
-                    #   不同，于是又造出一行「qty 与 entry 不自洽」的脏数据，
-                    #   正是这次要修的那个 bug。
-                    #   引擎手里有精确的 id 时必须用它；没有才退回模糊匹配。
-                    _tid = d.get("id")
-                    # ★ 必须用 cursor：`sqlite3.Connection` 没有 rowcount 属性，
-                    #   直接 c.rowcount 会抛 AttributeError，而它在 flush 线程里，
-                    #   表现成"平仓了但库里没有已平记录"——比不报错更吓人。
-                    _cur = c.cursor()
-                    # ★★ T162（2026-12-06）：这一列**必须显式写**。
-                    #   原来两条 UPDATE 都没有它 → 占位平仓（exit_price 抄入场价、
-                    #   盈亏记 0）会保留开仓时的默认值，于是 close_reason 写「价未知」
-                    #   而 exit_price_known=1，真实亏损在账面上看起来像打平。
-                    #
-                    #   ★ 单一来源：这个值的唯一依据是 **exit_price 本身**
-                    #     （0/None = 价未知，按入场价占位）。调用方传了就用它；
-                    #     没传就由 exit_price 推，绝不从 close_reason 的文案反推
-                    #     —— 自由文本不能当判据（那正是 12-04 改这一列的原因）。
-                    _k = d.get("exit_price_known")
-                    if _k is None:
-                        _k = 1 if d.get("exit_price") else 0
-                    _k = 1 if int(_k) else 0
-                    if _tid:
-                        _cur.execute(
-                            "UPDATE trades SET exit_ts=?, exit_price=?, qty=?, pnl_gross=?,"
-                            " fee=?, pnl_net=?, mfe=?, mae=?, close_reason=?,"
-                            " stop_price=?, target_price=?, exit_price_known=? WHERE id=?",
-                            (d.get("exit_ts"), d.get("exit_price"), d.get("qty"),
-                             d.get("pnl_gross"),
-                             d.get("fee", 0), d.get("pnl_net"), d.get("mfe"),
-                             d.get("mae"),
-                             d.get("close_reason"), d.get("stop_price"),
-                             d.get("target_price"), _k, int(_tid)))
-                    else:
-                        _cur.execute(
-                            "UPDATE trades SET exit_ts=?, exit_price=?, qty=?, pnl_gross=?,"
-                            " fee=?, pnl_net=?, mfe=?, mae=?, close_reason=?,"
-                            " stop_price=?, target_price=?, exit_price_known=?"
-                            " WHERE id=(SELECT id FROM trades WHERE entry_ts=? AND side=?"
-                            "            AND exit_ts IS NULL ORDER BY id DESC LIMIT 1)",
-                            (d.get("exit_ts"), d.get("exit_price"), d.get("qty"),
-                             d.get("pnl_gross"),
-                             d.get("fee", 0), d.get("pnl_net"), d.get("mfe"),
-                             d.get("mae"),
-                             d.get("close_reason"), d.get("stop_price"),
-                             d.get("target_price"), _k,
-                             d["entry_ts"], d["side"]))
-                    if _cur.rowcount == 0:
-                        # 不是异常，但必须留痕：说明这一次平仓没有落到任何
-                        # 未平仓行上（时间戳撞了、或那行已经被关过）。
-                        # 静默成功会让库里的 open 行永远开着 → 对账硬停。
-                        logging.getLogger("trade_db").warning(
-                            "trade_close 没匹配到未平仓行：id=%s entry_ts=%s side=%s qty=%s",
-                            _tid, d.get("entry_ts"), d.get("side"), d.get("qty"))
-                elif kind == "working_order":
-                    # 幂等 upsert，按 client_order_id。挂单会被反复更新
-                    # （挂上 → 部分成交 → 成交/撤单），每次都是一次 upsert。
-                    #
-                    # exchange_order_id 用 COALESCE 保住已有的：本地先落库时
-                    # 这一列是空的（那时交易所还没给 id），后来的更新如果
-                    # 又没带 id，不能把之前拿到的 id 抹掉 —— 抹掉之后就
-                    # 再也查不到这张单了。
-                    c.execute(
-                        "INSERT INTO working_orders(client_order_id,"
-                        "exchange_order_id,symbol,side,otype,qty,executed_qty,"
-                        "price,stop_price,avg_price,reduce_only,status,purpose,"
-                        "strategy,round_key,created_ts,updated_ts,synced_ts,note)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-                        " ON CONFLICT(client_order_id) DO UPDATE SET"
-                        " exchange_order_id=COALESCE(NULLIF(excluded.exchange_order_id,''),"
-                        "                              working_orders.exchange_order_id),"
-                        " executed_qty=excluded.executed_qty,"
-                        " avg_price=excluded.avg_price,"
-                        " status=excluded.status,"
-                        " updated_ts=excluded.updated_ts,"
-                        " synced_ts=excluded.synced_ts,"
-                        " note=excluded.note",
-                        (d["client_order_id"],
-                         d.get("exchange_order_id") or "",
-                         d.get("symbol") or "",
-                         d.get("side") or "",
-                         d.get("otype") or d.get("type") or "",
-                         float(d.get("qty") or 0),
-                         float(d.get("executed_qty") or 0),
-                         float(d.get("price") or 0),
-                         float(d.get("stop_price") or 0),
-                         float(d.get("avg_price") or 0),
-                         int(d.get("reduce_only") or 0),
-                         d.get("status") or "NEW",
-                         d.get("purpose") or "",
-                         d.get("strategy") or "",
-                         d.get("round_key") or "",
-                         int(d.get("created_ts") or 0) or int(time.time() * 1000),
-                         int(d.get("updated_ts") or 0) or int(time.time() * 1000),
-                         int(d.get("synced_ts") or 0),
-                         d.get("note") or ""))
-                elif kind == "equity":
-                    c.execute(
-                        "INSERT OR REPLACE INTO equity(ts,balance,unrealized,equity,position_qty,"
-                        "leverage,paper) VALUES(?,?,?,?,?,?,?)",
-                        (d["ts"], d["balance"], d.get("unrealized", 0), d["equity"],
-                         d.get("position_qty", 0), d.get("leverage"), int(d.get("paper", 1))))
-                elif kind == "executor":
-                    c.execute(
-                        "INSERT OR REPLACE INTO executor_state(id,ts,balance,pos_qty,pos_entry)"
-                        " VALUES(1,?,?,?,?)",
-                        (d["ts"], d["balance"], d.get("pos_qty", 0), d.get("pos_entry", 0)))
-                elif kind == "risk":
-                    c.execute("INSERT INTO risk_events(ts,kind,detail) VALUES(?,?,?)",
-                              (d["ts"], d["kind"], d["detail"]))
-                elif kind == "engine_state":
-                    c.execute(
-                        "INSERT OR REPLACE INTO engine_state(id,ts,block_bar)"
-                        " VALUES(1,?,?)",
-                        (int(time.time() * 1000), int(d.get("block_bar") or 0)))
-                elif kind == "guard_state":
-                    c.execute(
-                        "INSERT OR REPLACE INTO guard_state"
-                        "(id,ts,halted_hard,halt_reason,halt_kind,halt_ts,"
-                        " day,day_start_equity,daily_halt_day,close_fail_streak,"
-                        " baseline_ts)"
-                        " VALUES(1,?,?,?,?,?,?,?,?,?,?)",
-                        (int(time.time() * 1000),
-                         1 if d.get("halted_hard") else 0,
-                         d.get("halt_reason") or "",
-                         d.get("halt_kind") or "",
-                         int(d.get("halt_ts") or 0),
-                         d.get("day") or "",
-                         float(d.get("day_start_equity") or 0.0),
-                         d.get("daily_halt_day") or "",
-                         int(d.get("close_fail_streak") or 0),
-                         int(d.get("baseline_ts") or 0)))
-                elif kind == "live_round_retire":
-                    # 「本次重建覆盖到的那一段」里，凡不是这次写的行都退休。
-                    # 用时间戳水位线而不是 NOT IN(...)：回合数接近 SQLite
-                    # 变量上限（999）时 NOT IN 会抛异常，而 _flush 把异常
-                    # 吞成一行日志 —— 那就成了「退休看起来接好了、其实没生效」。
-                    cur = c.execute(
-                        "DELETE FROM live_rounds WHERE symbol=?"
-                        " AND entry_ts>=? AND synced_ts<?",
-                        (d["symbol"], d["since"], d["stamp"]))
-                    if cur.rowcount:
-                        logger.info(
-                            "真账：退休 %d 条已被重建覆盖的旧回合（%s，"
-                            "开仓时间 >= %d，旧于本次同步）",
-                            cur.rowcount, d["symbol"], d["since"])
-                elif kind == "live_round":
-                    # 幂等 upsert。同一个回合每个对账周期都会重抓一次，
-                    # 没有 ON CONFLICT 就会一天写 288 条重复（见建表注释）。
-                    #
-                    # 为什么用 ON CONFLICT DO UPDATE 而不是 INSERT OR REPLACE：
-                    # REPLACE 是「删掉再插」，id 每次翻新；看板按 id 锚行时
-                    # 那一行会跳。ON CONFLICT 保留原 id。
-                    #
-                    # 唯一不能覆盖的是 trade_id：引擎可能比交易所晚一拍才写出
-                    # trades 行，先抓到的 round 没有 trade_id。用 COALESCE 保住
-                    # 已经关联上的那个，否则会被后来的空值抹掉。
-                    c.execute(
-                        "INSERT INTO live_rounds(round_key,symbol,side,qty,"
-                        "entry_ts,entry_price,exit_ts,exit_price,gross,fee,funding,"
-                        "net,hold_sec,n_fills,notional,source,trade_id,open_reason,"
-                        "mfe,mae,score_pnl,score_entry,score_exit,score_cost,"
-                        "score_total,grade,analysis,analyzed_ts,synced_ts)"
-                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-                        " ON CONFLICT(round_key) DO UPDATE SET"
-                        " exit_ts=excluded.exit_ts,"
-                        " exit_price=excluded.exit_price,"
-                        " qty=excluded.qty, gross=excluded.gross,"
-                        " fee=excluded.fee, funding=excluded.funding,"
-                        " net=excluded.net, hold_sec=excluded.hold_sec,"
-                        " n_fills=excluded.n_fills, notional=excluded.notional,"
-                        " source=excluded.source,"
-                        " trade_id=COALESCE(excluded.trade_id, live_rounds.trade_id),"
-                        " open_reason=excluded.open_reason,"
-                        " mfe=excluded.mfe, mae=excluded.mae,"
-                        " score_pnl=excluded.score_pnl,"
-                        " score_entry=excluded.score_entry,"
-                        " score_exit=excluded.score_exit,"
-                        " score_cost=excluded.score_cost,"
-                        " score_total=excluded.score_total,"
-                        " grade=excluded.grade, analysis=excluded.analysis,"
-                        " analyzed_ts=excluded.analyzed_ts,"
-                        " synced_ts=excluded.synced_ts",
-                        (d["round_key"], d["symbol"], d["side"], d["qty"],
-                         d["entry_ts"], d["entry_price"], d.get("exit_ts"),
-                         d.get("exit_price"), d.get("gross", 0),
-                         d.get("fee", 0), d.get("funding", 0), d.get("net", 0),
-                         d.get("hold_sec", 0), d.get("n_fills", 0),
-                         d.get("notional", 0), d.get("source", "manual"),
-                         d.get("trade_id"), d.get("open_reason", ""),
-                         d.get("mfe"), d.get("mae"),
-                         d.get("score_pnl"), d.get("score_entry"),
-                         d.get("score_exit"), d.get("score_cost"),
-                         d.get("score_total"), d.get("grade", ""),
-                         d.get("analysis", ""), int(d.get("analyzed_ts") or 0),
-                         int(d.get("synced_ts") or time.time() * 1000)))
             c.commit()
         except Exception:
-            logger.error("trade_db flush 失败", exc_info=True)
+            # commit 失败是真事故（磁盘满/锁死），必须响亮。
+            logger.error("trade_db flush commit 失败", exc_info=True)
+
+    # ---------- 历史裁剪（B7） ----------
+
+    #: 各表保留多少天。**只裁纯事件流水**，绝不碰审计要用的表。
+    #:
+    #: ★ B7（2026-12-08 审计）：这里刻意**不包含** `trades` / `pending_theses` /
+    #:   `working_orders` / `risk_events` —— 前三个是账与预期（战绩与归因的来源），
+    #:   少一行就是战绩少一笔；`risk_events` 是事故复盘唯一的证词。
+    #:   裁掉的只是「每一轮都写一行、事后只会被当速率看」的两张流水表。
+    KEEP_DAYS = {"decisions": 30, "equity": 90}
+
+    def prune_history(self) -> Dict[str, int]:
+        """按 `KEEP_DAYS` 裁剪流水表，返回 {表名: 删除行数}。
+
+        调用点在 `_writer` 里，每 24 小时最多一次；也可以手工跑。
+        用 `DELETE` 而不是 `DROP`：库是单文件的，`VACUUM` 留给运维窗口 ——
+        在写入线程里做 VACUUM 会长时间持锁，代价比省下的空间大。
+        """
+        out: Dict[str, int] = {}
+        c = self._conn
+        if not c:
+            return out
+        now_ms = int(time.time() * 1000)
+        for table, days in self.KEEP_DAYS.items():
+            cutoff = now_ms - int(days) * 86400000
+            try:
+                cur = c.execute("DELETE FROM %s WHERE ts < ?" % table,
+                                (cutoff,))
+                out[table] = int(cur.rowcount or 0)
+            except Exception:                            # noqa: BLE001
+                # 表可能还没有 ts 列/表不存在（旧库）：跳过，不许影响落库。
+                logger.warning("裁剪 %s 失败（跳过）", table, exc_info=True)
+        try:
+            c.commit()
+        except Exception:                                # noqa: BLE001
+            logger.error("裁剪后 commit 失败", exc_info=True)
+        if any(out.values()):
+            logger.info("历史裁剪：%s", out)
+        return out
 
     # ---------- 读（web 用独立连接） ----------
     def _ro(self) -> sqlite3.Connection:
@@ -1282,7 +1369,12 @@ class TradeDB:
                 c.execute(
                     "INSERT OR REPLACE INTO scan_stats"
                     "(ts,bar_ts,n_plans,stats_json,created_at)"
-                    " VALUES(?,?,?,?,datetime('now','localtime'))",
+                    # ★ C5（2026-12-08 审计）：`created_at` 原来是
+                    #   `datetime('now','localtime')`，而全库其它表都是 UTC ISO-Z
+                    #   （`strftime('%Y-%m-%dT%H:%M:%fZ','now')`，见 store.py / settings.py）。
+                    #   本机是 CST，跨表一对时间就差 8 小时；而这个字段只在
+                    #   「扫描统计什么时候算的」里被读，错了永远不会报错。
+                    " VALUES(?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                     (ts, int(bar_ts or 0), int(n_plans or 0),
                      json.dumps(dict(stats), ensure_ascii=False)))
                 # 只留最近 2000 轮（≈7 天），表不会无限长
@@ -1430,7 +1522,8 @@ class TradeDB:
                  "fee": r[9], "pnl_net": r[10], "close_reason": r[11], "paper": r[12]}
                 for r in rows]
 
-    def realized_r_since(self, since_ts: int = 0) -> Tuple[float, int]:
+    def realized_r_since(self, since_ts: int = 0,
+                         paper: Optional[bool] = None) -> Tuple[float, int]:
         """`since_ts` 之后已平仓交易的**累计净 R** 与笔数（样本模式预算用）。
 
         R 的定义：`pnl_net / (|entry_price - stop_price| x qty)`，
@@ -1448,13 +1541,22 @@ class TradeDB:
              `since_ts=0` = 全历史。
 
         ⚠ 手续费已经含在 `pnl_net` 里，所以这个 R 是**净** R。
+
+        ★ B6（2026-12-08 审计）：新增 `paper` 过滤，默认 ``None`` = 不区分
+          （保持既有调用方语义不变）。样本模式的预算必须传它：
+          否则「纸上赚的 R」会抵掉「实盘亏的 R」，两个账本互相冲销，
+          预算闸就成了一个混了两个世界的数。`realized_pnl()` 早就有这个参数
+          （`:864-884`），这里是同一族里漏掉的一个。
         """
         c = self._ro()
         try:
-            rows = c.execute(
-                "SELECT pnl_net, entry_price, stop_price, qty FROM trades"
-                " WHERE exit_ts IS NOT NULL AND exit_ts >= ?",
-                (int(since_ts or 0),)).fetchall()
+            sql = ("SELECT pnl_net, entry_price, stop_price, qty FROM trades"
+                   " WHERE exit_ts IS NOT NULL AND exit_ts >= ?")
+            args: List = [int(since_ts or 0)]
+            if paper is not None:
+                sql += " AND paper = ?"
+                args.append(1 if paper else 0)
+            rows = c.execute(sql, tuple(args)).fetchall()
         finally:
             c.close()
         total = 0.0
@@ -1532,7 +1634,25 @@ class TradeDB:
         """
         c = self._ro()
         try:
-            where = " WHERE exit_ts IS NOT NULL"
+            # ★ A4（2026-12-08 审计）：**占位平仓行不许进分母**。
+            #
+            #   「出场价未知」的仓在库里是按入场价占位的（`exit_price_known=0`），
+            #   它的 pnl_net 恒等于 -fee，于是必胜率为负。生产实测：
+            #   已平仓 103 行里有 20 行（19%）是这种占位行 →
+            #   大屏显示胜率 **37.9%**，而真实（只算已知价）是 **47.0%**。
+            #   一条「如实展示」的看板，把战绩低估了 9.1 个百分点。
+            #
+            #   口径与 `tools/stats_scope.py` 完全一致（那边的 where 就是这句）；
+            #   这里内联而不是 import，是因为 tools/ 依赖 ai_trader，反向 import 会成环。
+            #   两边一致性由 `test_audit_p0_security_2026_12_08.py` 的对拍测试钉住。
+            try:
+                _cols = [r[1] for r in c.execute("PRAGMA table_info(trades)")]
+            except Exception:                            # noqa: BLE001
+                _cols = []
+            _priced = ""
+            if "exit_price_known" in _cols:
+                _priced = " AND COALESCE(exit_price_known, 1) = 1"
+            where = " WHERE exit_ts IS NOT NULL" + _priced
             # 「对账接管」的仓不是策略开的，绝不能被算进策略战绩（第 129 轮）。
             #
             # 生产实证（11-11）：用户手工来回买卖 BTC，每一次数量变化
@@ -1562,6 +1682,9 @@ class TradeDB:
                     " SUM(CASE WHEN pnl_net>0 THEN 1 ELSE 0 END), SUM(pnl_net)"
                     " FROM trades WHERE exit_ts IS NOT NULL"
                     "   AND COALESCE(open_reason,'') <> ?"
+                    # ★ A4：分解口径必须和总数同一个分母，否则
+                    #   「整体 47%」和「各策略加起来」对不上，而两条都是我们自己在展示。
+                    + _priced +
                     " GROUP BY COALESCE(strategy,''), paper",
                     (ADOPT_REASON,)).fetchall():
                 key = s or "(未标注)"

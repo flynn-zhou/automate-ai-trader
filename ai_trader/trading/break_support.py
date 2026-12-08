@@ -36,6 +36,8 @@ import bisect
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import structure as _S
+# ★ B4：只借家族常量，不借任何判定逻辑（thesis 不反向 import 本模块，无环）。
+from . import thesis as T
 
 #: 做空/做多的方向字面量。与 ``pending_plan`` 保持一致（小写）。
 UP = "up"
@@ -441,7 +443,12 @@ def detect(bars: Sequence[Any],
                 #   （入场可能是 5m，但状态机按 15m 推进），不是 5m。
                 claim_ts=int(_ts(b)) + H1_MS - M15_MS,
                 claim_on_entry=False,
-                family="break_support"))
+                # ★ B4（2026-12-08 审计）：原来手写 "break_support"，未登记在
+                #   `thesis.FAMILIES` 里 → 任何 `family == FAMILY_TREND` 的判断
+                #   都会静默漏掉它。它的语义是趋势延续（大 K 顺向打穿左侧支撑/
+                #   压力后回撤挂单），所以登记成 FAMILY_TREND。当前行为等价，
+                #   改的是「不让第三个值存在」。
+                family=T.FAMILY_TREND))
     return out
 
 

@@ -308,15 +308,49 @@ class Feed:
                 and self.ws.seconds_since_last_msg() * 1000 < self.cfg.market.ws_stale_ms)
 
     async def _heartbeat_loop(self) -> None:
+        """每秒定行情源与广播快照。
+
+        ★ B1（2026-12-08 审计）：整个循环体原来**没有 try**。
+          它和 `_rest_loop`（`:295-304` 有完整兜底）是同一个类里的一对兄弟，
+          但只有一个被守住。心跳里任何一次异常（`snapshot()` 里摸到 None、
+          `hub.publish` 的订阅者抛错、`_ws_healthy` 遇到坏时间戳）都会让这个
+          task **静默死掉**，而 asyncio 不会把它重新拉起来 ——
+          后果是 `feed.src` 永远冻结在最后一次的值：明明 WS 已断、
+          仍报「WS 正常」，Guard 的行情闸据此判「新鲜」，
+          整个降级链条失效且**没有任何报错**。
+        """
+        hb_fails = 0
         while True:
             await asyncio.sleep(1.0)
-            if self._ws_healthy():
-                self.src = "WS"
-            elif self.rest_fails == 0 and self.last_rest_ok_ts:
-                self.src = "REST"
-            else:
+            try:
+                if self._ws_healthy():
+                    self.src = "WS"
+                elif self.rest_fails == 0 and self.last_rest_ok_ts:
+                    self.src = "REST"
+                else:
+                    self.src = "DOWN"
+                self.hub.publish(self.snapshot())
+                if hb_fails:
+                    # 恢复时明确记一笔：静默恢复会让人以为一直没坏过。
+                    logger.warning("心跳恢复（此前连续失败 %d 次）", hb_fails)
+                    self.store.put_event("error", "feed", "heartbeat_recovered",
+                                         "fails=%d" % hb_fails)
+                    hb_fails = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:                       # noqa: BLE001
+                hb_fails += 1
+                # 头几次和之后每 60 次各记一条，避免刷屏但绝不静默。
+                if hb_fails in (1, 5, 20) or hb_fails % 60 == 0:
+                    logger.warning("心跳失败 x%d: %s", hb_fails, e)
+                    try:
+                        self.store.put_event("error", "feed",
+                                             "heartbeat_failed", str(e)[:200])
+                    except Exception:                    # noqa: BLE001
+                        pass
+                # 心跳坏了就**不许再声称 WS 健康** —— 宁可报 DOWN，
+                # 让 Guard 按「行情不可用」处理，也不要拿旧状态骗自己。
                 self.src = "DOWN"
-            self.hub.publish(self.snapshot())
 
     async def _prune_loop(self) -> None:
         """滚动清理：3s/15s/1m 只留最近 N 小时。

@@ -44,6 +44,10 @@ H1_MS = 3_600_000
 # build() 需要一定历史才有意义；实测 150 个桶就能产出 states/events。
 MIN_BARS = 150
 
+#: 每次推进回写多少根已收盘 1h（见 `advance` 里 B8 的说明）。
+#: 留 48 根 = 2 天：足够覆盖交易所回补，又不随库增长线性放大写量。
+BARS_REWRITE_TAIL = 48
+
 #: 每小时最多对账几根（含"上一根当时没取到"的补偿）。2 是刻意的小：
 #: 对账是"补漏"，不是"重拉历史"，历史由 tools/rebuild_range_1h.py 负责。
 RECONCILE_LOOKBACK = 2
@@ -334,7 +338,19 @@ def advance(range_db, market_store, symbol: str) -> int:
     # ★ 标 `local`：新出现的桶是"没对过账"的。store 的优先级条款保证
     #   它**不会**覆盖已经 official 的行，所以标记只会往上加、不会降级。
     #   决策闸（`PlanContext.h1_prev2_amp`）只认 official。
-    range_db.upsert_bars_1h(symbol, rows_from_bars(closed, ts8_of),
+    # ★ B8（2026-12-08 审计）：**只回写最近这一段，不再每分钟全表重写**。
+    #
+    #   原来每次都把 `closed`（数千根、随库增长）整段 upsert 一遍，60 秒一轮：
+    #   写放大随时间线性增长，而其中 99% 的行（几十天前的 K 线）值根本没变。
+    #   另一个副作用更隐蔽：`src` 参数是 `local`，老行原本是 NULL/official，
+    #   一次全表写就把历史行也打上 `local` —— 等于把「哪些行对过账」的痕迹
+    #   越写越模糊（`store` 的优先级条款只保证不 downgrade official，
+    #   对 NULL 是照写的）。
+    #
+    #   为什么留 48 根（2 天）：足够覆盖「交易所回补/晚到的 1h 数据」，
+    #   那才是真正需要重写的行。更早的对账由 `reconcile_official` 单独负责。
+    range_db.upsert_bars_1h(symbol,
+                            rows_from_bars(closed[-BARS_REWRITE_TAIL:], ts8_of),
                             src=SRC_LOCAL)
     n = range_db.upsert_states(symbol, rows_from_states(states, ts8_of))
     # events 表没有唯一约束（同一根上可以记录多个事件），所以仓储层只提供

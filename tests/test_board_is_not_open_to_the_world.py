@@ -80,6 +80,16 @@ class _Engine:
     def state(self):
         return {"equity": 100.0}
 
+    async def reconcile_live(self):
+        """★ A3（2026-12-08 审计）：必须**回传 True** 才代表「本轮真的对账了」。
+
+        这个端点现在只认 `reconcile_live() is True` 才肯清「账实不符」硬停 ——
+        旧代码把「调用没抛异常」当成对账通过，于是在一次对账都没做
+        （上一轮还没结束时是**正常返回**）的情况下也会把闸抬起来。
+        替身不给这个方法 / 返回 None，端点就该 409，那是正确行为。
+        """
+        return True
+
 
 class _TDb:
     def stats(self, strategy):
@@ -107,12 +117,36 @@ def _app(token=TOKEN):
                       journal=_Journal(), guard=_Guard())
 
 
+class _Loop:
+    """后台线程里跑一个真事件循环。
+
+    ★ A3（2026-12-08 审计）：解除硬停的端点会用
+      `run_coroutine_threadsafe(engine.reconcile_live(), loop)` 强制对账，
+      并且**只认返回 True**。不给 loop 就等于「没对账」，端点会正确地 409。
+      所以这个测试必须提供一个真的在跑的 loop，否则测的就不是它想测的东西。
+    """
+
+    def __init__(self):
+        import asyncio as _a
+        import threading as _t
+        self.loop = _a.new_event_loop()
+        self._th = _t.Thread(target=self.loop.run_forever, daemon=True)
+        self._th.start()
+
+    def close(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._th.join(timeout=5)
+
+
 def _with_token(token=TOKEN):
     cfg = AppCfg()
     cfg.web.auth_token = token
     g = _Guard()
+    lp = _Loop()
     app = create_app(cfg, _Feed(), engine=_Engine(), tdb=_TDb(),
-                     journal=_Journal(), guard=g)
+                     journal=_Journal(), guard=g, loop=lp.loop)
+    # 让测试结束时能把线程收掉。
+    app.config["_TEST_LOOP"] = lp
     return app, g
 
 
@@ -178,7 +212,10 @@ def test_the_release_button_does_not_actually_release_without_a_token():
         u"没带令牌的 POST /api/guard/release-mismatch 真的执行了解除")
     r = c.post("/api/guard/release-mismatch",
                headers={"X-Auth-Token": TOKEN})
-    assert r.status_code == 200, r.get_data(as_text=True)[:200]
+    try:
+        assert r.status_code == 200, r.get_data(as_text=True)[:200]
+    finally:
+        app.config["_TEST_LOOP"].close()
     assert g.release_calls == 1, u"带着令牌也解除不了"
 
 

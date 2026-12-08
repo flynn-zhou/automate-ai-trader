@@ -58,7 +58,12 @@ def test_range_live_never_persists_forming_bar():
     for call in re.findall(r"upsert_bars_1h\([^)]*\)", body):
         assert "forming" not in call, \
             "advance() 把未完成桶写进历史表了: %s" % call
-    assert "upsert_bars_1h(symbol, rows_from_bars(closed" in body, \
+    # ★ B8（2026-12-08 审计）：改成只回写最近 `BARS_REWRITE_TAIL` 根，
+    #   所以这里匹配的是「取自 closed 的切片」而不是完整 closed。
+    #   要守的不变量没变：**已收盘的桶必须落库**（否则 K 线永远少最后一根），
+    #   而 forming 一根都不许进。
+    assert ("upsert_bars_1h(symbol," in body
+            and "rows_from_bars(closed[-BARS_REWRITE_TAIL:]" in body), \
         "已收盘的桶没落库，K 线会永远少最后一根"
 
 

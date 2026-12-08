@@ -1430,6 +1430,8 @@ def build_open_windows(h1, tag_of, line_of, *,
                        start_tags=WINDOW_START_TAGS,
                        directions=(DOWN, UP),
                        extra_bars: int = 0,
+                       vol_future: int = 0,
+                       start_at: str = "forming",
                        period_ms: int = 3_600_000):
     """把「顺向带量突破 → 下一个区间形成」翻译成一段时间窗口。
 
@@ -1457,6 +1459,15 @@ def build_open_windows(h1, tag_of, line_of, *,
             （用户要求镜像一起做）。
         extra_bars: forming 段结束后**再追加几根**（默认 0 = 老行为）。
             生产用 `WINDOW_EXTRA_BARS`（= 3）。
+        vol_future: 「附近放量」允许向突破根**之后**看几根。**默认 0** ——
+            也就是「突破根收盘时已知的量」，回测/标定拿到的就是干净口径。
+            生产要沿用历史语义（含之后 ``vol_near`` 根）时必须**显式**传
+            ``vol_near``，见 `plan_source.py` 那一处与下方 LA1 说明。
+            ★ 默认值取 0 是刻意的：让「偷未来」变成需要主动写的例外，
+              而不是所有调用方默默继承的默认。
+        start_at: 窗口起点取哪一根。
+            ``"forming"``（默认，2026-12-08 用户裁决 D2=甲）= 第一根 forming；
+            ``"breakout"`` = 突破根本身（旧行为，只为对照/回放保留）。
         period_ms: 区间演化周期（默认 1h）；追加长度按它换算。
 
     Returns:
@@ -1482,9 +1493,31 @@ def build_open_windows(h1, tag_of, line_of, *,
     if not hours:
         return []
     out = []
-    # ★ 量能序列**预先取全**：附近放量要看突破根**后面**的根，
-    #   而下面 `vols.append` 是随循环长的，到 i 为止只有 i+1 个 ——
-    #   拿它做 `i+1` 会 IndexError，做 `max(...)` 会静默少一根。
+    # ★ 量能序列**预先取全** —— 但**允许看多远**由 `vol_future` 决定：
+    #   `None` 时退回 `vol_near`（历史行为），传 0 就是「只看此刻已知的」。
+    #
+    # ★★ LA1（2026-12-08 审计）：这是本次审计最贵的一处前视。
+    #
+    #   `peak` 取的是 `[i-vol_near, i+vol_near]` 的**最大**量，也就是把突破根
+    #   **之后** 2 小时的成交量算进了「这个窗口成不成立」。而窗口资格在突破根
+    #   `i` 收盘时（i+1h）就该定 —— 那些量当时还没发生。
+    #
+    #   生产实测（70 个突破小时，门槛 突破 3.0 / 反转 1.5）：
+    #     含之后 2h 通过 51 个（73%）｜只看当时通过 41 个（59%）
+    #     → **10 个（20% 的窗口）纯粹因为之后才发生的量才成立。**
+    #   例：08-10 20:00 突破/down 当时量比 2.05，含之后变成 4.11。
+    #
+    #   后果有两个方向，都要认：
+    #     ① 回测/标定虚高（`bt_tag_volgate`、`calibrate_vol_gate*` 都用本函数
+    #        全历史建窗），而且 `WINDOW_VOL_NEAR=2` 与门槛 3.0/1.5 这三个选值
+    #        本身就标定在这份带泄漏的窗口集上；
+    #     ② 实盘反向吃亏 —— 等价于每个窗口的前 ≤2 小时永远用不上（未来量没到）。
+    #
+    #   用户裁决 D1=甲：**只改回测/标定侧**（它们传 vol_future=0），生产口径不动。
+    #   这样实盘窗口数仍是 73%，历史结论则重新算在没有前视的窗口集上。
+    _vf = int(vol_future)
+    if _vf < 0:
+        raise ValueError("vol_future 不能为负（拿到 %r）" % (vol_future,))
     all_vols = [float(getattr(b, "v", 0.0) or 0.0) for b in hours]
     for direction in directions:
         key = FORWARD_BOUNDARY[direction]
@@ -1517,7 +1550,8 @@ def build_open_windows(h1, tag_of, line_of, *,
             if ref <= 0:
                 continue
             near_lo = max(0, i - int(vol_near))
-            near_hi = min(len(all_vols), i + int(vol_near) + 1)
+            # ★ 向「后」只看 _vf 根：回测传 0 → 不含突破根之后任何量（LA1）。
+            near_hi = min(len(all_vols), i + _vf + 1)
             peak = max(all_vols[near_lo:near_hi]) if near_hi > near_lo else 0.0
             # ★ 按 tag 取门槛：突破要量、反转不要。见 `vol_mult_by_tag` 的注释。
             _thr = float(vol_mult)
@@ -1541,6 +1575,8 @@ def build_open_windows(h1, tag_of, line_of, *,
             #   于是只有在窗口关闭那一根上产出的计划才能被实时采到 —— 实测
             #   51 个窗口、末端那根上的计划 0 条，倒V/EMA 生产 0 条 thesis。
             still_forming = False
+            # ★ LA2：记住**第一根符合方向**的 forming 根，作为窗口真正起点。
+            _first_forming = None
             for nxt in hours[i + 1:]:
                 nts = int(nxt.ts)
                 st2 = tag_of(nts)
@@ -1551,6 +1587,8 @@ def build_open_windows(h1, tag_of, line_of, *,
                     #   只取第一个命中，另一段会被静默吞掉。
                     break
                 if t2 == TAG_FORMING and d2 == rng_dir:
+                    if _first_forming is None:
+                        _first_forming = nts
                     end = nts + int(period_ms)
                     extra_left = int(extra_bars)   # 还在 forming，额度重置
                 elif end is not None:
@@ -1565,7 +1603,23 @@ def build_open_windows(h1, tag_of, line_of, *,
                 #   `end is None` 的窗口本来就不产出。
                 still_forming = end is not None
             if end is not None:
-                out.append(OpenWindow(ts, end, direction,
+                # ★★ LA2（2026-12-08 审计，用户裁决 D2=甲）：窗口起点取
+                #   **第一根 forming 根**，不再回填到突破根。
+                #
+                #   为什么旧口径是前视：判定「这个突破后面有没有长出新区间」
+                #   必须等突破根的**下一根** tag 出来。也就是说窗口最早只能在
+                #   突破根 +1h 才存在，可 `start_ms` 却被打回突破根 ——
+                #   于是回测在「窗口此刻还不存在」的那 1 小时里照常开仓。
+                #   子代理实测：45 个窗口 45/45 在突破当根算不出来，窗口内
+                #   263 个 1h 槽位里 45 个（17%）落在这个盲区。
+                #
+                #   改法不改「窗口要不要」的判据，只把起点挪到它真正可知的那一根：
+                #   窗口数不变，每个窗口少掉开头那 1 小时。
+                #   实盘代价 = 那 1 小时不开仓；收益 = 回测与实盘同一口径。
+                _start = ts
+                if str(start_at) == "forming" and _first_forming is not None:
+                    _start = _first_forming
+                out.append(OpenWindow(_start, end, direction,
                                       open_ended=still_forming))
     out.sort(key=lambda w: w.start_ms)
     return out
@@ -3266,8 +3320,14 @@ def detect_all(ctx: PlanContext,
 #:     UP  : hard_dn=lo_b=R, hard_up=None
 RANGE_R_KEY = {T.UP: "range_hard_dn@1h", T.DOWN: "range_hard_up@1h"}
 
-#: 声明那根 K 的周期（毫秒）。区间线固定 1h，但**声明**发生在 5m 或 15m 上。
-CLAIM_MS = {"5m": 300_000, "15m": 900_000}
+#: 声明那根 K 的周期（毫秒）。区间线固定 1h，而**声明**可能发生在 5m / 15m / 1h 上。
+#:
+#: ★ C6（2026-12-08 审计）：原来只有 5m/15m，`break_support` 走的是 **1h**
+#:   （`claim_ts = 该 1h 收盘 - 15m`，见 `break_support.py:442`），于是
+#:   `claim_close_ms` 对它静默退化成 900_000（15m）—— 声明时刻被提前了 45 分钟，
+#:   等于「用还没收盘的 1h 去取区间线」。现在补上 1h，未知周期仍然响亮地
+#:   退化成 15m（有测试钉着），但已知的形态不再走错。
+CLAIM_MS = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000}
 
 
 def claim_close_ms(plan: "Plan") -> int:

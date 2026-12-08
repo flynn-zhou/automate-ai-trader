@@ -458,8 +458,15 @@ def test_本轮平过仓就不许回滚成ARMED(tmp_path):
         ambiguous=False, note=""))
 
     async def _fake_close(act, thesis_obj):
-        """模拟「平仓成功」的**唯一**可观察后果：仓位事实被清空。"""
+        """模拟「平仓成功」的**唯一**可观察后果：仓位事实被清空。
+
+        ★ B5（2026-12-08 审计）：`_pending_close` 现在返回 bool，
+          `_apply_pending_action` 只认 True 才 `mark_applied`。
+          替身必须跟着返回 True，否则模拟的是「平仓被拒」而不是「平仓成功」，
+          那样本测试就不再测它想测的东西了。
+        """
         eng.pos = None
+        return True
 
     eng._pending_close = _fake_close
 

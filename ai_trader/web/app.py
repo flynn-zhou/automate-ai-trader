@@ -486,8 +486,23 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
     #   「如实展示」这句要求靠证据带兑现，不靠炫酷的视觉。
     @app.get("/account")
     def account_page():
-        return render_template("dash_account.html",
-                               auth_token=cfg.web.auth_token)
+        """账户大屏。**必须持令牌**，与 /api/* 同口径。
+
+        ★ A1（2026-12-08 审计，生产实测确认）：这里原来既不校验令牌、
+          又把 `auth_token` 渲染进 HTML 的 `data-token` 属性。
+          于是**匿名** `GET /account` 就能拿到真令牌，再拿它去调
+          `/api/config/sizing`（改本金/风险/杠杆）与 `/api/guard/reset`（清全部硬停）
+          —— 配了令牌等于没配。实测：匿名请求返回 200、正文里 48 字符令牌
+          与 `/etc/ai-trader/env` 里的完全一致。
+
+        ★ 为什么不再注入令牌：前端 `account.js:25` / `account_flow.js:165` 的取值
+          优先级本来就是「地址栏 ?token= > 服务端注入 > localStorage」。
+          去掉服务端注入这一环，用户照旧用 `/account?token=xxx` 打开，
+          令牌只存在于他自己那次请求里，不进任何可被匿名抓取的 HTML。
+        """
+        if not _check_token():
+            return jsonify({"error": "unauthorized"}), 401
+        return render_template("dash_account.html", auth_token="")
 
     @app.get("/api/account/state")
     def account_state():
@@ -763,13 +778,24 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         if eng is None or lp is None:
             return jsonify({"ok": False,
                             "error": "引擎未运行或事件循环不可用"}), 503
+        # ★ B10（2026-12-08 审计）：这条端点在 waitress 工作线程里**阻塞**等
+        #   事件循环跑完。waitress 只有 8 个线程，几个并发请求就能把看板和
+        #   /api/* 全部占死。加一个进程内单飞锁：同一时刻只允许一个请求在等，
+        #   其余立刻 429，不再陪着一起阻塞。
+        import threading as _th
+        _lk = globals().setdefault("_LEDGER_SYNC_LOCK", _th.Lock())
+        if not _lk.acquire(blocking=False):
+            return jsonify({"ok": False,
+                            "error": "上一次刷新真账还没结束，请稍后"}), 429
         try:
             import asyncio as _aio
             fut = _aio.run_coroutine_threadsafe(eng._sync_live_ledger(), lp)
-            fut.result(timeout=30)
+            fut.result(timeout=20)
         except Exception as e:
             logger.warning("手动刷新真账失败: %s", str(e)[:160])
             return jsonify({"ok": False, "error": str(e)[:160]}), 502
+        finally:
+            _lk.release()
         return jsonify({"ok": True})
 
     @app.get("/api/guard")
@@ -822,27 +848,52 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         _halt_ts_before = int(getattr(_st, "halt_ts", 0) or 0)
         reconciled = None
         err = ""
-        if eng is not None and lp is not None:
-            try:
-                import asyncio as _aio
-                fut = _aio.run_coroutine_threadsafe(eng.reconcile_live(), lp)
-                fut.result(timeout=60)
-                reconciled = True
-            except Exception as e:                       # noqa: BLE001
-                reconciled = False
-                err = str(e)[:160]
-                logger.warning("解除前强制对账失败: %s", err)
-        _halt_ts_after = int(getattr(_st, "halt_ts", 0) or 0)
-        if _halt_ts_after and _halt_ts_after != _halt_ts_before:
-            return jsonify({"ok": False, "reconciled": reconciled,
-                            "error": "对账后仍然不一致（闸又报了一次），"
-                                     "请先核查持仓再解除",
-                            "halt_reason": getattr(_st, "halt_reason", ""),
-                            "detail": err}), 409
-        ok, why = guard.release_mismatch(
-            "账户看板按钮" + ("（对账已通过）" if reconciled else ""))
-        return jsonify({"ok": ok, "reason": why, "reconciled": reconciled,
-                        "can_open": guard.can_open()[0]}), (200 if ok else 409)
+        # ★ B10：与「刷新真账」共用一把单飞锁（两者都在等同一个事件循环，
+        #   一起阻塞会把 waitress 的 8 个工作线程占死）。抢不到锁就立刻 429，
+        #   不再陪着一起等。
+        import threading as _th2
+        _lk2 = globals().setdefault("_LEDGER_SYNC_LOCK", _th2.Lock())
+        if not _lk2.acquire(blocking=False):
+            return jsonify({"ok": False, "reconciled": False,
+                            "error": "另一项对账正在进行，请稍后重试"}), 429
+        try:
+            if eng is not None and lp is not None:
+                try:
+                    import asyncio as _aio
+                    fut = _aio.run_coroutine_threadsafe(eng.reconcile_live(), lp)
+                    # ★ A3（2026-12-08 审计）：`fut.result()` 不抛异常**不等于**
+                    #   对账跑过。`reconcile_live` 在上一轮还没结束时是**正常返回**，
+                    #   旧代码正是拿「没抛异常」当「对账通过」，于是在一次对账都没做
+                    #   的情况下也会清掉「账实不符」硬停。
+                    #   现在只认它回传的 True。老引擎（返回 None）按「没对账」处理 ——
+                    #   宁可多拦一次，也不许在不知道敞口时放开下注。
+                    reconciled = (fut.result(timeout=60) is True)
+                    if not reconciled:
+                        err = "本轮对账被跳过（上一轮尚未结束）"
+                except Exception as e:                   # noqa: BLE001
+                    reconciled = False
+                    err = str(e)[:160]
+                    logger.warning("解除前强制对账失败: %s", err)
+            if reconciled is not True:
+                # ★ 没真对账就不许放行。返回 409 而不是静默清闸，
+                #   并明确告诉用户「再来一次」——这才是可操作的信息。
+                return jsonify({"ok": False, "reconciled": False,
+                                "error": "未能完成对账，硬停保持不变，请稍后重试",
+                                "detail": err,
+                                "halt_reason": getattr(_st, "halt_reason", "")}), 409
+            _halt_ts_after = int(getattr(_st, "halt_ts", 0) or 0)
+            if _halt_ts_after and _halt_ts_after != _halt_ts_before:
+                return jsonify({"ok": False, "reconciled": reconciled,
+                                "error": "对账后仍然不一致（闸又报了一次），"
+                                         "请先核查持仓再解除",
+                                "halt_reason": getattr(_st, "halt_reason", ""),
+                                "detail": err}), 409
+            ok, why = guard.release_mismatch(
+                "账户看板按钮" + ("（对账已通过）" if reconciled else ""))
+            return jsonify({"ok": ok, "reason": why, "reconciled": reconciled,
+                            "can_open": guard.can_open()[0]}), (200 if ok else 409)
+        finally:
+            _lk2.release()
 
     @app.get("/api/journal")
     def journal_list():

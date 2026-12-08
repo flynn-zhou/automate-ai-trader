@@ -58,7 +58,32 @@ def _start_flask(cfg, feed, store, engine, tdb, journal, guard,
     app = create_app(cfg, feed, engine=engine, tdb=tdb, journal=journal, guard=guard,
                      range_db=range_db, settings=settings, store=store, loop=loop,
                      account=account)
-    logger.info("历史 API 已监听 http://%s:%d", cfg.web.host, cfg.web.port)
+    # ★ A2（2026-12-08 审计）：**空令牌 + 非本机 = 拒绝启动**，不再只记 warning。
+    #
+    #   旧版做法是启动时喊五行 warning 然后照常 serve。可「告警在日志里、
+    #   可达性在网络上」—— 只要没人看日志，端口就一直开在公网、
+    #   而 /api/config/sizing 能匿名改本金/风险/杠杆。
+    #   实测过的后果：/account 匿名 200 且正文里带着真令牌（见 A1）。
+    #
+    #   放行条件只有两个，都必须显式：
+    #     ① host 是回环（127.0.0.1 / ::1 / localhost）—— 本机调试；
+    #     ② 显式设了 `AI_WEB_ALLOW_NO_TOKEN=1` —— 自担风险，且日志会喊出来。
+    #   其余情况直接抛：宁可起不来，也不许裸奔在公网上。
+    _host = str(getattr(cfg.web, "host", "") or "")
+    _loopback = _host in ("127.0.0.1", "::1", "localhost", "")
+    _allow = os.environ.get("AI_WEB_ALLOW_NO_TOKEN", "")
+    if not getattr(cfg.web, "auth_token", "") and not _loopback:
+        if _allow != "1":
+            raise RuntimeError(
+                "AI_WEB_TOKEN 为空却监听非回环地址（%s）：拒绝启动 web。\n"
+                "  · 生产请设 AI_WEB_TOKEN=<随机串> 后重启；\n"
+                "  · 本机调试请把 host 设成 127.0.0.1，或显式设 "
+                "AI_WEB_ALLOW_NO_TOKEN=1（等于承认所有 /api/* 匿名可访问）。" % _host)
+        logger.error("AI_WEB_TOKEN 为空且显式放行（AI_WEB_ALLOW_NO_TOKEN=1），"
+                     "所有 /api/* 匿名可访问，可在 %s 上改本金/风险/杠杆", _host)
+    # ★ C1：这行原来写「已监听」，但它在 serve() **之前**执行 ——
+    #   端口被占时日志说成功、Web 其实已死。改成「准备监听」，真失败由 serve 抛。
+    logger.info("历史 API 准备监听 http://%s:%d", cfg.web.host, cfg.web.port)
     waitress.serve(app, host=cfg.web.host, port=cfg.web.port, threads=8, _quiet=True)
 
 

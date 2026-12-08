@@ -69,15 +69,23 @@ class WebCfg:
 class TradingCfg:
     mode: str = "paper"              # paper | live
     symbol: str = "BTCUSDT"
-    # ★ 2026-11-17 用户裁决：仓位 / 本金固定 **50U**（原来是 100U）。
-    #   原话：「仓位固定 50U，其实我也没设置的是 100U，改一下，反正开仓机会少」。
-    #   50U × risk_pct 5% = **2.5U 单笔风险** → 可连亏 20 次才归零。
-    #   ★ 注意 `min_notional = 50.0`：50U 本金在 0.5% 止损下会开出
-    #     ~500U 名义（10x），最小下单不会挡路；止损放到 5% 才会被 50U 名义挡住。
+    # ★★ C4（2026-12-08 审计）：上面这段注释曾经写「本金固定 50U、单笔风险
+    #   risk_pct 5% = 2.5U」，与**生产实际**（100U / risk_pct 15%）差了 3 倍风险、
+    #   2 倍本金。它不会报错，只会让后来读代码的人按错的数量级推预算 ——
+    #   审计时确实有人据此得出「实际风险是预算 8 倍」的错误结论。
+    #
+    #   这里改成描述**语义**而不是复述某个时刻的数值：数值以
+    #   `/etc/ai-trader/env`（`AI_PAPER_BALANCE` / `AI_RISK_PCT`）和生产配置页为准，
+    #   代码里的默认值只代表「没配时」的兜底。
+    #
+    #   2026-11-17 用户裁决（历史）：本金曾从 100U 改为 50U，理由是「开仓机会少」。
+    #   当前生产已回到 100U（见配置页），所以别在这里再写死一个数字。
+    #   注意 `min_notional = 50.0`：小本金 + 紧止损下名义容易触到最小下单量，
+    #   这是真实的约束，不由本金默认值决定。
     paper_balance: float = 50.0
-    # 单笔风险 = 本金 × risk_pct，向下取整。50U × 5% = 2.5U → 可连亏 20 次才归零。
+    # 单笔风险 = 本金 × risk_pct。**生产用 `AI_RISK_PCT` 覆盖**（当前 15%）。
     # 这里曾是 35.0（3 条命），2026-11 按用户裁决改为 5。别再改回去：
-    # 35% 单笔风险在 22x 下等于把「爆仓」当常规止损用。
+    # 35% 单笔风险在高杠杆下等于把「爆仓」当常规止损用。
     risk_pct: float = 5.0
     #: ★★ 15m反包K **专属**的单笔风险%（0 = 未设置 → 沿用上面的 `risk_pct`）。
     #:
@@ -347,6 +355,10 @@ def load(path: str = "") -> AppCfg:
     cfg.store.path = os.environ.get("AI_DB_PATH", cfg.store.path)
     cfg.web.port = int(os.environ.get("AI_WEB_PORT", cfg.web.port))
     cfg.web.auth_token = os.environ.get("AI_WEB_TOKEN", cfg.web.auth_token)
+    # ★ A2（2026-12-08 审计）：host 原来**硬编码** "0.0.0.0"，没有任何 env
+    #   能改，于是「只在本机调试」这件事在代码层面做不到。现在可覆盖，
+    #   默认值保持不变以免破坏既有部署。
+    cfg.web.host = os.environ.get("AI_WEB_HOST", cfg.web.host) or cfg.web.host
     cfg.trading.mode = os.environ.get("AI_TRADE_MODE", cfg.trading.mode)
     cfg.trading.paper_balance = float(os.environ.get("AI_PAPER_BALANCE", cfg.trading.paper_balance))
     # donchian 是 2026-11-02 在 7.15 年 1h K 线上唯一通过全部五道关的策略

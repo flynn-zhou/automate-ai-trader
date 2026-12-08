@@ -28,6 +28,13 @@ import os
 import sqlite3
 import threading
 
+# ★ C3（2026-12-08 审计）：样本预算默认值**只允许有一个来源**。
+# 这里曾经写 50.0，而 `pending_plan.py:1330` 写 12.0，两个常量同名却不同值，
+# 而生产读的是本模块这一个（见下方 `budget_r`）。
+# 50R 永远等不到触发（每笔 4U、账户 25R 就耗尽），是个假保险；
+# 推导过程在 `pending_plan` 那段注释里，这里直接取它的结论。
+from .trading.pending_plan import DEFAULT_SAMPLE_BUDGET_R  # noqa: E402
+
 from .dbutil import synchronized
 from typing import Any, Dict, Optional, Tuple
 
@@ -71,11 +78,21 @@ K_RISK_ENGULF = "sizing.risk_pct_engulf"
 #: 也能单独改（比如只调预算不关模式）。
 K_SAMPLE_MODE = "sizing.sample_mode"          # 0/1
 K_SAMPLE_BUDGET_R = "sizing.sample_budget_r"  # 硬预算（R）
-K_SAMPLE_SCALE = "sizing.sample_scale"        # 模式下的仓位倍数
+#: ★ C2（2026-12-08 审计）：**已废弃，不再生效**。
+#:
+#:   这个键曾经出现在配置页上，看起来「样本模式的仓位倍数」可调，
+#:   但实际折数写死在 `pending_plan.SAMPLE_POSITION_SCALE = 0.5`，
+#:   整条链路只消费「模式开/关」这一个布尔（见 `engine._P_sample_scale`）。
+#:   也就是说：改它**什么都不发生** —— 一个骗人的可调项，比没有更糟。
+#:
+#:   保留常量只为兼容已落库的旧设置行（读到也不报错）；不再出现在写入路径上。
+#:   真要让折数可调，得把 `sample_position_scale()` 改成收折数参数，
+#:   而那是行为变更，需要单独裁决 —— 不是这次审计能顺手做的事。
+K_SAMPLE_SCALE = "sizing.sample_scale"        # 已废弃：改它不生效（见上）
 K_SAMPLE_VOL_MULT = "sizing.sample_vol_mult"  # 模式下的量能门槛
 K_SAMPLE_START_TS = "sizing.sample_start_ts"  # 预算起算时间（ms）
 
-DEFAULT_SAMPLE_BUDGET_R = 50.0
+#: 样本模式硬预算的默认值来自 `trading.pending_plan`（唯一来源，见文件头注释）。
 DEFAULT_SAMPLE_SCALE = 0.5
 DEFAULT_SAMPLE_VOL_MULT = 1.0
 #: ★ 惊喜K线阈值（点）。用户要求它在 Web 上可改：

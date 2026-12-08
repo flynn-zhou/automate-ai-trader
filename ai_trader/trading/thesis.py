@@ -161,6 +161,16 @@ UP = "up"       # 预期上涨（做多、挂 BUY 限价在下方）
 FAMILY_REVERSAL = "reversal"
 FAMILY_TREND = "trend"
 
+#: 本模块**认识**的全部家族。
+#:
+#: ★ B4（2026-12-08 审计）：`break_support` 曾手写 `family="break_support"`，
+#:   不在这个集合里 —— 将来任何 `family == FAMILY_TREND` 式的判断都会静默
+#:   漏掉它（当前只有两处比较且都是 reversal，所以行为上暂时等同 trend）。
+#:   反证过：它的 `stale_distance` 恒 0 **不是**缺陷 —— 趋势家族本来就靠 ema
+#:   撤单，再加一条 stale 会让两个来源争着撤、先撤的使归因失真
+#:   （见 `pending_plan.to_thesis` 的注释）。真正的隐患是「存在第三个没人认识的值」。
+FAMILIES = (FAMILY_REVERSAL, FAMILY_TREND)
+
 #: 状态
 EXPECTED = "EXPECTED"
 ARMED = "ARMED"

@@ -28,7 +28,11 @@
     <div id="flow-note" class="fl-note">本轮产出 -- 条计划</div>
   </section>
 
-<div id="acct-root" data-token="{{ token|default(auth_token|default(cfg_token, true), true)|e }}">
+{# ★ A1（2026-12-08 审计）：**令牌不许再渲染进 HTML**。
+   这里曾经是 `data-token="{{ token|default(...)|e }}"`，而 /account 又不校验令牌，
+   等于把真令牌匿名送给任何人。前端取值优先级是「地址栏 ?token= > 本属性 >
+   localStorage」，所以留空后 /account?token=xxx 照旧可用。 #}
+<div id="acct-root" data-token="">
 
   <canvas id="acct-canvas" aria-label="账户数据流场：核心=权益，轨道=挂单，河流=事件"></canvas>
 

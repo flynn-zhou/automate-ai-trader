@@ -9,6 +9,8 @@
 这里钉三件事：
   1. 基准是**均值**不是中位数（口径从"中位量"改成"均量"）。
   2. 门槛看的是**突破根前后**窗口内的**最大**量，不是突破根自己。
+     ★ LA1（2026-12-08）：向后那一半是**生产侧显式保留**的语义
+       （`vol_future`），回测默认只看到突破根为止。见下面两条测试。
   3. 三引线**不在生产启用集合里**（758 笔真实样本均 R -0.515）。
 """
 from __future__ import annotations
@@ -111,12 +113,24 @@ def test_expansion_before_the_breakout_bar_counts():
 
 
 def test_expansion_after_the_breakout_bar_counts():
-    """放量在**后一根**也算（突破之后才扫）。"""
+    """放量在**后一根**也算 —— 但这是**生产侧显式保留**的旧语义。
+
+    ★ LA1（2026-12-08 审计）：`build_open_windows` 的 `vol_future` 默认已改成 0
+      （只看突破根收盘时已知的量，回测/标定默认拿干净口径）。
+      生产侧（`plan_source`）**显式**传 `vol_future=WINDOW_VOL_NEAR` 保留用户
+      当初定的「附近放量」，所以那条语义仍然成立，只是不再是谁都默默继承的默认。
+      这里显式传 `vol_future=vol_near` 才代表生产口径 —— 下一行断言干净口径不开窗。
+    """
     vols = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 100.0]
     tags = _tags_for(5, len(vols))
-    wins = _build(vols, tags, line_px=59_650.0, vol_mult=3.0, vol_win=24,
-                  vol_near=1, start_tags=(P.TAG_BREAKOUT,), extra_bars=3)
-    assert len(wins) == 1, "后一根放量应算「附近放量」"
+    kw = dict(line_px=59_650.0, vol_mult=3.0, vol_win=24,
+              vol_near=1, start_tags=(P.TAG_BREAKOUT,), extra_bars=3)
+    # 干净口径（回测默认）：后一根的量当时还不知道，不许开窗。
+    assert len(_build(vols, tags, **kw)) == 0, \
+        "后一根的放量不该让窗口成立（回测口径）"
+    # 生产口径（显式向后再看 vol_near 根）：附近放量成立。
+    assert len(_build(vols, tags, vol_future=1, **kw)) == 1, \
+        "生产口径下后一根放量应算「附近放量」"
 
 
 def test_vol_near_zero_ignores_neighbours():

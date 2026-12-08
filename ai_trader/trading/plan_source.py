@@ -298,9 +298,21 @@ class PlanSource:
             pt = book.at(key, int(ts) + 3_600_000)   # 该 1h 收盘时已就绪
             return None if pt is None else float(pt.price)
 
+        # ★★ LA1（2026-12-08 审计，用户裁决 D1=甲）：**这里是全系统唯一显式
+        #   保留旧量能口径的地方**，必须写清楚为什么。
+        #
+        #   `build_open_windows` 的 `vol_future` 默认已改成 0（只看突破根收盘时
+        #   已知的量），于是所有回测/标定默认拿到干净口径。生产这边反过来：
+        #   实盘的数据末端就是现在，「之后 2 小时」的量根本还不存在，
+        #   `peak` 想含也含不到 —— 所以对生产而言 vol_future=2 与 0 在
+        #   **数据层面**是同一件事，但语义上要留成「用户当初定的附近放量」。
+        #
+        #   代价说清楚：等价于每个窗口的**前 ≤2 小时**在生产里永远用不上
+        #   （未来量还没到）。这是既有行为，单列一处在这里，方便以后裁决是否也收紧。
         return P.build_open_windows(
             [_H1Bar(b, vols) for b in b1h], tag_of, line_of,
             vol_mult=WINDOW_VOL_MULT, vol_win=WINDOW_VOL_WIN,
+            vol_future=P.WINDOW_VOL_NEAR,
             vol_mult_by_tag=self.vol_by_tag_provider(),
             extra_bars=P.WINDOW_EXTRA_BARS)
 

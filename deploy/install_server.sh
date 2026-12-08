@@ -14,7 +14,13 @@ AI_LOG_LEVEL=INFO
 AI_WEB_PORT=8090
 # 区间演化实时推进间隔（秒）；0 = 关闭。默认 60
 AI_RANGE_TICK_S=60
-AI_WEB_TOKEN=
+# ★ A2（2026-12-08 审计）：这里是**必填占位符**，不是空值。
+#   空令牌 + 非回环监听会让 web 拒绝启动（fail-closed）。
+#   生成：openssl rand -hex 24
+AI_WEB_TOKEN=__REPLACE_ME_WITH_RANDOM_48_CHARS__
+AI_WEB_HOST=0.0.0.0
+# 空令牌豁免开关：生产留空。设 1 = 所有 /api/* 匿名可访问（仅本机调试用）。
+AI_WEB_ALLOW_NO_TOKEN=
 AI_WEB_USER=admin
 AI_WEB_PASS=
 AI_SECRET_KEY=
@@ -87,6 +93,13 @@ systemctl is-active ai-trader
 # 而安装脚本会把 401 当成"服务没起来"——一次安全检查变成一次假故障。
 # 从 env 文件里取令牌（没配就为空，行为与以前一致）。
 TOK=$(grep -E "^AI_WEB_TOKEN=" /etc/ai-trader/env 2>/dev/null | cut -d= -f2-)
+# ★ A2：占位符没替换 = 等于没配，而且会让服务起不来。这里明确报出来。
+case "$TOK" in
+  __REPLACE_ME*|"")
+    echo "[FATAL] /etc/ai-trader/env 里的 AI_WEB_TOKEN 还是占位符或空值。"
+    echo "        请填 openssl rand -hex 24 的结果再重启，否则 web 会拒绝启动。"
+    exit 1;;
+esac
 Q=""
 if [ -n "$TOK" ]; then Q="?token=$TOK"; fi
 curl -s -m 5 "http://127.0.0.1:8090/api/health$Q" || echo HEALTH_FAIL

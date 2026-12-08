@@ -403,7 +403,18 @@ def _sample_mode_state(engine: Any) -> Dict[str, Any]:
     cum_r, n = 0.0, 0
     if db is not None and hasattr(db, "realized_r_since"):
         try:
-            cum_r, n = db.realized_r_since(int(cfg.get("start_ts") or 0))
+            # ★ B6（2026-12-08 审计）：**必须只统计与当前交易模式一致的那本账**。
+            #   预算闸决定「还能不能继续下真钱」，把纸上模拟的 R 混进来，
+            #   等于让一个没花过钱的账本去抵真实亏损（或反过来虚报打穿）。
+            #   `realized_pnl()` 早就有这个参数，这里是同族里漏掉的一处。
+            _paper = str(getattr(getattr(engine, "cfg", None), "trading", None)
+                         and engine.cfg.trading.mode or "paper").lower() != "live"
+            try:
+                cum_r, n = db.realized_r_since(int(cfg.get("start_ts") or 0),
+                                               paper=_paper)
+            except TypeError:
+                # 老/替身 db 没有 paper 参数：退回旧调用，不因签名差异打挂下单路径。
+                cum_r, n = db.realized_r_since(int(cfg.get("start_ts") or 0))
         except Exception as e:
             logger.warning("样本模式预算统计失败（按未超预算处理）：%s",
                            str(e)[:120])
@@ -2501,7 +2512,16 @@ class DecisionEngine:
             # 但**必须留痕** —— 静默跳过会让人以为对账一直在跑。
             logger.warning("[对账] 上一轮对账尚未结束，跳过本轮"
                            "（防同一笔差额被接管两次）")
-            return
+            # ★ A3（2026-12-08 审计）：**必须回传 False**。
+            #
+            #   这里是「正常返回」，调用方（/api/guard/release-mismatch）用
+            #   `fut.result()` 不抛异常当成了「对账跑过且通过」的证据 ——
+            #   于是在一次对账都没做的情况下也会把「账实不符」硬停清掉，
+            #   还回给用户 `reconciled: true`。
+            #
+            #   跳过对**周期对账**是对的（防同一笔差额被接管两次，有事故依据），
+            #   错的只是「没告诉调用方我没跑」。所以只改返回值，不动跳过语义。
+            return False
         self._reconciling = True
         try:
             try:
@@ -2518,6 +2538,8 @@ class DecisionEngine:
                 self._bridge_real_stop()
         finally:
             self._reconciling = False
+        # ★ A3：走到这里才算「本轮真的对账了」。调用方拿它当放行依据。
+        return True
 
     def _bridge_real_stop(self) -> None:
         """把交易所侧**真实止损触发价**写回持仓（ERM-A2，2026-11-27）。
@@ -8631,9 +8653,15 @@ class DecisionEngine:
                 if not await self._pending_place(act, thesis_obj):
                     return False
             elif kind == "cancel":
-                await self._pending_cancel(act)
+                # ★ B5（2026-12-08 审计）：撤单没成 -> 不许记成已执行，
+                #   否则那张单留在交易所变成没人管的孤儿单。
+                if not await self._pending_cancel(act):
+                    return False
             elif kind == "close":
-                await self._pending_close(act, thesis_obj)
+                # ★ B5：没真平仓（拒绝平别人的仓 / 接管仓差额待归因）->
+                #   不许 mark_applied，thesis 必须留在未完成态等人处置。
+                if not await self._pending_close(act, thesis_obj):
+                    return False
             else:
                 logger.warning("[挂单] 未知动作 %r（%s），已记录但未执行", kind, tid)
                 return False
@@ -9862,8 +9890,13 @@ class DecisionEngine:
                          "%s %s %.6f @ %.1f" % (tid, api_side, qty, intent.entry))
         return True, order, ""
 
-    async def _pending_cancel(self, act) -> None:
+    async def _pending_cancel(self, act) -> bool:
         """撤挂单。“已经不在了”按成功处理（目的状态已达成）。
+
+        ★ B5（2026-12-08 审计）：返回 True/False，**撤单没成不许记成已执行**。
+          旧实现返回 None，于是 `_apply_pending_action` 无论撤单成败都会
+          `mark_applied` —— thesis 进终态、交易所那张单还挂着，成了没人管的孤儿单。
+          孤儿单若之后成交，会被归因成「我方单成交」直接触发硬停。
 
         ★ client_id 必须和 `_pending_place` 逐字一致（同一个 ``AI-pend-``
           前缀）。两处各写一份就会撤不掉自己的单，而报错只有
@@ -9875,7 +9908,11 @@ class DecisionEngine:
         fn = getattr(self.ex, "cancel_order", None)
         if fn is None:
             logger.warning("[挂单] %s 需要撤单，但执行器不支持撤单", tid)
-            return
+            # 执行器不支持撤单 = 「撤这个动作」根本没发生。
+            # 但这是能力缺失、不是暂时失败，重试也不会变好，所以按已处理返回 True
+            # （否则状态机会卡在这一步反复重试）。风险事件留痕。
+            self.db.log_risk("pending_cancel_unsupported", tid)
+            return True
         ok = await fn(client_id=cid,
                       **_kw_if_accepted(fn, reason="state"))
         if ok:
@@ -9883,6 +9920,7 @@ class DecisionEngine:
         else:
             logger.error("[挂单] %s 撤单失败（%s）", tid, getattr(act, "reason", ""))
             self.db.log_risk("pending_cancel_failed", tid)
+        return bool(ok)
 
     async def _book_pending_exit(self, tid: str, pos: dict, qty: float,
                                  exit_price: float, fill_fee: float,
@@ -10057,8 +10095,14 @@ class DecisionEngine:
             % (reason, exit_price, tid, pnl, fee_total))
         return pnl, fee_total, pnl_net
 
-    async def _pending_close(self, act, thesis_obj) -> None:
+    async def _pending_close(self, act, thesis_obj) -> bool:
         """平掉持仓。手数用**仓位事实**（self.pos），不用计划里的 qty。
+
+        ★ B5（2026-12-08 审计）：返回 True = 这笔仓**确实处理完了**
+          （平掉 / 撤掉幽灵单 / 止盈单已成交）。
+          返回 False = 没平（接管仓差额待归因、不是本策略的仓）。
+          旧实现返回 None，`_apply_pending_action` 于是无论真的平没平都
+          `mark_applied` —— thesis 进终态而仓位还开着，之后再没人管它。
 
         ★ 为什么不能用计划 qty：计划的 qty 是「打算开多少」，而平仓要平「
           实际持有多少」。两者不一致的场景很常见（部分成交、手工干预、
@@ -10101,15 +10145,19 @@ class DecisionEngine:
                     "pending_close_hits_adopted_position",
                     "%s 系统仓空 / 接管仓 %.6f / 差额待归因"
                     % (tid, _adopted_qty))
-                return
+                # ★ B5：**没平仓**，返回 False。让上层把 thesis 留在未完成态，
+                #   由人来处置；记成已执行等于宣布「这笔仓平掉了」而它还在。
+                return False
             logger.warning("[挂单] %s 需要平仓但引擎认为空仓 →"
                            "判定为幽灵成交，撤掉交易所上这张单", tid)
             self.db.log_risk("pending_close_without_position", tid)
             from . import thesis as _T
-            await self._pending_cancel(_T.Action(
+            _cancelled = await self._pending_cancel(_T.Action(
                 kind="cancel", thesis_id=tid,
                 reason="幽灵成交（本地认为已成交，实际未成交）"))
-            return
+            # ★ B5：幽灵单已被撤掉 -> 这件事**处理完了**（目的状态达成），返回 True；
+            #   撤单没成 -> 那张单还在交易所，必须返回 False 让上层重试。
+            return bool(_cancelled)
 
         # ★★ 只能平**自己开的**仓（2026-11-24 生产事故的第二道闸）。
         #
@@ -10137,7 +10185,9 @@ class DecisionEngine:
                     "%s: open_reason=%r qty=%.6f" % (tid, _oreason, qty))
             except Exception:
                 pass
-            return
+            # ★ B5：这不是「平完了」，是「拒绝平」。返回 False，
+            #   thesis 不许进终态 —— 否则这笔仓再没人管。
+            return False
 
         side = "SELL" if str(pos.get("side") or "long") == "long" else "BUY"
 
@@ -10150,7 +10200,8 @@ class DecisionEngine:
         #   所以先收这张单的成交回报：收到了就按它的成交价记账并结束，
         #   收不到才走下面的市价路径（**兜底永远在**，不许让仓位没有出场）。
         if await self._reap_system_target_fill("平仓前确认止盈单"):
-            return
+            # 限价止盈单已成交 -> 仓位其实已经平了，这件事完成。
+            return True
 
         # ★★ T167（2026-12-07 用户裁决 C2）：止盈类出场的**判定价偏差守卫**。
         #
@@ -10261,6 +10312,8 @@ class DecisionEngine:
             tid, pos, qty, exit_price, getattr(fill, "fee", 0.0),
             "挂单策略出场（%s）" % str(getattr(act, "reason", "")),
             thesis_stop=float(getattr(thesis_obj, "stop_price", 0.0) or 0.0))
+        # ★ B5：真平掉了，才允许上层 mark_applied。
+        return True
 
     def _plan_leverage(self) -> float:
         """计划杠杆。永续口径（现货那条 `return 1.0` 已删）。

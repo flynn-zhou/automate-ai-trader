@@ -38,12 +38,16 @@ def _mk():
 def _seed(p, rows):
     c = sqlite3.connect(p)
     for strat, pnl, paper in rows:
+        # ★ A4（2026-12-08 审计）：必须显式写 `exit_price_known=1`。
+        #   这一列是 `INTEGER DEFAULT 0`，裸 SQL 插行不写它就会被当成
+        #   「出场价未知、按入场价占位」的占位行 —— 而这里明明给了 81000 的真实出场价。
+        #   真实写入路径（`close_trade`）一直是显式写 1 的，只有本夹具漏了。
         c.execute(
             "INSERT INTO trades(symbol,side,qty,entry_ts,entry_price,exit_ts,"
-            "exit_price,pnl_gross,fee,pnl_net,paper,strategy)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "exit_price,pnl_gross,fee,pnl_net,paper,strategy,exit_price_known)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             ("BTCUSDT", "long", 0.001, 1, 80000.0, 2, 81000.0,
-             pnl, 0.0, pnl, paper, strat))
+             pnl, 0.0, pnl, paper, strat, 1))
     c.commit()
     c.close()
 

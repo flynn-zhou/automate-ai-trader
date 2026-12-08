@@ -2372,6 +2372,25 @@ MUTATIONS = [
         "止盈被收到负盈亏比（实测 0.189R）而下游只查两条线都在就放行，不报错",
         "tests/test_audit_fixes_2026_12_08.py",
     ),
+    (
+        # ★ 2026-12-08（用户裁决 A）：形成段仍在进行时窗口必须开口。
+        #   关掉它 → 倒V/EMA 又回到「只有窗口关闭那一根可采」，生产 0 条。
+        "裁决A_窗口开口被取消",
+        "ai_trader/trading/pending_plan.py",
+        "                still_forming = end is not None",
+        "                still_forming = False",
+        "窗口不开口 → 只有窗口关闭那一根能被实时采到，而实测 51 个窗口末端",
+        "tests/test_window_open_ended.py",
+    ),
+    (
+        # ★ 2026-12-08（用户裁决 A）：开口窗口不许有上界。
+        "裁决A_开口窗口被加了上界",
+        "ai_trader/trading/pending_plan.py",
+        "        if self.open_ended:",
+        "        if False:",
+        "开口窗口退回闭合 → 形成过程中更新的 15m 又被判在窗口外，通路恢复空转",
+        "tests/test_window_open_ended.py",
+    ),
 ]
 
 

@@ -1010,19 +1010,47 @@ class OpenWindow:
 
     字段：
         start_ms: 突破那根 1h 的 ts（含）
-        end_ms:   紧随其后的 forming 段结束（不含）
+        end_ms:   紧随其后的 forming 段结束（含）；`open_ended` 时它只是「已算到
+                  的数据末端」，不再是上界
         direction: **突破的方向** DOWN / UP —— 必须和形态的背景方向配对。
             ★ 实测（§23.5）：只按 tag 不按 direction，倒V 距 ema20 的中位
               会从 +0.124% 变成 +0.278%（更差），因为 `突破` 里混着涨破，
               那是镜像的摸顶。方向不配对，等于把两种相反的打法混成一个形态。
     """
 
-    __slots__ = ("start_ms", "end_ms", "direction")
+    __slots__ = ("start_ms", "end_ms", "direction", "open_ended")
 
-    def __init__(self, start_ms: int, end_ms: int, direction: str):
+    def __init__(self, start_ms: int, end_ms: int, direction: str,
+                 open_ended: bool = False):
         self.start_ms = int(start_ms)
         self.end_ms = int(end_ms)
         self.direction = str(direction)
+        #: ★★ 2026-12-08（用户裁决 A）：形成段**还没结束**的窗口。
+        #:
+        #:   用户定的窗口原文是「下一个区间**形成过程中**出的开仓预期」——
+        #:   形成过程之中，而不是形成结束那一刻。但历史回看式重建只能算出
+        #:   已经结束的形成段，于是生产上出现一个死结：
+        #:
+        #:     · 窗口末端 = 「最后一个 forming 小时 + 1h」= 那个小时收盘；
+        #:     · 而 1h 桶要到小时收盘**之后**才落库（`range/live.py` 的
+        #:       `closed` 只收 `ts < cur_open`）；
+        #:     · 15m 序列却一直在长，最新一根已收盘 15m 总是比「末端那根」
+        #:       新 0~45 分钟。
+        #:
+        #:   而 engine 收计划的判据是 `claim_ts == 当前 15m`，于是**只有**
+        #:   窗口末端那一根恰好等于当前 15m 时才可能被收。实测 17.5 天、
+        #:   51 个窗口，末端那根上的计划数 = **0**（倒V 23+12 条、EMA 13+6
+        #:   条计划全部落在窗口中间）→ 两种形态生产上 0 条 thesis。
+        #:
+        #:   置 `True` 表示「这个窗口还在形成中，末端未知」：任何不早于
+        #:   `start_ms` 的 15m 都算在窗口内。这只对**数据末端那个还在形成
+        #:   的窗口**成立（`build_open_windows` 只在扫到数据末端仍未见
+        #:   终止条件时才置位），已结束的历史窗口行为完全不变。
+        #:
+        #:   ★ 代价（必须记住）：1h 落库比 15m 晚，所以形成段真正结束之后
+        #:     最多还有 ~1 小时的 15m 会被误当成「仍在窗口内」。要收窄这个
+        #:     窗口只能靠缩短 1h 的落库延迟，不是靠改这里。
+        self.open_ended = bool(open_ended)
 
     def contains(self, ts: int) -> bool:
         """★★ 2026-12-08 修（A1）：末端改为**闭区间**。
@@ -1047,11 +1075,19 @@ class OpenWindow:
         倒V（0 条）与中继EMA（0 条）**从未被评估过一次**；不受闸的三引线
         53 条、反包K 19 条。
         """
-        return self.start_ms <= int(ts) <= self.end_ms
+        ts_ = int(ts)
+        if ts_ < self.start_ms:
+            return False
+        if self.open_ended:
+            # 形成段仍在进行：末端未知，任何更新的 15m 都算在窗口内。
+            # 见 `open_ended` 字段上的长注释（这是用户 2026-12-08 的裁决 A）。
+            return True
+        return ts_ <= self.end_ms
 
     def __repr__(self):      # pragma: no cover
-        return "OpenWindow(%d→%d,%s)" % (self.start_ms, self.end_ms,
-                                         self.direction)
+        return "OpenWindow(%d→%d%s,%s)" % (
+            self.start_ms, self.end_ms, "+" if self.open_ended else "",
+            self.direction)
 
 
 #: 「区间未形成 / 下一个区间正在形成」的 tag —— 直接来自 `range/engine.py`
@@ -1492,6 +1528,19 @@ def build_open_windows(h1, tag_of, line_of, *,
             # 往后找紧跟的 forming 段（同方向），再按 extra_bars 追加尾巴
             end = None
             extra_left = int(extra_bars)
+            # ★★ 2026-12-08（用户裁决 A）：区分「形成段已结束」和「一直形成到
+            #   数据末端」。后者说明**此刻仍在形成过程中**，窗口末端未知。
+            #
+            #   判据只能是「循环有没有因为终止条件而 break」：
+            #     · break（后续出现新的突破/反转，或 extra_bars 额度用尽）
+            #       → 形成段结束，end 是确定的历史边界；
+            #     · 循环自然走完（数据用完了还在 forming）
+            #       → 仍在形成中，`open_ended=True`。
+            #
+            #   为什么必须这么做：历史回看式重建永远只知道「已经结束的形成段」，
+            #   于是只有在窗口关闭那一根上产出的计划才能被实时采到 —— 实测
+            #   51 个窗口、末端那根上的计划 0 条，倒V/EMA 生产 0 条 thesis。
+            still_forming = False
             for nxt in hours[i + 1:]:
                 nts = int(nxt.ts)
                 st2 = tag_of(nts)
@@ -1510,8 +1559,14 @@ def build_open_windows(h1, tag_of, line_of, *,
                         extra_left -= 1
                     else:
                         break
+            else:
+                # 自然走完 = 没有终止条件，形成段持续到数据末端。
+                # ★ 必须同时要求 end 非 None：一根 forming 都没见过时，
+                #   `end is None` 的窗口本来就不产出。
+                still_forming = end is not None
             if end is not None:
-                out.append(OpenWindow(ts, end, direction))
+                out.append(OpenWindow(ts, end, direction,
+                                      open_ended=still_forming))
     out.sort(key=lambda w: w.start_ms)
     return out
 
@@ -1587,11 +1642,13 @@ class PlanContext:
         if self.windows is None:
             return None
         for w in self.windows:
-            # ★ 与 `OpenWindow.contains` 必须**逐字一致**（末端闭区间）。
-            #   两处各写一份是这个文件的固有形状，但口径绝不能不同：
-            #   一个算「在窗口内」、另一个算「不在」，探测器与统计会
-            #   各说各话，而这种分歧不会报错。
-            if int(w.start_ms) <= int(ts) <= int(w.end_ms):
+            # ★★ 2026-12-08：不再在这里重复写比较式，**一律走 `w.contains`**。
+            #
+            #   原来两处各写一份 `start <= ts < end`，我修闭区间时就得改两遍；
+            #   而这种「同一个判据两份实现」正是本仓库反复吃亏的形状 ——
+            #   一份改成闭区间、另一份忘了，探测器与统计就各说各话，且不报错。
+            #   现在只有一份真值：`OpenWindow.contains`。
+            if w.contains(ts):
                 return w
         return None
 

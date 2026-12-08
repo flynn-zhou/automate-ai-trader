@@ -344,3 +344,34 @@ def test_手数真的变了要撤旧挂新():
     _run(E.DecisionEngine._maintain_system_target(st, 46500.0))
     assert ex.cancelled, "手数从 0.02 变成 0.05，却没撤旧单"
     assert ex.placed, "手数变了，却没挂新单"
+
+
+def test_pos_from_row会播种账本():
+    """闭环：账本必须跟着重建一起生成。
+
+    不播种的话，重建后 _prev = 0 → _add = 全量 → 又追加一整腿，
+    修复 2 的第二道保险形同虚设。
+    """
+    st = _tpc._engine_stub(pos={})
+    st._warn_if_stop_unreachable = lambda *a, **kw: None
+    pos = E.DecisionEngine._pos_from_row(st, dict(_ROW))
+    led = pos.get("thesis_qty")
+    assert isinstance(led, dict), "重建没播种账本：%r" % (led,)
+    assert led.get("selfcheck-1") == pytest.approx(0.02), (
+        "账本初值必须是这一行自己的量，实际 %r" % (led,))
+
+
+def test_重建之后再落账不会重复追加():
+    """★ 端到端闭环：重建 pos → 再落一次同一笔成交 → 仓位不许变大。
+
+    这一条同时覆盖修复 1b（带出 thesis_id）与账本播种 —— 缺任何一环，
+    仓位就会在 0.02 的基础上再加 0.02（生产就是这么涨到 0.26 的）。
+    """
+    st = _tpc._engine_stub(pos={})
+    st._warn_if_stop_unreachable = lambda *a, **kw: None
+    st.pos = E.DecisionEngine._pos_from_row(st, dict(_ROW))
+    before = float(st.pos["qty"])
+    _run(E.DecisionEngine._pending_book_fill(st, _tpc._thesis()))
+    assert float(st.pos["qty"]) == pytest.approx(before), (
+        "重建后重复落账让仓位从 %.6f 涨到 %.6f"
+        % (before, float(st.pos["qty"])))

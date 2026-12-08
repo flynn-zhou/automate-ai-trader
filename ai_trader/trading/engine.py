@@ -2117,6 +2117,12 @@ class DecisionEngine:
             "target": newest.get("target"),
             "max_hold_bars": newest.get("max_hold_bars"),
             "trade_id": newest.get("trade_id"),
+            # ★ 2026-12-08（闭环补）：多行聚合时账本也要合并 —— 否则
+            #   重启后从多笔仓恢复，账本只剩最后一行的，前面几笔会被当成
+            #   「没记过」再追加一次。
+            "thesis_qty": {
+                str(b.get("thesis_id")): float(b.get("qty") or 0.0)
+                for b in built if str(b.get("thesis_id") or "")},
             "best": entry,
             "worst": entry,
         })
@@ -2139,6 +2145,9 @@ class DecisionEngine:
         """
         entry = float(open_trade.get("entry_price") or 0.0)
         stop = float(open_trade.get("stop_price") or 0.0)
+        # 2026-12-08：只在有值时才算「这条账归属哪条 thesis」，
+        # 空串一律当未知（老数据/非挂单策略），不猜。
+        _tid_row = str(open_trade.get("thesis_id") or "")
         # 这一行是「对账接管的人工仓」吗？决定缺止损时用哪个口径重算：
         # 人工仓没有策略依据 -> 用爆仓距离推导的安全止损；
         # 策略仓 -> 仍用已回测的 trend_stop_pct。
@@ -2232,7 +2241,19 @@ class DecisionEngine:
             #   _push_lot 追加一整腿 → pos qty 膨胀（0.02→0.18→0.26）。
             #   而 DB 里那一行始终正确（fill_key 唯一索引挡住了重复 INSERT），
             #   所以是「库对、内存错」。
-            "thesis_id": str(open_trade.get("thesis_id") or ""),
+            "thesis_id": _tid_row,
+            # ★★★ 2026-12-08（闭环补）：账本必须跟着重建一起生成。
+            #
+            #   修复 2 用 pos["thesis_qty"] 记「这条 thesis 已经落账多少」。
+            #   如果重建时不播种，账本从空字典开始 → _prev = 0 →
+            #   _add = book_qty - 0 = 全量 → 又追加一整腿，膨胀复发。
+            #   也就是说：守卫失效时（老数据 thesis_id 为空），修复 2 的第二道
+            #   保险会因为账本丢失而失效。
+            #
+            #   重建出来的 pos 本身就**恰好**装着这条 thesis 的量，所以账本初值
+            #   就该是它。没有 thesis_id 的老行给空字典（无从记账，也不瞎记）。
+            "thesis_qty": ({_tid_row: abs(float(open_trade.get("qty") or 0.0))}
+                           if _tid_row else {}),
         }
 
     # ------------------------------------------------------------------

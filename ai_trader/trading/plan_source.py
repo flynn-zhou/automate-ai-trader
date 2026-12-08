@@ -169,7 +169,9 @@ class PlanSource:
                  range_db: str = DEFAULT_RANGE_DB,
                  symbol: str = "BTCUSDT",
                  lookback_15m: Optional[int] = LOOKBACK_15M,
-                 vol_by_tag_provider=None):
+                 vol_by_tag_provider=None,
+                 trade_db: Optional[str] = None,
+                 shadow_db: Optional[str] = None):
         """
         Args:
             vol_by_tag_provider: ``() -> Dict[str, float]``，每轮现读的
@@ -184,6 +186,15 @@ class PlanSource:
                                     or (lambda: dict(WINDOW_VOL_MULT_BY_TAG)))
         self.kbar_db = kbar_db
         self.range_db = range_db
+        # ★ 连赢影子观测的两个库。默认与**区间库同目录** —— 生产上
+        #   market_range / market_trade / market_pending 都在 data/ 下，
+        #   所以不必再让 main.py 多传两个路径（少一处可漂移的配置）。
+        #   显式传空串 = 关掉观测（测试与离线回放用）。
+        _ddir = os.path.dirname(range_db) or os.path.join("data")
+        self.trade_db = (trade_db if trade_db is not None
+                         else os.path.join(_ddir, "market_trade.db"))
+        self.shadow_db = (shadow_db if shadow_db is not None
+                          else os.path.join(_ddir, "streak_shadow.db"))
         self.symbol = symbol
         self.lookback_15m = (None if lookback_15m is None
                              else int(lookback_15m))
@@ -428,6 +439,29 @@ class PlanSource:
         #   一眼能看出是合计的键（带 `合计` 后缀，不会与任何 kind 撞名）。
         stats["%s:合计候选" % BS.KIND] = len(out)
         stats["%s:合计扫描总数" % BS.KIND] = len(raw)
+        # ★★ 连赢影子拦截观测（2026-12-09 用户裁定）—— **只记录，不拦截**。
+        #
+        #   用户问「连赢两单之后拦第三单，会不会把期望跑正」。回测方向对得上
+        #   （连赢两单之后那一单：10 笔 9 亏，条件期望 -0.6934R），但 n=10、
+        #   p=0.048 卡在边界、无法留出验证。现在真拦就等于拿 14% 的单量下注，
+        #   而用户要的是「先把各种路径跑通」。所以：照常出单，只记事件，
+        #   攒够 30 次再用**真实成交**判。
+        #
+        #   ★ 为什么挂在这里：此刻的 `out` 就是「本轮要交上去的计划」，
+        #     记录点与出单点是同一份事实。放到引擎里再筛一遍 = 第二个事实源。
+        #   ★ try 兜住全部异常：观测失败绝不许把计划打掉。
+        try:
+            from . import streak_shadow as _SS
+            _obs = _SS.observe(out, trade_db=self.trade_db,
+                               shadow_db=self.shadow_db,
+                               now_ms=int(time.time() * 1000))
+            if _obs.get("added"):
+                logger.info("连赢影子拦截：新增 %d 条（连赢 %d 单）",
+                            _obs["added"], _obs.get("streak", 0))
+            if _obs.get("error"):
+                logger.warning("连赢影子拦截观测失败：%s", _obs["error"])
+        except Exception as _e:
+            logger.warning("连赢影子拦截观测异常：%s", str(_e)[:120])
         return out
 
     # ------------------------------------------------------------ 产出

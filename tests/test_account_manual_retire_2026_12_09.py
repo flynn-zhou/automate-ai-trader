@@ -81,8 +81,13 @@ def test_挂单簿陈旧时不许退休(tmp_path):
         "挂单簿不新鲜却把人工单判死了 —— 用户还挂着的单会被系统当已撤")
 
 
-def test_从未同步成功过也不许退休(tmp_path):
-    """data_ts 为 0 = 一次账户同步都没成功过，此时「没有挂单」只是不知道。"""
+def test_从未成功同步过不许退休(tmp_path):
+    """一次成功轮询都没有（age_ms = -1）→「交易所没有挂单」只是不知道。
+
+    ★ 这里刻意不调 note_poll_ok：镜像从没成功过，挂单视图是空的，
+      而空视图与「真的没有任何挂单」长得一模一样。拿它退休，
+      会把账本里所有人工单一次性抹掉。
+    """
     from types import SimpleNamespace
 
     from ai_trader.account.service import AccountService
@@ -103,11 +108,50 @@ def test_从未同步成功过也不许退休(tmp_path):
                             side="BUY", otype="LIMIT", qty=0.5, price=100.0,
                             stop_price=0.0, reduce_only=False,
                             status="NEW", ts=1, raw={})
-    svc.mirror.note_poll_ok()          # 轮询成功但账户数据从没落过
     out = svc.verify_invariants()
     assert out["manual_retired"] == []
     assert svc.store.ledger_row("aos_A")["status"] == "NEW"
 
+
+def test_账户响应没有_updateTime_也照样能退休(tmp_path):
+    """★ 生产踩到的坑（2026-12-09 上线后诊断）：
+
+    本交易所这个账户的 `/fapi/v2/account` **不返回 updateTime**，
+    于是镜像的 data_ts 恒为 0。第一版守卫要求 data_ts > 0，结果
+    「一个看起来很谨慎的条件」把整个修复静默关掉了 —— 线上表现是
+    ghost 依旧 20 张、MANUAL_ORDER_RETIRED 一条不发。
+
+    新鲜度的正确判据是「最近一次成功同步距今多久」（age_ms），
+    它已经完整表达了「有没有成功同步过」，data_ts 是多余的第二个来源。
+    """
+    from types import SimpleNamespace
+
+    from ai_trader.account.service import AccountService
+
+    cfg = SimpleNamespace(
+        store=SimpleNamespace(path=str(tmp_path / "market.db")),
+        market=SimpleNamespace(http_proxy=""))
+    ex = SimpleNamespace()
+
+    async def _req(*a, **k):
+        raise RuntimeError("no network in test")
+    ex._req = _req
+    svc = AccountService(cfg, ex, hub=SimpleNamespace(publish=lambda m: None),
+                         store_path=str(tmp_path / "account.db"),
+                         enable_stream=False)
+    svc.store.ledger_upsert(client_id="aos_A", origin="MANUAL",
+                            purpose="engine", thesis_id="", symbol="BTCUSDT",
+                            side="BUY", otype="LIMIT", qty=0.5, price=100.0,
+                            stop_price=0.0, reduce_only=False,
+                            status="NEW", ts=1, raw={})
+    svc.mirror.apply_orders([])          # 挂单簿：确实没有单
+    svc.mirror.note_poll_ok()            # 但这一轮同步是成功的
+    assert svc.facts().orders_fresh is True, (
+        "账户不返回 updateTime 就让 orders_fresh 恒为 False —— "
+        "整个退休逻辑被静默关掉（正是上线后遇到的）")
+    out = svc.verify_invariants()
+    assert out["manual_retired"] == ["aos_A"]
+    assert svc.store.ledger_row("aos_A")["status"] == "GONE"
 
 def test_SYSTEM的幽灵不许自动退休(tmp_path):
     """SYSTEM 单从挂单簿消失**可能是成交**；拿「不在簿上」写死它，

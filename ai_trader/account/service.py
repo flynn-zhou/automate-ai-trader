@@ -196,14 +196,22 @@ class AccountService:
                              if str(o.get("status") or "").upper()
                              in CN.WORKING_STATUS]),
             # ★★ 2026-12-09（T213）：挂单簿视图新不新鲜，单独成为一份事实。
-            #   镜像的 age_ms 为 -1 表示"从来没成功过"，同样不算新鲜 ——
-            #   否则一个从没同步成功的进程会认为"交易所没有任何挂单"，
-            #   进而把账本里所有人工单一次性退休（把用户的在手单全抹掉）。
+            #
+            #   两个条件缺一不可：
+            #     · `not stale` —— 镜像自己不认为陈旧；
+            #     · `0 <= age_ms <= 5min` —— age_ms 为 -1 表示「从来没成功
+            #       同步过」，此时「交易所没有挂单」只是**不知道**；
+            #       照此退休会把账本里所有人工单一次性抹掉。
+            #
+            #   ★ 曾经还要求过 `data_ts > 0`（账户 updateTime），上线后
+            #     诊断发现**本交易所这个账户根本不返回 updateTime**，
+            #     于是 `_data_ts` 恒为 0、退休永远不触发 —— 一个看起来
+            #     很谨慎的条件把整个修复静默关掉了。而 age_ms 已经完整
+            #     表达了「有没有成功同步过」，data_ts 是多余的第二个来源。
             orders_fresh=bool(
                 (not snap.get("stale"))
                 and 0 <= int(snap.get("age_ms") if snap.get("age_ms")
-                             is not None else -1) <= _ORDERS_FRESH_MS
-                and int(snap.get("data_ts") or 0) > 0),
+                             is not None else -1) <= _ORDERS_FRESH_MS),
         )
 
     def verify_invariants(self, emit: bool = True) -> Dict[str, Any]:
@@ -341,6 +349,7 @@ class AccountService:
 
         Returns: 被退休的 client_id 列表（顺序稳定，便于测试与签名比较）。
         """
+
         if not ghost:
             return []
         if not getattr(facts, "orders_fresh", False):

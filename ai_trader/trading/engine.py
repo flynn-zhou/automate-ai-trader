@@ -8043,16 +8043,43 @@ class DecisionEngine:
                     #   （`web/app.py::_exec_flow_one` 读同一条）。
                     # ★ 只在「首次进入被压制」时记一次：这条压制会每根 5m
                     #   重复发生，每次都记等于把事件表刷满、把真问题埋掉。
-                    _sup = getattr(self, "_suppressed_adopted", None)
-                    if _sup is None:
-                        _sup = set()
-                        self._suppressed_adopted = _sup
-                    if tid not in _sup:
-                        _sup.add(tid)
-                        self.db.log_risk(
-                            "pending_suppressed_by_adopted",
-                            "%s: 存在接管的人工仓 → 本计划只决策、不下单；"
-                            "人工仓平掉后若条件仍成立会自动重挂" % tid)
+                    # ★★ 2026-12-09（用户裁决，第二次修正）：**直接结束这条计划**。
+                    #
+                    #   用户原话：「执行链路的计划发现有人工仓持有中，干嘛还要
+                    #   倒计时、重试而不关闭、结束计划！」
+                    #
+                    #   我第一版只改看板文案（把「已挂单」换成「被接管仓挡住，
+                    #   不会下单」）—— 用户说「还是老样子」，因为他要的不是换个
+                    #   说法，是**让这条计划真的结束**：一个既不挂单、又要挂着
+                    #   倒计时等 90 分钟 horizon 到期的计划，本身就是错的。
+                    #
+                    #   原来的语义是「先压住，等人工仓平掉再自动重挂」。用户现在
+                    #   明确否掉这个语义：人工仓在，这条计划就该作废。
+                    try:
+                        _row = self.pending.get(tid)
+                    except Exception:            # noqa: BLE001
+                        _row = None
+                    if _row:
+                        try:
+                            _row = dict(_row)
+                            _row["state"] = "CANCELLED"
+                            _row["note"] = ("存在接管的人工仓（用户持有）→ "
+                                            "本计划作废，不挂单、不再重试")
+                            self.pending.upsert_thesis(_row)
+                            logger.warning(
+                                "[挂单] %s 存在接管的人工仓 → 计划已结束"
+                                "（CANCELLED，不再倒计时/重试）", tid)
+                            self.db.log_risk(
+                                "pending_closed_by_adopted",
+                                "%s: 存在接管的人工仓 → 计划作废"
+                                "（不挂单、不再重试）" % tid)
+                        except Exception as e:   # noqa: BLE001
+                            logger.error(
+                                "[挂单] %s 因接管仓结束计划失败（不影响其它动作）"
+                                "：%s", tid, e)
+                            self.db.log_risk(
+                                "pending_close_by_adopted_failed",
+                                "%s: %s" % (tid, str(e)[:200]))
                     # ★ 这里**不写**决策行：`_log_decision` 按 bar_time 去重，
                     #   在循环里写会把本根的汇总行顶掉（只留下第一条被压制的计划）。
                     #   压制详情统一由循环外的汇总写入，且每条计划单独列明

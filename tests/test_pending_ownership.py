@@ -83,6 +83,11 @@ def _bind(st, *names):
 
 # 引擎里这些方法在挂单链上会被互相调用，桩上必须都能找到真实实现
 _ENGINE_METHODS = ("_is_adopted", "_pending_place", "_pending_close",
+                   # T210（2026-12-09）：有人工仓 → 计划作废的判定搬到了
+                   # _step_pending 的迭代入口。桩上必须绑真实实现，否则
+                   # 调用方那个 try/except 会把它吞成「没作废」，
+                   # 测出来的是桩的行为 —— 假绿。
+                   "_close_pending_by_adopted",
                    # BOOK-1：平仓改成分笔结算，桩必须绑这三个真实方法，
                    # 否则测出来的是桩的行为而不是产品代码的行为。
                    "_settle_close", "_lots_of", "_push_lot", "_pending_fill_bar_ts",
@@ -504,17 +509,24 @@ def test_step_pending_never_places_when_position_is_adopted():
     assert st._pending_5m_ts == 1795400000000
 
 
-def test_adopted_keeps_deciding_and_only_suppresses_the_order(monkeypatch):
-    """★★ 用户 2026-11-24 的核心纠正：**有手工仓 ≠ 系统不决策**。
+def test_adopted_voids_the_plan_and_still_logs_what_it_would_have_placed(
+        monkeypatch):
+    """★★ 人工仓持有中 → **计划作废**（2026-12-09 用户裁决，T210）。
 
-    「有手工仓时不挂新单，不代表系统不决策。决策行为要落库留痕，
-      以便回溯，只是因为手工的存在，所以不真实下单而已。」
-    「系统决策跟下不下单没一点关系，系统不停，决策不止。」
+    历史口径（2026-11-24）是「只压住下单、状态退回 EXPECTED，人工仓平掉后
+    若条件仍成立会自动重挂」。2026-12-09 用户明确否掉了它：
 
-    所以本条锁三个断言：
-      1. 状态机确实推出了 place_order（决策没有停）
-      2. 但真实下单一次都没发出去（`_apply_pending_action` 没被调用）
-      3. 决策落库了，并且写明「因为人工仓所以不下单」
+      「执行链路的计划发现有人工仓持有中，干嘛还要倒计时、重试而不关闭、
+        结束计划！」
+
+    所以本条改成锁新口径，同时**保留** 2026-11-24 那条同样重要的原则：
+    有手工仓 ≠ 系统不决策 —— 决策照常做、照常落库，而且要写明
+    「本应挂什么价、止损在哪」，只是不真实下单。
+
+    ★ 关键钉子：**状态机一次都不许被推进**。
+      旧实现要等状态机吐出 place_order 才会结束计划，于是 EXPECTED 的计划
+      永远结束不了（生产实证 2026-12-09）。这里把 step 换成计数器，
+      `called == []` 就是「判定发生在迭代入口、与有没有挂单动作无关」的证据。
     """
     from ai_trader.trading import pending_thesis_store as PTS
 
@@ -535,7 +547,13 @@ def test_adopted_keeps_deciding_and_only_suppresses_the_order(monkeypatch):
 
     newp = {"state": T.ARMED, "next_index": 7,
             "armed_at_bar": 1795400000000, "armed_ref_close": 61050.0}
-    monkeypatch.setattr(T, "step", lambda *a, **kw: (_Res(), newp))
+    _stepped = []
+
+    def _step(*a, **kw):
+        _stepped.append(1)
+        return _Res(), dict(newp)
+
+    monkeypatch.setattr(T, "step", _step)
 
     st = _st_for_step_pending(adopted=_adopted_lot(), rows=[row])
     bars = {300000: [SimpleNamespace(open_time=1795400000000, open=61000.0,
@@ -544,27 +562,31 @@ def test_adopted_keeps_deciding_and_only_suppresses_the_order(monkeypatch):
     _run(E.DecisionEngine._step_pending(st, bars, 61000.0, 100.0,
                                        1795400000000))
 
+    # ★ 判定必须发生在**推进状态机之前**：这正是 T210 修的那件事。
+    #   旧实现要等本轮吐出 place_order 才结束计划，EXPECTED 的永远结束不了。
+    assert _stepped == [], (
+        "人工仓持有中时，这条计划本该在迭代入口就作废，"
+        "根本不该再推进状态机（实际推进了 %d 次）" % len(_stepped))
     assert st._applied_acts == [], "有手工仓时真实下单动作一个都不许执行"
     assert st.pending.applied == [], "更不许 mark_applied（否则会被当成已挂出）"
-    # 状态必须退回 EXPECTED：绝不能落成 ARMED。
-    # 状态机判成交只看 K 线，ARMED 会顺着价格推出 FILLED → 出场动作，
-    # 而交易所那头没有这张单（11-24 的 15 条幽灵动作就是这么来的）。
+    # 计划必须真的**结束**（用户 2026-12-09：「不关闭、结束计划！」）。
     assert st.pending.written, "thesis 必须被写回（决策不能停）"
     w = st.pending.written[0]
-    assert w["state"] == T.EXPECTED, "被压住时不许落 ARMED，得到 %r" % w["state"]
-    assert w["state"] not in T.TERMINAL_STATES, (
-        "也**不许**标终态 CANCELLED —— 人工仓平掉后这条决策还可能成立，"
-        "状态机每根 bar 从当前 K 线重新推导，不会用到旧 K 线")
-    # 决策必须落库，且能读出「为什么没下单」
+    assert w["state"] == T.CANCELLED, (
+        "人工仓持有中时计划必须作废（CANCELLED），得到 %r" % w["state"])
+    assert w["state"] in T.TERMINAL_STATES, "作废必须是终态，否则下一轮还会被判"
+    assert "人工仓" in str(w.get("note") or ""), (
+        "note 要写清为什么作废，实际：%r" % (w.get("note"),))
+    # ★ 风险事件：看板与回溯都靠它（web/app.py 读同一条）。
+    assert "pending_closed_by_adopted" in st.db.risk_kinds(), (
+        "必须落 pending_closed_by_adopted，实际：%s" % (st.db.risk_kinds(),))
+    # ★ 2026-11-24 那条原则仍然成立：决策照常落库，且写明「本应挂什么」。
     blob = repr(st.decisions_log)
-    assert st.decisions_log, "被压住这件事必须写成决策，否则无法回溯"
-    assert ("压制" in blob or "压住" in blob or "不下单" in blob), (
-        "决策内容要说明「因为人工仓所以不下单」，实际：%s" % blob)
-    # ★ A2：逐条记明「本应挂什么价、多少量、止损在哪」。
-    #   只记一个计数等于没记 —— 回溯时看不出系统当时到底想做什么。
+    assert st.decisions_log, "作废这件事必须写成决策，否则无法回溯"
+    assert "作废" in blob, "决策内容要说明「计划作废」，实际：%s" % blob
     assert "应挂" in blob, "决策里必须写出本应挂出的计划，实际：%s" % blob
-    assert "止损" in blob and "只决策不下单" in blob, (
-        "决策里必须写明止损位与「只决策不下单」的结论，实际：%s" % blob)
+    assert "止损" in blob, (
+        "决策里必须写明当时打算把止损放在哪，实际：%s" % blob)
 
 
 def test_every_suppressed_plan_gets_its_own_trace(monkeypatch):
@@ -626,7 +648,10 @@ def test_every_suppressed_plan_gets_its_own_trace(monkeypatch):
     assert len(st.pending.written) == 3, (
         "三条计划都要被写回（决策不能停），实际 %d 条" % len(st.pending.written))
     for w in st.pending.written:
-        assert w["state"] == T.EXPECTED
+        # T210（2026-12-09）：人工仓在 → 每条计划都要真的作废（终态），
+        # 而不是退回 EXPECTED 挂着倒计时等下一轮。
+        assert w["state"] == T.CANCELLED, (
+            "每条计划都该作废，得到 %r" % (w["state"],))
     blob = repr(st.decisions_log)
     assert "60900" in blob and "60800" in blob and "60700" in blob, (
         "三条不同的挂单价都必须出现在决策里（否则被去重丢掉了），实际：%s"

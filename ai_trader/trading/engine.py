@@ -7375,6 +7375,185 @@ class DecisionEngine:
             "、".join("%s=%r" % (k, v) for k, v in patch.items()))
         return dataclasses.replace(th, **patch)
 
+    async def _close_pending_by_adopted(self, row) -> str:
+        """★ T210（2026-12-09 用户裁决）：有人工仓持有中 → 这条计划直接作废。
+
+        为什么单独抽一个函数、并由 `_step_pending` 在**每条计划迭代的最前面**
+        调用它：
+
+          b209982 把「结束计划」写在了动作循环的 `act.kind == "place_order"`
+          分支里。可那条分支只有「本轮状态机刚好吐出挂单动作」时才会走到 ——
+          计划停在 EXPECTED（这一轮没吐挂单动作）就永远走不到，于是计划一直
+          挂着 horizon 倒计时和重试。生产实证（2026-12-09）：
+
+              `突破左侧阻力回撤挂单|up|1796802300000|48077.3000`
+              至今 state=EXPECTED，`pending_closed_by_adopted` 计数 **0**。
+
+          判定必须与「本轮有没有挂单动作」完全无关，所以只能放在迭代入口。
+
+        三条边界（每一条都是「别把账做坏」）：
+
+          1. 已经是终态 → 什么都不做（`live()` 本来就不给终态行，
+             这里是防御性兜底）。
+
+          2. 已经有**成交/持仓事实**（`filled_ts` / `exit_ts`，或 state 已是
+             FILLED）→ **不作废**。这时这条计划管的是「已开仓位的出场」，
+             作废它等于把一笔真实持仓丢给无人看管，而且它的成交落账/出场
+             动作正是本轮该执行的。用户 2026-11-24：「系统帮我管理手工单的
+             出场我是满意的，只是要正确」。记一次
+             `pending_kept_by_adopted_has_pos` 便于回溯。
+
+          3. **ARMED**（交易所上可能真有我们那张 AI-pend-* 单）→ 先撤单，
+             撤成功才作废。撤不掉说明它可能已经成交 —— 这时**绝不**标
+             CANCELLED（那会把一笔成交埋成孤儿），交给状态机收口，
+             记 `pending_close_by_adopted_failed`。
+
+        Returns
+        -------
+        str
+            **非空** = 本轮已作废，内容是这句「本应挂什么」的留痕文案；
+            调用方直接 `continue`（不必再推进状态机）。
+            **空串** = 不能作废 / 作废失败，调用方照常往下走。
+
+        ★ 返回文案而不是 bool：同一句留痕要同时进 note 列、风险事件和
+          本轮决策汇总，调用方直接拿去拼即可 —— 三处各写一份迟早漂开。
+        """
+        from . import thesis as _T
+
+        # ★ 判据只有一条：_is_adopted()。调用方为了少一次函数调用也会先判
+        #   一次，但**不能依赖它** —— 这个函数一旦被别处（或测试、或以后
+        #   新加的循环）直接调用，没有这道自检就会把计划作废掉。
+        #   两处读的是同一个谓词，不存在「同一事实两个来源」。
+        if not self._is_adopted():
+            return ""
+
+        _r = row or {}
+        tid = str(_r.get("thesis_id") or "")
+        if not tid:
+            return ""
+        state = str(_r.get("state") or "").upper()
+        if state in {str(s).upper() for s in _T.TERMINAL_STATES}:
+            return ""
+
+        def _int(v):
+            try:
+                return int(v or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        _filled = _int(_r.get("filled_ts"))
+        _exit = _int(_r.get("exit_ts"))
+
+        # (2) 有成交/持仓事实 → 还欠着出场，不许作废。
+        if _filled > 0 or _exit > 0 or state == str(_T.FILLED).upper():
+            _seen = getattr(self, "_adopted_kept_tids", None)
+            if not isinstance(_seen, set):
+                _seen = self._adopted_kept_tids = set()
+            if tid not in _seen:
+                _seen.add(tid)
+                logger.warning(
+                    "[挂单] %s 有人工仓，但这张已有成交/持仓事实"
+                    "（filled_ts=%s exit_ts=%s state=%s）→ 计划**不作废**："
+                    "它的成交落账与出场还得有人管",
+                    tid, _filled, _exit, state)
+                try:
+                    self.db.log_risk(
+                        "pending_kept_by_adopted_has_pos",
+                        "%s: 有人工仓，但本计划已有成交/持仓事实 → 保留它继续管出场"
+                        % tid)
+                except Exception:            # noqa: BLE001
+                    pass
+            return ""
+
+        # (3) ARMED：交易所上那张 AI-pend-* 可能真的在。先撤，撤成功才作废。
+        if state == str(_T.ARMED).upper():
+            fn = getattr(getattr(self, "ex", None), "cancel_order", None)
+            cid = pending_client_id(tid)
+            if fn is None:
+                logger.error(
+                    "[挂单] %s 有人工仓 → 想作废，但执行器不支持撤单；"
+                    "直接作废会留下一张孤儿 AI-pend 单 → 本轮不作废，"
+                    "交给状态机收口", tid)
+                try:
+                    self.db.log_risk(
+                        "pending_close_by_adopted_failed",
+                        "%s: 执行器不支持撤单，无法先撤掉 AI-pend 单" % tid)
+                except Exception:            # noqa: BLE001
+                    pass
+                return ""
+            try:
+                _ok = await fn(client_id=cid)
+            except Exception as e:           # noqa: BLE001
+                _ok = False
+                logger.error("[挂单] %s 因人工仓作废前撤单抛异常：%s", tid, e)
+            if not _ok:
+                # 撤不掉 = 可能已成交（或已经不在了）。绝不能标 CANCELLED。
+                logger.error(
+                    "[挂单] %s 有人工仓 → 想作废，但撤单未成功（可能已成交）"
+                    "→ 不标终态，交给状态机的成交/幽灵分支收口", tid)
+                try:
+                    self.db.log_risk(
+                        "pending_close_by_adopted_failed",
+                        "%s: 撤单未成功（可能已成交），保持现状交给状态机" % tid)
+                except Exception:            # noqa: BLE001
+                    pass
+                return ""
+            logger.warning(
+                "[挂单] %s 有人工仓 → 已先撤掉交易所上的 AI-pend 单（%s）",
+                tid, cid)
+
+        # (1) 走到这里 = 没有任何「还欠着的成交/出场」，可以安全作废。
+        #
+        # ★ 留痕要写清「本应挂什么」。只记一句「作废」等于没记 —— 回溯时
+        #   看不出系统当时到底想在哪挂、止损保护在哪（A2 那条纪律）。
+        #   这段文案同时进 note 列、风险事件、以及本轮决策汇总
+        #   （调用方直接拿返回值拼），一处算、三处用。
+        _suffix = ""
+        try:
+            _op = float(_r.get("order_price") or 0.0)
+            _sp = float(_r.get("stop_price") or 0.0)
+            _tp = float(_r.get("target_price") or 0.0)
+            _bits = []
+            if _op > 0:
+                _bits.append("应挂 %.2f" % _op)
+            if _sp > 0:
+                _bits.append("止损 %.2f" % _sp)
+            if _tp > 0:
+                _bits.append("目标 %.2f" % _tp)
+            if _bits:
+                _suffix = "（%s，未挂出）" % " / ".join(_bits)
+        except (TypeError, ValueError):
+            _suffix = ""
+
+        try:
+            _row = dict(_r)
+            _row["state"] = _T.CANCELLED
+            _row["note"] = ("存在接管的人工仓（用户持有）→ 本计划作废，"
+                            "不挂单、不再倒计时/重试%s" % _suffix)
+            self.pending.upsert_thesis(_row)
+        except Exception as e:               # noqa: BLE001
+            logger.error(
+                "[挂单] %s 因人工仓作废时落库失败（不影响其它计划）：%s",
+                tid, e, exc_info=True)
+            try:
+                self.db.log_risk("pending_close_by_adopted_failed",
+                                 "%s: %s" % (tid, str(e)[:200]))
+            except Exception:                # noqa: BLE001
+                pass
+            return ""
+
+        logger.warning(
+            "[挂单] %s 存在接管的人工仓 → 计划已结束（CANCELLED，"
+            "不再倒计时/重试）%s", tid, _suffix)
+        try:
+            self.db.log_risk(
+                "pending_closed_by_adopted",
+                "%s: 存在接管的人工仓 → 计划作废（不挂单、不再重试）%s"
+                % (tid, _suffix))
+        except Exception:                    # noqa: BLE001
+            pass
+        return _suffix or "（计划已作废）"
+
     async def _step_pending(self, bars_by_iv, price, equity, now_ms) -> None:
         """把每条 live 预期往前推一根 5m，然后执行状态机产出的动作。
 
@@ -7523,6 +7702,43 @@ class DecisionEngine:
         _chase_cache = {"loaded": False, "rows": None}
         for row in rows:
             tid = str(row.get("thesis_id") or "")
+            # ★★★ T210（2026-12-09 用户裁决）：
+            #   执行链路发现「有人工仓持有中」→ **这条计划直接作废（CANCELLED）**。
+            #
+            #   位置必须在这里 —— **每条计划迭代的最前面**，且**无条件**判定。
+            #
+            #   b209982 把这段结束逻辑放在了下面的动作循环里、条件是
+            #   `act.kind == "place_order"`。于是「本轮状态机没吐出挂单动作」
+            #   的那一轮根本走不到它：计划停在 EXPECTED 就永远挂着。
+            #   生产实证（12-09）：`突破左侧阻力回撤挂单|up|1796802300000
+            #   |48077.3000` 至今 EXPECTED，`pending_closed_by_adopted` 计数 0。
+            #
+            #   ★ 作废**不等于**跳掉成交落账/出场：
+            #     「还欠着出场」的计划（已有 filled_ts/exit_ts 或 state=FILLED）
+            #     由 `_close_pending_by_adopted` 判为保留并返回 False，照常往
+            #     下面走（状态机会把成交落账、出场动作做完）；ARMED 的先撤掉
+            #     交易所那张 AI-pend 单，撤不掉也返回 False 交给状态机收口。
+            #     只有「真的没有任何未完成事实」的计划才会在这里 continue ——
+            #     它随即不在 `live()` 里，下一轮不会再被推进，倒计时/重试消失。
+            if _adopted:
+                try:
+                    _voided = await self._close_pending_by_adopted(row)
+                except Exception as e:               # noqa: BLE001
+                    _voided = False
+                    logger.error(
+                        "[挂单] %s 人工仓作废判定失败（不影响其它计划）：%s",
+                        tid, e, exc_info=True)
+                    try:
+                        self.db.log_risk(
+                            "pending_close_by_adopted_failed",
+                            "%s: %s" % (tid, str(e)[:200]))
+                    except Exception:                # noqa: BLE001
+                        pass
+                if _voided:
+                    _briefs.append(
+                        "%s 存在接管的人工仓（用户持有）→ 本计划作废，"
+                        "不再挂单/倒计时/重试%s" % (tid[:12], _voided))
+                    continue
             try:
                 th = _PTS.thesis_of(row)
                 prog = _PTS.progress_of(row)
@@ -8023,63 +8239,32 @@ class DecisionEngine:
                 #   其它动作（成交落账、出场）照常执行 —— 用户 2026-11-24：
                 #   「系统决策跟下不下单没一点关系」，而已挂在交易所的系统单
                 #   成交属于加仓，必须执行。
+                #
+                #   ★ T210（2026-12-09）：正常情况下**根本走不到这里** ——
+                #   有人工仓时，计划在迭代入口就被作废并 `continue` 了
+                #   （见 `_close_pending_by_adopted`）。留这段是给那两种
+                #   **不能**作废的例外兜底：计划已有成交/持仓事实（还要管出场），
+                #   或者 ARMED 的撤单没成功（可能已成交）。这两种情况下宁可
+                #   这一根不下单，也不能把状态改坏。
                 if _adopted and str(getattr(act, "kind", "") or "") == "place_order":
                     suppressed = True
                     logger.warning(
                         "[挂单] %s 决策为【应挂单】但存在接管的人工仓 → 本根不下单"
-                        "（决策已落库，人工仓平掉后若条件仍成立会自动重挂）", tid)
-                    # ★★ 2026-12-09（用户反馈）：**必须落一条可查的痕迹**。
+                        "（例外兜底：这条计划有成交/持仓事实或撤单未成功，"
+                        "不能作废，先压住下单、交给状态机收口）", tid)
+                    # ★ T210（2026-12-09）：**「结束计划」那一步已经移到迭代入口**
+                    #   （`_close_pending_by_adopted`，调用点在 `_step_pending`
+                    #   的 `for row in rows:` 最前面）。
                     #
-                    #   现场：看板上这张计划显示「等待中 · 尝试 0/12 · 预计撤销
-                    #   17:15（还剩 2 分 52 秒）」，用户问「既然我有开仓持有中，
-                    #   为什么还在倒计时尝试」。
+                    #   原来把它写在这里，条件是本轮吐出了 place_order ——
+                    #   于是「本轮没吐挂单动作」的那一轮永远结束不了计划。
+                    #   生产实证：`突破左侧阻力回撤挂单|up|1796802300000
+                    #   |48077.3000` 至今 state=EXPECTED，
+                    #   `pending_closed_by_adopted` 计数 **0**。
                     #
-                    #   真相是：它**从来不会下单**（有接管仓时这里就压住了），
-                    #   17:15 是 `horizon_min=90` 的真实期限。可看板上既没写
-                    #   「不会下单」，也没有任何地方能查到原因 —— 于是「等待中」
-                    #   + 倒计时读起来就像「马上就要下单了」。
-                    #
-                    #   所以在这里落一条风险事件，供执行链路看板直接引用
-                    #   （`web/app.py::_exec_flow_one` 读同一条）。
-                    # ★ 只在「首次进入被压制」时记一次：这条压制会每根 5m
-                    #   重复发生，每次都记等于把事件表刷满、把真问题埋掉。
-                    # ★★ 2026-12-09（用户裁决，第二次修正）：**直接结束这条计划**。
-                    #
-                    #   用户原话：「执行链路的计划发现有人工仓持有中，干嘛还要
-                    #   倒计时、重试而不关闭、结束计划！」
-                    #
-                    #   我第一版只改看板文案（把「已挂单」换成「被接管仓挡住，
-                    #   不会下单」）—— 用户说「还是老样子」，因为他要的不是换个
-                    #   说法，是**让这条计划真的结束**：一个既不挂单、又要挂着
-                    #   倒计时等 90 分钟 horizon 到期的计划，本身就是错的。
-                    #
-                    #   原来的语义是「先压住，等人工仓平掉再自动重挂」。用户现在
-                    #   明确否掉这个语义：人工仓在，这条计划就该作废。
-                    try:
-                        _row = self.pending.get(tid)
-                    except Exception:            # noqa: BLE001
-                        _row = None
-                    if _row:
-                        try:
-                            _row = dict(_row)
-                            _row["state"] = "CANCELLED"
-                            _row["note"] = ("存在接管的人工仓（用户持有）→ "
-                                            "本计划作废，不挂单、不再重试")
-                            self.pending.upsert_thesis(_row)
-                            logger.warning(
-                                "[挂单] %s 存在接管的人工仓 → 计划已结束"
-                                "（CANCELLED，不再倒计时/重试）", tid)
-                            self.db.log_risk(
-                                "pending_closed_by_adopted",
-                                "%s: 存在接管的人工仓 → 计划作废"
-                                "（不挂单、不再重试）" % tid)
-                        except Exception as e:   # noqa: BLE001
-                            logger.error(
-                                "[挂单] %s 因接管仓结束计划失败（不影响其它动作）"
-                                "：%s", tid, e)
-                            self.db.log_risk(
-                                "pending_close_by_adopted_failed",
-                                "%s: %s" % (tid, str(e)[:200]))
+                    #   能走到这里说明这条计划**不该**被作废（它已经有成交/
+                    #   持仓事实，或者 ARMED 的撤单没成功）—— 那就只压住这一次
+                    #   下单，**不改状态**，交给状态机把成交落账/出场做完。
                     # ★ 这里**不写**决策行：`_log_decision` 按 bar_time 去重，
                     #   在循环里写会把本根的汇总行顶掉（只留下第一条被压制的计划）。
                     #   压制详情统一由循环外的汇总写入，且每条计划单独列明
@@ -10825,16 +11010,30 @@ class DecisionEngine:
                         # ★ 后果必须写清楚：不是「不撤单」，是**这笔交易没了**。
                         #   原来只写「不撤人工单降杠杆」，读日志的人会以为
                         #   只是留在原杠杆继续跑，实际是整笔丢弃。
-                        logger.error(
-                            "[挂单] %s 杠杆无法降到 %.1f 倍且不许撤人工单"
-                            " → 放弃开仓：%s", tid, lev,
-                            _cw_lev.deny_reason)
-                        self.db.log_risk("cancel_warrant_denied",
-                                         "%s: %s" % (tid, _cw_lev.deny_reason))
-                        self._push("【放弃开仓】%s" % _cw_lev.purpose,
-                                   "%s\n\n后果：这笔交易被丢弃，不是在原杠杆继续"
-                                   % (tid, _cw_lev.deny_reason),
-                                   key="cancel_warrant_denied", min_gap_s=3600)
+                        #
+                        # ★★ 2026-12-09（T209 测试当场揪出）：**留痕失败不许
+                        #   改变结论**。原来 _push 那句的格式串只有一个 %s，
+                        #   却传了 (tid, deny_reason) 两个参数 → TypeError →
+                        #   被外层 except 当成「设杠杆失败，按原杠杆继续」→
+                        #   **授权被拒的这一笔反而按错误杠杆下了单**。
+                        #   观测出错绝不能把「放弃」变成「继续」，所以留痕单独
+                        #   兜住，return 放在它外面。
+                        try:
+                            logger.error(
+                                "[挂单] %s 杠杆无法降到 %.1f 倍且不许撤人工单"
+                                " → 放弃开仓：%s", tid, lev, _cw_lev.deny_reason)
+                            self.db.log_risk(
+                                "cancel_warrant_denied",
+                                "%s: %s" % (tid, _cw_lev.deny_reason))
+                            self._push(
+                                "【放弃开仓】%s" % _cw_lev.purpose,
+                                "%s\n%s\n\n后果：这笔交易被丢弃，不是在原杠杆继续"
+                                % (tid, _cw_lev.deny_reason),
+                                key="cancel_warrant_denied", min_gap_s=3600)
+                        except Exception as e:               # noqa: BLE001
+                            logger.error(
+                                "[挂单] %s 放弃开仓的留痕失败（不影响结论）：%s",
+                                tid, e)
                         return False, None, _cw_lev.deny_reason
                     # ★★ 2026-12-09 用户裁决（原话）：「授权收紧的前提是无论如何
                     #   系统的决策不要停止，如果挂不出单，执行链路写明原因」，
@@ -10855,13 +11054,21 @@ class DecisionEngine:
                         "不撤销任何挂单）→ 放弃这一笔开仓"
                         % (lev, "有挂单占用保证金" if status == "skipped_orders"
                            else "仓位自身占用保证金"))
-                    logger.warning("[挂单] %s %s", tid, why_lev)
-                    self.db.log_risk("leverage_not_converged",
-                                     "%s: 目标 lev=%.1f，返回 %s，未撤任何挂单"
-                                     " → 放弃开仓" % (tid, lev, status))
-                    self._push("【放弃开仓】杠杆未收敛",
-                               "%s\n%s" % (tid, why_lev),
-                               key="leverage_not_converged", min_gap_s=3600)
+                    # ★ 同理（2026-12-09 T209）：留痕失败不许改变结论 ——
+                    #   return 必须在兜住留痕的 try 之外。
+                    try:
+                        logger.warning("[挂单] %s %s", tid, why_lev)
+                        self.db.log_risk(
+                            "leverage_not_converged",
+                            "%s: 目标 lev=%.1f，返回 %s，未撤任何挂单"
+                            " → 放弃开仓" % (tid, lev, status))
+                        self._push("【放弃开仓】杠杆未收敛",
+                                   "%s\n%s" % (tid, why_lev),
+                                   key="leverage_not_converged", min_gap_s=3600)
+                    except Exception as e:                   # noqa: BLE001
+                        logger.error(
+                            "[挂单] %s 放弃开仓的留痕失败（不影响结论）：%s",
+                            tid, e)
                     return False, None, why_lev
                 logger.info("[挂单] %s 杠杆处置：%s（目标 %.1f 倍，"
                             "止损 %.3f%%，安全上限见 sizing）",

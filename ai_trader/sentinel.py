@@ -351,6 +351,40 @@ class Sentinel:
             return "账实不符，不会自动恢复——必须人工核对持仓后复位"
         return "不会自动恢复——必须人工核对后复位"
 
+    def _halt_reminder(self, now_ms: int) -> None:
+        """硬停期间**每小时提醒一次**（2026-12-09 用户要求）。
+
+        为什么必须有：12-09 02:12 因账实不符硬停，飞书当时响过一次，
+        之后**11 小时 50 分没有任何再提醒**，人的注意力早就走了 ——
+        系统等于静默停止了交易。用户发现时已经快 12 小时没开仓。
+
+        这不是"多个告警"，而是补上一个本来就不该缺的东西：
+        **一个持续状态必须持续可见**。本项目反复吃亏的那类缺陷，
+        形状都是「一个正常状态被当成已知而不再上报，真出事时没人看」。
+
+        节流一小时：硬停可能持续数天，每轮都推等于把频道静音。
+        "刚开始那半小时" ppm 不推：刚亮红灯时人还在看，别抢戏。
+        """
+        st = self._halt_state()
+        if st is None:
+            self._halt_remind_ts = 0
+            return
+        kind, reason, ts = st
+        if not ts:
+            return
+        elapsed = int(now_ms) - int(ts)
+        if elapsed < 3600000:            # 头一小时不推（刚亮灯，人在看）
+            return
+        if int(now_ms) - int(getattr(self, "_halt_remind_ts", 0) or 0) < 3600000:
+            return
+        self._halt_remind_ts = int(now_ms)
+        hours = elapsed / 3600000.0
+        body = ("已硬停 %.1f 小时，期间不开新仓（策略链路仍在运行，只拦下单）。\n"
+                "停因：%s\n%s" % (hours, reason or "-",
+                                  self._halt_release_hint(kind)))
+        self._alert("硬停仍在持续", body, {"halt_kind": kind, "halt_ts": ts,
+                                           "elapsed_h": round(hours, 2)})
+
     def _trend_mode(self) -> bool:
         """从最近的决策动作反推当前策略，避免哨兵还要额外读配置。"""
         # 必须查 signal 列，不是 action 列！
@@ -369,6 +403,12 @@ class Sentinel:
     # ---------------- 汇报 ----------------
     def run_once(self) -> dict:
         r = self.check()
+        # 硬停每小时提醒（2026-12-09）：持续状态必须持续可见，
+        # 否则系统会安静地停掉一整夜。
+        try:
+            self._halt_reminder(int(r.get("ts") or (time.time() * 1000)))
+        except Exception:                                  # noqa: BLE001
+            logger.error("硬停提醒失败（不影响巡检本体）", exc_info=True)
         # 签名必须剥掉数字再比：原来的签名是 issues 原文拼接，
         # "决策停滞 357s" 变成 "199s" 就算"变了"，
         # 于是去重完全失效、每 5 分钟喊一次同样的警。

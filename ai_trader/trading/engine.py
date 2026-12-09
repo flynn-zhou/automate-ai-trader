@@ -4897,14 +4897,24 @@ class DecisionEngine:
             self.db.log_risk("lookahead", "feature_time %s > now %s" % (feature_time, now_ms))
             return
 
+        # ★★ 2026-12-09 用户裁决（原话）：「硬停拦住最终开仓下单就行，别的都要
+        #   照常运行啊，否则怎么测生产？？」
+        #
+        #   这里**不再提前 return**。以前硬停时整条策略链路直接断在这里，
+        #   生产上看不出「这一根到底有没有信号、算出来多大仓」——等于策略
+        #   被静默关掉了，而人只看到一条"闸拦截"。
+        #
+        #   现在：链路照常跑完（特征、风控、仓位、决策都算、都落库），
+        #   闸只拦**最终那一次下单**（见 `_open` 里 market_order 之前那道，
+        #   以及 `_gate_pending_unattended` 对挂单路径的拦截）。
+        #   这样硬停期间仍能观测策略是否在正常出信号 —— 这正是"测生产"要看的东西。
         if self.guard is not None:
             g_ok, g_why = self.guard.can_open()
             if not g_ok:
                 self._log_decision(bars_by_iv, price, equity, now_ms, None, "skip",
-                                   "无人值守闸拦截：" + g_why,
+                                   "无人值守闸拦截（只拦下单，链路继续）：" + g_why,
                                    gates=[{"gate": "无人值守闸", "ok": False, "detail": g_why}],
                                    features=feats)
-                return
         ok_risk, why = check_risk_state(self.risk, self.tcfg, now_ms, equity)
         if not ok_risk:
             self._log_decision(bars_by_iv, price, equity, now_ms, None, "skip", "风控拦截：" + why,
@@ -5198,12 +5208,14 @@ class DecisionEngine:
         # 数据源 DOWN 时禁止开仓（REQUIREMENTS 的铁律：看不见行情就不许开枪）。
         # 之前趋势分支完全没有这道闸门——scalp 路径检查了 can_open，趋势路径没检查，
         # 等于"数据源监控"在最需要它的策略上是失效的。
+        # ★★ 2026-12-09 用户裁决：硬停不许掐断策略链路（同上）。
+        #   这里只记录"若没有硬停，这一根会走入场判定"，不 return。
         if self.guard is not None:
             g_ok, g_why = self.guard.can_open()
             if not g_ok:
                 self._log_decision(bars_by_iv, price, equity, now_ms, "trend_entry", "skip",
-                                   "开仓闸门拦截：" + g_why, gates=[], risk_info=None)
-                return
+                                   "开仓闸门拦截（只拦下单，链路继续）：" + g_why,
+                                   gates=[], risk_info=None)
 
         # --- 空仓：先做启动对账，再判常规入场 ---
         #
@@ -11943,6 +11955,37 @@ class DecisionEngine:
         #   成交归因（靠 `AI-` 前缀认领）对此完全失明。
         self._seq += 1
         client_id = "AI-%d-%d" % (now_ms, self._seq)
+        # ★★ 2026-12-09 用户裁决：硬停的**唯一**作用点是这里 —— 最终下单之前。
+        #
+        #   原话：「硬停拦住最终开仓下单就行，别的都要照常运行啊，否则怎么测
+        #   生产？？执行链路写失败原因是硬停就行！」
+        #
+        #   之前 `can_open()` 在策略链路的**入口**就 return（见 `_step` 里那两处
+        #   原来的提前返回），后果是：硬停期间生产上看不出策略到底有没有出信号、
+        #   算出来多大仓 —— 等于策略被静默关停，只剩一条"闸拦截"日志。
+        #
+        #   现在闸挪到下单前这一步：特征、风控、仓位、决策全部照常算完、照常落库，
+        #   只有这一张单不发给交易所，并在**执行链路上写明原因是硬停**。
+        #   （挂单路径对应的拦截在 `_gate_pending_unattended`，位置同样是 placer 之前。）
+        if self.guard is not None:
+            _h_ok, _h_why = self.guard.can_open()
+            if not _h_ok:
+                _hr = "硬停（只拦下单，链路已跑完）：%s" % (_h_why or "")
+                self._log_decision(
+                    bars_by_iv, price, equity, now_ms, sig["name"], "skip", _hr,
+                    gates=[{"gate": "无人值守闸", "ok": False, "detail": _h_why}],
+                    features=feats, risk_info=None)
+                try:
+                    self.db.log_risk(
+                        "open_blocked_by_halt",
+                        "%s %s qty=%.6f: %s" % (sig["name"], plan.side,
+                                                 float(plan.qty or 0.0), _hr[:160]))
+                except Exception:
+                    pass
+                # 节流：硬停可能持续数小时，每根 K 都推会把频道静音
+                self._push("【硬停·未下单】" + str(sig["name"]), _hr,
+                           key="open_blocked_by_halt", min_gap_s=3600)
+                return
         fill = await self.ex.market_order(
             order_side, plan.qty,
             reason="%s 开仓 %s" % (sig["name"], side_txt),

@@ -143,12 +143,79 @@ class AccountMirror:
         self._shadow_balance: Optional[float] = None
         self._stream_increments = 0
 
+        # ---- 版本号：交易所事实的「读到达第几版」（2026-12-09 T211）----
+        #
+        # ★ 为什么需要它：决策要能回答「我这次判断用的是哪一版事实」。
+        #   没有版本号时，缓存只好按时间推断新鲜度，而「时间新」不等于
+        #   「内容新」：45 秒轮询里跑 15 次决策，15 次都读同一份数据，
+        #   但缓存 TTL 一过就重新推导，看不出这中间根本没有新事实。
+        #   更要紧的是反向情形：用户刚改完单，镜像已经更新，而调用方
+        #   因为缓存 TTL 没到还在用旧的 —— 版本号能让缓存按**内容**失效，
+        #   而不是按时间猜。
+        #
+        #   每次 apply_* 真的改了事实就 +1。只读属性 `version` 对外。
+        self._version = 0
+
         # ---- 连续失败（退避与告警用）----
         self.consecutive_fail = 0
         self.poller_ok_total = 0
         self.poller_fail_total = 0
         self.stream_events_total = 0
         self.stream_reconnects = 0
+
+    # -------------------------------------------------- 版本与证据
+
+    @property
+    def version(self) -> int:
+        """交易所事实的版本号：每次 apply_* 真的改动事实就 +1。
+
+        ★ 调用方用法：把 `version` 连同派生结果一起缓存，
+          `version` 变了就重算 —— 这比「按毫秒过期」更准：
+          轮询之间的 15 次决策看到的是同一版事实，
+          而用户改单之后**第一次**决策就该用上新事实。
+        """
+        return int(self._version)
+
+    def _bump(self) -> None:
+        self._version = int(getattr(self, "_version", 0)) + 1
+
+    def position_view(self) -> Dict[str, Any]:
+        """交易所**净持仓**的统一读法：值 + 它的证据（版本/新鲜度）。
+
+        ★ 为什么单开一个方法（T211 立场反转的第一块砖）：
+          引擎过去各自读 `self.pos` / `self.adopted_pos`（内存），
+          而内存是「我打算做什么」的记录，不是「账户上是什么」。
+          交易所只有**净持仓**，镜像是最接近它的那份事实；
+          这个方法是它唯一的读出口，返回值必须自带证据，
+          否则调用方又会把「读不到」当成「没有仓」。
+
+        返回：
+            qty      : 带符号净持仓（多正空负）。交易所只给净额 ——
+                       按来源（系统仓/人工仓）拆分是做不到的，这是极限。
+            known    : 是否**曾经**成功同步过（age_ms >= 0）。
+                       False 表示「不知道」，与「确实是空仓」严格区分。
+            version  : 这份事实的版本号（缓存失效用）。
+            age_ms   : 距最近一次成功同步的毫秒数；-1 = 从未成功。
+            stale    : 镜像自己是否认为陈旧（含守卫强制的陈旧）。
+            stale_reason: 陈旧原因，写日志/风险事件用。
+        """
+        now = _now_ms()
+        self._evaluate(now)
+        qty = 0.0
+        for p in (self._positions or ()):
+            q = _num(p.get("qty"))
+            if str(p.get("side") or "").upper() == "SHORT":
+                q = -q
+            qty += q
+        age = (now - self._last_ok_ts) if self._last_ok_ts else -1
+        return {
+            "qty": round(qty, 12),
+            "known": age >= 0,
+            "version": int(self._version),
+            "age_ms": int(age),
+            "stale": bool(self._stale),
+            "stale_reason": str(self._stale_reason or ""),
+        }
 
     # -------------------------------------------------- 写入（由 poller/stream 调用）
 
@@ -167,10 +234,13 @@ class AccountMirror:
         if ut > 0:
             self._last_update_ts = ut
             self._data_ts = ut
+        _before = (self._balance, self._available, self._open_order_margin)
         self._balance = _num(d.get("totalWalletBalance"))
         self._unrealized = _num(d.get("totalUnrealizedProfit"))
         self._available = _num(d.get("availableBalance"))
         self._open_order_margin = _num(d.get("totalOpenOrderInitialMargin"))
+        if (self._balance, self._available, self._open_order_margin) != _before:
+            self._bump()          # 只有真的变了才进版（见 version 的注释）
         return True
 
     def apply_positions(self, rows: List[Dict[str, Any]]) -> None:
@@ -189,7 +259,9 @@ class AccountMirror:
                 "liq_price": _num(r.get("liquidationPrice")),
                 "leverage": _num(r.get("leverage")),
             })
-        self._positions = out
+        if out != self._positions:
+            self._positions = out
+            self._bump()
 
     def apply_orders(self, rows: List[Any]) -> None:
         """应用交易所全量挂单。`origin` 在这里判定（唯一口径见 provenance）。"""
@@ -225,7 +297,9 @@ class AccountMirror:
                 "reduce_only": ro, "status": status, "thesis_id": "",
                 "notional": abs(qty * price),
             })
-        self._orders = out
+        if out != self._orders:
+            self._orders = out
+            self._bump()
 
     def note_poll_ok(self, now_ms: int = 0) -> None:
         self._last_ok_ts = int(now_ms or _now_ms())

@@ -4638,6 +4638,14 @@ class DecisionEngine:
             except Exception as e:                           # noqa: BLE001
                 logger.error("[成交回报] 消费失败（本轮跳过，下轮重试）：%s", e)
 
+            # ★★ T211 立场反转：先拿镜像（交易所事实）和内存对一次，
+            #    不一致就留痕 + 让下面的对账立刻跑。放在成交回报之后：
+            #    我们自己刚成交的单会先记账，避免把「我刚成交」误判成分歧。
+            try:
+                self._align_memory_with_mirror()
+            except Exception as e:                       # noqa: BLE001
+                logger.warning("[事实] 内存/镜像对齐检查失败（不影响交易）：%s", e)
+
             forced = bool(getattr(self, "_force_reconcile_now", False))
             if forced:
                 self._force_reconcile_now = False
@@ -5721,6 +5729,161 @@ class DecisionEngine:
             return p, "pos"
         return None, ""
 
+    # ---------------------------------------------------------- 交易所事实（T211）
+
+    #: 交易所事实的缓存 TTL（毫秒）。
+    #:
+    #: ★ 为什么需要缓存：`_step` 每 3 秒一次，同一次决策里会问好几遍
+    #:   「现在有多少仓」。每次都从镜像推导一遍不仅浪费，还会让
+  #:   同一拍里两次读取可能落在两个版本上（一半旧一半新）。
+    #:   缓存以**版本号**为键，所以「内容变了立刻失效」，不靠时间去猜。
+    TRUTH_CACHE_TTL_MS = 1000
+
+    def _truth_cache(self) -> dict:
+        c = getattr(self, "_truth_cache_state", None)
+        if c is None:
+            c = self._truth_cache_state = {"ver": -1, "ts": 0, "val": None}
+        return c
+
+    def _exchange_position(self) -> dict:
+        """**交易所净持仓**的统一读法（T211）。带证据，走缓存。
+
+        返回与 `AccountMirror.position_view()` 同形，另加 `source`：
+            source = "mirror"  来自账户镜像（正常路径）
+            source = "none"    没有账户模块（纸面/测试替身）→ known=False
+
+        ★ 关键约定：`known=False` 表示**不知道**，不是「空仓」。
+          调用方把「不知道」当成「没有仓」是这一类事故的共同形状：
+          用户手工加了仓，系统说"我没有仓" → 再开一笔 → 双倍敞口。
+        """
+        acct = getattr(self, "account", None)
+        if acct is None:
+            return {"qty": 0.0, "known": False, "version": -1, "age_ms": -1,
+                    "stale": True, "stale_reason": "no_account_module",
+                    "source": "none"}
+        try:
+            view = dict(acct.position_view() or {})
+        except Exception as e:                              # noqa: BLE001
+            # 镜像读失败 = 不知道。绝不当成空仓。
+            logger.warning("[事实] 读镜像持仓失败（按未知处理）：%s", e)
+            return {"qty": 0.0, "known": False, "version": -1, "age_ms": -1,
+                    "stale": True, "stale_reason": "mirror_error",
+                    "source": "none"}
+        view["source"] = "mirror"
+        return view
+
+    def _exchange_position_cached(self) -> dict:
+        """同上，但同一版本**同一拍内只推导一次**（见 TRUTH_CACHE_TTL_MS）。"""
+        view = self._exchange_position()
+        c = self._truth_cache()
+        now = int(time.time() * 1000)
+        _v = view.get("version")
+        ver = -1 if _v is None else int(_v)
+        # 版本变了立刻重算；版本不变且没超 TTL 就复用
+        ttl = int(getattr(self, "TRUTH_CACHE_TTL_MS", 1000) or 0)
+        if (c["val"] is not None and ver >= 0 and ver == c["ver"]
+                and now - int(c["ts"] or 0) <= ttl):
+            return dict(c["val"])
+        c["ver"], c["ts"], c["val"] = ver, now, dict(view)
+        return dict(view)
+
+    def _memory_net_qty(self) -> float:
+        """内存里「我以为有多少仓」：系统仓 + 人工仓的带符号和。
+
+        ★ 只用于**和交易所比**，绝不能当事实用（T211）。
+        """
+        total = 0.0
+        for slot in (getattr(self, "pos", None),
+                     getattr(self, "adopted_pos", None)):
+            if not slot:
+                continue
+            q = float(slot.get("qty") or 0.0)
+            total += q if self._norm_side(slot.get("side")) == "long" else -q
+        return total
+
+    def _position_evidence(self) -> dict:
+        """「本地认为有仓」这条判断的**证据来源**（T211 验收第 2 条）。
+
+        返回 {source, known, qty_ex, qty_mem, version, age_ms, stale, agreed}。
+
+        ★ 为什么判定必须带证据：`if self.pos:` 这种写法只说明
+          「内存里有一个字典」，不说明「交易所上真有这个仓」。
+          一旦两者不一致，任何基于它的开仓判断都是在赌。
+        """
+        ex = self._exchange_position_cached()
+        mem = self._memory_net_qty()
+        qty_ex = float(ex.get("qty") or 0.0)
+        known = bool(ex.get("known"))
+        tol = 1e-9
+        # ★ 用 is None 判缺省，不用 `or`：version=0、age_ms=0 都是**合法值**，
+        #   `x or -1` 会把「刚同步完（0 毫秒前）」写成「从未同步（-1）」——
+        #   这类「把真实值当缺失」的写法在 T213 里已经坑过一次（data_ts>0）。
+        _ver = ex.get("version")
+        _age = ex.get("age_ms")
+        return {"source": ex.get("source") or "none",
+                "known": known,
+                "qty_ex": qty_ex,
+                "qty_mem": mem,
+                "version": (-1 if _ver is None else int(_ver)),
+                "age_ms": (-1 if _age is None else int(_age)),
+                "stale": bool(ex.get("stale")),
+                "agreed": bool(known and abs(qty_ex - mem) < tol)}
+    def _align_memory_with_mirror(self) -> None:
+        """分歧纠正：内存净仓 vs 交易所净仓不一致 → 留痕 + 立即对账。
+
+        ★ T211 验收第 3 条：分歧从「只记 account_divergence」升级为
+          「纠正内存 + 留痕」，且**不许触发重复开平仓**。
+
+        为什么纠正的方式是「强制对账」而不是直接改 self.pos：
+          交易所只给**净持仓**，不给按来源拆分（系统仓/人工仓）。
+          直接把净额写进 self.pos 会把人工仓算成系统仓 —— 那会
+          让策略规则去平用户的仓，正是 §13.2 裁决 C 明令禁止的。
+          `reconcile_live()` 是唯一知道怎么拆的地方（它有 trades 账、
+          有接管逻辑、有硬停判据）；我们只负责**让它立刻跑**。
+
+        ★ 三条不动作的红线：
+          1. known=False（镜像从没同步成功）→ 什么都不做。
+             拿「不知道」去纠正内存，只会把好数据改成坏的。
+          2. stale=True → 不纠正，只记一次（陈旧时交易所视图本身可疑）。
+          3. 60 秒内不重复强制对账 —— 否则每一拍都排队对账，
+             而对账本身要打交易所接口，会被限频，还会把日志刷满。
+        """
+        ev = self._position_evidence()
+        if not ev["known"]:
+            return                          # 不知道 ≠ 空仓，绝不据它纠正
+        if ev["stale"]:
+            # 视图被判定为陈旧时不纠正：陈旧的镜像说「你只有 0.3」
+            # 可能只是推流断了，照它触发对账会在断线期间每 60 秒
+            # 刷一条风险事件，而真正该做的是等 poller 自愈。
+            return
+        if ev["agreed"]:
+            self._mirror_diverged_since = 0
+            return
+        now = int(time.time() * 1000)
+        last = int(getattr(self, "_mirror_align_last_ms", 0) or 0)
+        gap = now - last
+        detail = ("内存净仓 %+.8f vs 交易所净仓 %+.8f（差 %+.8f，镜像版本 %d，"
+                  "数据 %d 秒前，stale=%s）"
+                  % (ev["qty_mem"], ev["qty_ex"], ev["qty_ex"] - ev["qty_mem"],
+                     ev["version"],
+                     max(0, ev["age_ms"]) // 1000 if ev["age_ms"] >= 0 else -1,
+                     ev["stale"]))
+        if gap < 60000:
+            return                          # 已经纠正过，等对账结果，别刷屏
+        self._mirror_align_last_ms = now
+        logger.warning("[事实] 内存与镜像持仓分歧 → 立即对账：%s", detail)
+        try:
+            self.db.log_risk("memory_vs_mirror_diverged", detail[:300])
+        except Exception:                   # noqa: BLE001
+            pass
+        try:
+            self._push("【事实】内存与交易所持仓分歧",
+                       detail + "\n已触发立即对账（不改内存，由对账决定怎么拆账）",
+                       key="memory_vs_mirror_diverged", min_gap_s=900)
+        except Exception:                   # noqa: BLE001
+            logger.debug("[事实] 分歧告警推送失败", exc_info=True)
+        # ★ 走既有的强制对账钩子（T212 的 5 分钟周期由它兜底，这里只是让它提前）
+        self._force_reconcile_now = True
     def _is_donchian(self) -> bool:
         """当前是否跑唐奇安策略。
 
@@ -10389,6 +10552,47 @@ class DecisionEngine:
         adop = getattr(self, "adopted_pos", None) or {}
         if abs(float(adop.get("qty") or 0.0)) > 0:
             held.append("接管仓 %.6f" % abs(float(adop.get("qty") or 0.0)))
+
+        # ★★ T211（2026-12-09）：这条判定必须**带证据**，不能只看内存。
+        #
+        #   旧写法只读 self.pos / self.adopted_pos —— 它们回答的是
+        #   「我以为我有什么仓」，而这道门要回答的是「账户上现在有没有仓」。
+        #   用户手工加的仓在内存里不存在，于是旧门形同虚设：
+        #   系统会在一笔真实持仓之上再开一笔（总敞口翻倍）。
+        #
+        #   三件事一起做：
+        #     ① 有账户模块 + 实盘 → 用镜像的净持仓作为**独立证据**；
+        #     ② 证据未知（known=False）→ **拦开仓**（不对称：平仓/止损
+        #        完全不经过这道门，宁可不动也不能不平）；
+        #     ③ 把证据来源（镜像版本/数据年龄）写进留痕，
+        #        事后能回答「当时凭哪一版事实做的判断」。
+        ev = None
+        _acct = getattr(self, "account", None)
+        _live = str(getattr(self.ex, "name", "") or "") == "live"
+        if _acct is not None and _live:
+            try:
+                ev = self._position_evidence()
+            except Exception as e:                       # noqa: BLE001
+                logger.warning("[挂单] %s 取持仓证据失败，按未知处理：%s",
+                               intent.thesis_id, e)
+                ev = {"known": False, "stale": True, "qty_ex": 0.0,
+                      "version": -1, "age_ms": -1, "stale_reason": "evidence_error",
+                      "agreed": False}
+            if not ev.get("known"):
+                detail = ("无法确认交易所持仓（账户视图未知：%s），不开新仓"
+                          % (ev.get("stale_reason") or "从未同步成功"))
+                logger.warning("[挂单] %s 被单仓门拦下：%s", intent.thesis_id, detail)
+                self.db.log_risk("pending_blocked_position_unknown",
+                                 "%s: %s" % (intent.thesis_id, detail[:180]))
+                self._push("【拒单】持仓未知，不开新仓",
+                           "%s\n%s" % (intent.thesis_id, detail),
+                           key="pending_blocked_position_unknown", min_gap_s=1800)
+                return GateResult(gate=GATE_SINGLE_POSITION, ok=False, detail=detail)
+            if abs(float(ev.get("qty_ex") or 0.0)) > 0:
+                held.append("交易所净仓 %+.6f（镜像 v%d，%d 秒前）"
+                            % (float(ev.get("qty_ex") or 0.0),
+                               int(ev.get("version") or -1),
+                               max(0, int(ev.get("age_ms") or 0)) // 1000))
         if not held:
             return None
         detail = "已有持仓（%s），反包K 同一时刻只允许一笔" % "、".join(held)

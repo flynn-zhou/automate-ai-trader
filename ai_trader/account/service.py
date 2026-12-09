@@ -687,6 +687,16 @@ class AccountService:
         """**同步**。决策侧与界面都只认它。"""
         return self.mirror.snapshot()
 
+    def position_view(self) -> Dict[str, Any]:
+        """**同步**。交易所净持仓 + 它的证据（版本/新鲜度）。
+
+        ★ T211 立场反转的唯一读出口：决策侧「交易所现在有多少仓」
+          只应该走这里，而不是读引擎内存里的 self.pos / adopted_pos。
+          内存是「我打算做什么」的记录，交易所只有净持仓 ——
+          把前者当后者用，就是用户那句「经不起我随意改单」的根。
+        """
+        return self.mirror.position_view()
+
     def loop_beat_ts(self) -> int:
         return self.mirror.loop_beat_ts()
 

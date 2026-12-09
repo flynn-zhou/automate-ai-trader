@@ -130,12 +130,34 @@ def closed_results(trade_db: str, limit: int = 400) -> List[Tuple[int, float, st
         return []
     finally:
         con.close()
-    out = []
-    for exit_ts, pnl, tid in rows:
+    # ★★ 2026-12-09（T196）：「数单」不「数行」。
+    #
+    #   `trades` 的一行是**一个 lot**，不是一个仓位（BOOK-1：同向加仓会
+    #   追加 lot，不同价的两腿不能被压成均价）。一个仓位平仓时会逐腿各写
+    #   一行，于是同一个决策变成 2~3 行。
+    #
+    #   原来这里一行一个结果 → 一次「连赢」决策被算成两次连赢，
+    #   连胜数被放大，`need=2` 会过早触发。这正是本任务要找的那类错误：
+    #   把行数当成了单数。
+    #
+    #   按 `thesis_id` 归并成一个仓位：盈亏求和、平仓时刻取最晚。
+    #   `thesis_id` 为空的行**不合并**（证明不了是同一笔），各自算一个结果 ——
+    #   宁可多算一个结果，也不要把两笔不相干的仓合并成一个。
+    grouped: dict = {}
+    for _i, (exit_ts, pnl, tid) in enumerate(rows):
         k = parse_kind(tid)
-        if k in allow:
-            out.append((int(exit_ts), float(pnl), k))
-    out.reverse()                      # 旧 -> 新，连赢数是「尾部连续」
+        if k not in allow:
+            continue
+        _tid = str(tid or "")
+        key = ("t", _tid) if _tid else ("r", _i)
+        acc = grouped.get(key)
+        if acc is None:
+            grouped[key] = [int(exit_ts), float(pnl), k]
+        else:
+            acc[0] = max(acc[0], int(exit_ts))
+            acc[1] += float(pnl)
+    out = [(ts, pnl, k) for (ts, pnl, k) in grouped.values()]
+    out.sort(key=lambda r: r[0])        # 旧 -> 新，连赢数是「尾部连续」
     return out
 
 

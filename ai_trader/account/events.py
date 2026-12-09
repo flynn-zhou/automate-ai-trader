@@ -54,6 +54,19 @@ LEDGER_DRIFT = "LEDGER_DRIFT"
 #: ★ 不进 RISK_KINDS：这是「我们看得更清楚了」，不是「出事了」。
 #:   用户自己挂单是完全正常的行为，把它染成红色会训练人忽略红色。
 ORDER_ADOPTED_MANUAL = "ORDER_ADOPTED_MANUAL"
+#: 人工单的账本行被**退休**：账本说它活着、交易所挂单簿里已经没有它了
+#: （用户撤了 / 触发成交 / 过期），于是把账本行从 NEW 收敛成 GONE。
+#:
+#: ★ 为什么必须有这件事（2026-12-09 T213 生产实测）：
+#:   纳管只做了一半 —— 手工单被登记成 MANUAL/NEW 之后**没有任何路径
+#:   让它退休**，于是用户每撤一张单，账本就永久多一条"幽灵活单"。
+#:   实测 3 天里 49 张 aos_* 停在 NEW（只有 3 张 CANCELED），
+#:   ghost 集合只增不减，LEDGER_DRIFT 每天 32~62 条 ——
+#:   而它占着的"已挂额度"也是错的（用户原话：经不起我随意改单）。
+#:
+#: ★ 为什么不进 RISK_KINDS：这是「账本自己收敛」，不是新事故。
+#:   真正的风险（SYSTEM 单变幽灵 = 可能已成交）仍然走 LEDGER_DRIFT。
+MANUAL_ORDER_RETIRED = "MANUAL_ORDER_RETIRED"
 
 #: 会造成真实资金变化、必须在视觉上显著的 kind
 RISK_KINDS = frozenset({MARGIN_CALL, STREAM_GAP, POLL_STALE, LOOP_DIED,

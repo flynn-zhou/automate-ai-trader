@@ -41,6 +41,14 @@ from .store import AccountStore
 # `ledger_ids()` 只认 SYSTEM，它就是全系统的归属判据。
 _ORIGIN_MANUAL = provenance.MANUAL
 
+#: 挂单簿视图"够新"的门限（毫秒）。超过就不许据它退休账本行。
+#:
+#: ★ 为什么不是"只要不 stale 就行"：`stale` 是镜像自己按轮询间隔算的，
+#:   而退休是**不可逆**的写操作（把用户手工单的账本行判死）。留 5 分钟
+#:   余量意味着「哪怕轮询刚刚开始变慢，也别拿一份可能过时的挂单簿去
+#:   抹掉用户的在挂单」。轮询间隔是 45 秒量级，5 分钟是它的 6 倍多。
+_ORDERS_FRESH_MS = 300_000
+
 
 def _count_manual(ledger) -> int:
     """账本里还活着的人工单张数（给看板显示用）。"""
@@ -187,6 +195,15 @@ class AccountService:
             open_orders=len([o for o in orders
                              if str(o.get("status") or "").upper()
                              in CN.WORKING_STATUS]),
+            # ★★ 2026-12-09（T213）：挂单簿视图新不新鲜，单独成为一份事实。
+            #   镜像的 age_ms 为 -1 表示"从来没成功过"，同样不算新鲜 ——
+            #   否则一个从没同步成功的进程会认为"交易所没有任何挂单"，
+            #   进而把账本里所有人工单一次性退休（把用户的在手单全抹掉）。
+            orders_fresh=bool(
+                (not snap.get("stale"))
+                and 0 <= int(snap.get("age_ms") if snap.get("age_ms")
+                             is not None else -1) <= _ORDERS_FRESH_MS
+                and int(snap.get("data_ts") or 0) > 0),
         )
 
     def verify_invariants(self, emit: bool = True) -> Dict[str, Any]:
@@ -212,6 +229,22 @@ class AccountService:
         ghost = sorted(ledger_alive - ex_alive)
         unknown = sorted(ex_alive - ledger_alive)
         alive = sorted(ledger_alive & ex_alive)
+
+        # ★★ 2026-12-09（T213）：把**人工单**的幽灵行退休（与纳管互为收尾）。
+        #
+        #   纳管做了"看见"，却没人做"放手"：用户撤掉的手工单永久停在
+        #   NEW，ghost 只增不减 —— 实测 3 天 49 张 aos_* 停在 NEW
+        #   （只有 3 张 CANCELED），LEDGER_DRIFT 每天 32~62 条。
+        #
+        #   ★ 只退休 MANUAL：SYSTEM 单从挂单簿消失**可能是成交**，
+        #     那是 pending_fill_unbooked 的领域，拿「不在簿上」去写死它
+        #     会把一笔真成交判成撤单（账就错了）。人工单我们本来就不记账成交，
+        #     账本对它唯一要回答的问题是"它还占不占额度"。
+        retired = []
+        if emit:
+            retired = self._retire_manual_ghosts(ghost, f)
+            if retired:
+                ghost = [c for c in ghost if c not in retired]
 
         # ★★ 把未留痕的外来单**纳管**（2026-12-01，用户要求）。
         #
@@ -241,10 +274,12 @@ class AccountService:
 
         out = {"ghost": ghost, "unknown": unknown, "alive": alive,
                "manual_registered": registered,
+               "manual_retired": retired,
                "ok": not ghost and not unknown}
         self.stats = getattr(self, "stats", {}) or {}
         self.stats["drift_ghost"] = len(ghost)
         self.stats["drift_unknown"] = len(unknown)
+        self.stats["manual_retired"] = len(retired)
         self.stats["manual_orders"] = _count_manual(f.ledger) + len(registered)
 
         # ★★ 只在漂移**特征变化**时发事件（2026-12-01 上线后发现）。
@@ -275,6 +310,69 @@ class AccountService:
                 logger.debug("[账户] 漂移事件落库失败", exc_info=True)
         return out
 
+    def _retire_manual_ghosts(self, ghost, facts) -> List[str]:
+        """把「账本说活、交易所挂单簿里已没有」的**人工单**行收敛成 GONE。
+
+        ★ 为什么必须有（2026-12-09 T213 生产实测）：
+          2026-12-01 的纳管只做了「看见」，没做「放手」—— 用户的手工单
+          被登记成 MANUAL/NEW 之后，**没有任何路径让它退休**。
+          实测 3 天：账本里 49 张 aos_* 停在 NEW，只有 3 张 CANCELED；
+          ghost 集合只增不减（12-07 恒 20 张、12-08 涨到 20+），
+          LEDGER_DRIFT 每天 32~62 条。
+
+          后果不只是告警刷屏：那些「早已不存在的单」仍被算作在挂，
+          于是「已挂额度」永远是错的 —— 用户原话「经不起我随意改单、
+          改完系统就不对了」，这就是它的一个具体出口。
+
+        ★ 三条红线（都是从同一类事故里学来的）：
+          1. **只退休 MANUAL**。SYSTEM 单从挂单簿消失可能是**成交**，
+             那是 pending_fill_unbooked / position_shrunk_by_own_fill
+             的领域；用「不在簿上」去写死它，会把真成交判成撤单。
+             人工单本来就不由我们记账成交，账本对它只需回答「还占不占额度」。
+          2. **只在挂单簿新鲜时动手**（facts.orders_fresh）。
+             镜像 stale / 从没同步成功时 exchange_alive 是空的，
+             照此退休会把用户**还挂着**的单全判死 —— 比不修更糟。
+          3. **不删行，只改状态**。撤单历史是审计证据；GONE 不在
+             ALIVE_CONFIRMED 里，所以它既不参与额度、也不会再算幽灵。
+
+        Args:
+            ghost: verify_invariants 算出的「账本活、交易所没有」集合。
+            facts: 同一轮的事实快照（只读，用来查 origin 与新鲜度）。
+
+        Returns: 被退休的 client_id 列表（顺序稳定，便于测试与签名比较）。
+        """
+        if not ghost:
+            return []
+        if not getattr(facts, "orders_fresh", False):
+            # 挂单簿不新鲜 → 一律不动账本。宁可让幽灵多挂一会，
+            # 也不能拿「不知道」去把用户的单判死。
+            return []
+        out: List[str] = []
+        for cid in ghost:
+            row = facts.ledger_row(cid)
+            if str(row.get("origin") or "") != _ORIGIN_MANUAL:
+                continue                       # SYSTEM 的幽灵留给对账链路判
+            try:
+                ok = self.store.ledger_set_status(cid, "GONE")
+            except Exception:                  # noqa: BLE001
+                logger.debug("[账户] 人工单退休失败 %s", cid, exc_info=True)
+                continue
+            if ok:
+                out.append(str(cid))
+        if out:
+            out.sort()
+            self.stats = getattr(self, "stats", {}) or {}
+            self.stats["manual_retired_total"] = (
+                int(self.stats.get("manual_retired_total", 0)) + len(out))
+            try:
+                self.dispatch(EV.local_event(
+                    EV.MANUAL_ORDER_RETIRED,
+                    "MANUAL_ORDER_RETIRED 人工单已不在交易所挂单簿，账本行收敛为 GONE：%d 张 %s"
+                    % (len(out), ",".join(out[:10])),
+                    {"retired": out[:20], "amt": 0.0}))
+            except Exception:                  # noqa: BLE001
+                logger.debug("[账户] 人工单退休事件落库失败", exc_info=True)
+        return out
     def _register_manual_orders(self, unknown, facts) -> List[str]:
         """把「交易所上有、账本里没有」的单登记成 `origin=MANUAL`。
 

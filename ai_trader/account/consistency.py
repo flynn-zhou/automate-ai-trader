@@ -369,6 +369,21 @@ def exit_order_fill_evidence(facts: Facts, row: Dict[str, Any]) -> Optional[bool
     """
     if not getattr(facts, "positions_known", False):
         return None                    # 没取到持仓 ≠ 空仓，什么都不能推
+    # ★★ 2026-12-09（R2）：**镜像陈旧时不下结论**。
+    #
+    #   `positions_known` 只回答「这次取到 positions 这个键了吗」，它回答不了
+    #   「这份快照是什么时候的」。镜像 stale（长时间没更新）时它照样是 True，
+    #   于是这里的判据会拿**过期的空/非空**去给一张出场单定性：
+    #   一张其实已经成交的单会被记成已撤（真实成交消失、引擎反复重试），
+    #   或者一张其实撤掉的单被记成成交（凭空多出一笔平仓）。
+    #
+    #   这是产品裁决（用户 2026-12-09）：**宁可不下结论**。
+    #   stale 时返回 None → ALREADY_GONE 停在「不写 ledger_status」，
+    #   账本保持原状等人核对。两边的代价不对称：
+    #     · 不下结论 = 一个待核对的矛盾（可逆、看得见）
+    #     · 拿过期快照下结论 = 一条错账（不可逆、且看起来完全正常）
+    if facts.stale:
+        return None
     reduce_only = bool(row.get("reduce_only"))
     has_stop = _num(row.get("stop_price")) > 0
     if not (reduce_only or has_stop):

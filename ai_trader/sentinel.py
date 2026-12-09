@@ -260,12 +260,46 @@ class Sentinel:
                           % (blocked_n, _why))
 
         # 5) 已平仓统计
+        #
+        # ★★ 2026-12-09（R3）：**分母只算盈亏已知的行**。
+        #
+        #   旧口径的分母是 `COUNT(*)`（所有 exit_ts 非空的行），于是
+        #   「出场价没取到」的行也被算进胜率：这类行的 pnl_net 是 NULL
+        #   （或历史行的 -fee 占位），`SUM(CASE WHEN pnl_net>0 ...)` 永远
+        #   记它们为"没赢" → 胜率被系统性稀释。这与 `trade_db.stats()`
+        #   （以及大屏）的口径**不一致**：同一个系统对同一批交易给出两个
+        #   胜率，这是本项目最老的一类缺陷（同一事实两个来源）。
+        #
+        #   判据与 `trade_db.stats()` 同一句：COALESCE(exit_price_known,1)=1。
+        #   老库没有这一列时退回 `pnl_net IS NOT NULL`（口径更保守：
+        #   NULL 盈亏本来就不可能进 SUM，只有分母需要它）。
+        #
+        #   ★ 排除了多少行必须**如实报出来**（见下面 n_excluded_unknown 与
+        #     值班报告那一行）：静默过滤等于换一种方式说谎 —— 样本变小了
+        #     而没人知道。
+        _st_where = "WHERE exit_ts IS NOT NULL"
+        try:
+            _cols = [r[1] for r in
+                     (_q(self.trade_db, "PRAGMA table_info(trades)") or [])]
+        except Exception:                                  # noqa: BLE001
+            _cols = []
+        if "exit_price_known" in _cols:
+            _st_where += " AND COALESCE(exit_price_known, 1) = 1"
+        else:
+            _st_where += " AND pnl_net IS NOT NULL"
         st = _q(self.trade_db, "SELECT COUNT(*), SUM(CASE WHEN pnl_net>0 THEN 1 ELSE 0 END),"
-                               " SUM(pnl_net), SUM(fee) FROM trades WHERE exit_ts IS NOT NULL")
+                               " SUM(pnl_net), SUM(fee) FROM trades " + _st_where)
+        _all = _q(self.trade_db,
+                  "SELECT COUNT(*) FROM trades WHERE exit_ts IS NOT NULL")
+        _n_all = int((_all[0][0] if _all else 0) or 0)
+        _n_kept = int((st[0][0] if st else 0) or 0)
+        _excluded = max(0, _n_all - _n_kept)
         if st:
             n, w, pnl, fee = st[0]
             facts["closed"] = {"n": n or 0, "wins": w or 0,
-                               "pnl_net": round(pnl or 0.0, 4), "fee": round(fee or 0.0, 4)}
+                               "pnl_net": round(pnl or 0.0, 4), "fee": round(fee or 0.0, 4),
+                               # ★ 因盈亏未知被排除的行数（如实报，不静默过滤）
+                               "n_excluded_unknown": _excluded}
 
         self.st.checks += 1
         self.st.last_check_ts = now_ms
@@ -362,8 +396,18 @@ class Sentinel:
         ]
         c = f.get("closed") or {}
         if c.get("n"):
-            lines.append("已平仓 %d 笔，胜 %d，净 %+.3fU，手续费 %.3fU"
-                         % (c["n"], c["wins"], c["pnl_net"], c["fee"]))
+            _line = ("已平仓 %d 笔，胜 %d（%.1f%%），净 %+.3fU，手续费 %.3fU"
+                     % (c["n"], c["wins"],
+                        100.0 * c["wins"] / c["n"] if c.get("n") else 0.0,
+                        c["pnl_net"], c["fee"]))
+            # ★ 2026-12-09（R3）：被排除的行必须出现在报告里。
+            #   静默过滤会让「样本为什么变少了」变成一个查不到的问题。
+            _ex = int(c.get("n_excluded_unknown") or 0)
+            if _ex > 0:
+                _line += ("\n另有 %d 笔已平仓但**盈亏未知**（出场价没取到），"
+                          "未计入上面的胜率 —— 不是丢账，是那几笔还没定价"
+                          % _ex)
+            lines.append(_line)
         if r["issues"]:
             lines.append("存在问题：" + "；".join(r["issues"]))
         else:

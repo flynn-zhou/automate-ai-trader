@@ -1578,6 +1578,47 @@ class TradeDB:
                  "fee": r[9], "pnl_net": r[10], "close_reason": r[11], "paper": r[12]}
                 for r in rows]
 
+    def claim_row_for_fill_key(self, fill_key: str) -> Optional[dict]:
+        """这笔成交（`fill_key`）在账本里的那一行；**没有落过账返回 None**。
+
+        ★★★ 2026-12-09（T202）：挂单成交的「**这笔成交还没被认领**」判据。
+
+          引擎以前只问交易所「这张单成交过没有」（`query_order` 的 status），
+          于是只要报过一次 FILLED，那条 thesis 就**永久**具备再认领资格。
+          02:11 的事故就是拿这个资格把用户手工空单的成交价 47763.20
+          记成了一条早已平掉的 thesis 的出场（净 -5.3185R）。
+
+          唯一能回答「这笔成交认领过没有」的事实来源是**账本本身** ——
+          `trades.fill_key` 上的唯一索引（T161）就是「同一笔成交只许记一行」
+          的落地点。这里按同一个 key 反查，返回那一行（含 `qty` =
+          已认领的量），让引擎能区分「新的成交」和「历史上已消费过的那笔」。
+
+        ★ 为什么返回整行而不是 bool：调用方还要用 `exit_ts / exit_price /
+          exit_price_known / entry_price / side` 把这条 thesis 收敛到账本
+          已经记录的事实上（见 `_settle_thesis_from_ledger`），
+          否则它会一直留在 live() 里每 12 秒重问一次交易所。
+        ★ 读失败返回 None（= 不知道），由调用方决定不拦 —— 这里抛异常会把
+          一条「拒绝对账」变成「整轮对账崩掉」。
+        """
+        key = str(fill_key or "")
+        if not key:
+            return None
+        c = self._ro()
+        try:
+            r = c.execute(
+                "SELECT id,symbol,side,qty,entry_ts,entry_price,exit_ts,"
+                "exit_price,pnl_net,fee,exit_price_known,thesis_id"
+                " FROM trades WHERE fill_key=? ORDER BY id DESC LIMIT 1",
+                (key,)).fetchone()
+        finally:
+            c.close()
+        if not r:
+            return None
+        return {"id": r[0], "symbol": r[1], "side": r[2], "qty": r[3],
+                "entry_ts": r[4], "entry_price": r[5], "exit_ts": r[6],
+                "exit_price": r[7], "pnl_net": r[8], "fee": r[9],
+                "exit_price_known": r[10], "thesis_id": r[11]}
+
     def realized_r_since(self, since_ts: int = 0,
                          paper: Optional[bool] = None) -> Tuple[float, int]:
         """`since_ts` 之后已平仓交易的**累计净 R** 与笔数（样本模式预算用）。

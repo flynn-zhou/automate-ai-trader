@@ -1557,6 +1557,159 @@ async def pending_own_filled_qty(ex, thesis_id) -> Optional[float]:
     return got if got > 0 else None
 
 
+# ---------------------------------------------------------------- 成交认领窗口
+#
+# ★★★ 2026-12-09（T202）：`_pending_book_fill` 的归属判据问错了问题。
+#
+#   `pending_own_filled_qty()` 回答的是「这张单**曾经**成交过吗」，
+#   而落账真正要问的是「这笔成交**还没被认领**吗」。两者只在「第一次
+#   看到这笔成交」时等价，之后一直不等价 —— 于是只要
+#   `query_order(client_id=AI-pend-<tid>)` 报过一次 FILLED，这条 thesis
+#   就**永久**具备再认领资格。
+#
+#   生产后果（2026-12-09 02:11，已核实）：一条早就平掉的
+#   `15m反包K|down|1796748300000|46287.7900`（计划价 46287.79）又被认领了一次，
+#   把**用户手工空单**的成交价 47763.20 记成了它的出场 →
+#   CLOSED_SL @47763.20 / 净 -5.3185R。而 -5.3185R 只能由入场≈46290 算出
+#   （1R≈276.7 点），与用户手工仓入场 47723 无关 —— 一条死掉的预期
+#   替别人的仓结了账，还留下一个"看起来对"的 R 倍数。
+#
+#   所以认领之前必须同时满足两个条件：
+#     a) 这笔成交**尚未被认领** —— 判据不是 `query_order` 的 status，而是
+#        **账本里有没有这笔成交的账目**（`trades.fill_key = P|<tid>`，
+#        与 T161 落账时写的是同一个 key）。已认领的量 >= 交易所报的成交量
+#        → 没有新的量可认领。
+#     b) 成交时刻落在 thesis 的**存活窗口**内 —— 挂单只可能在 arming 之后、
+#        存活时长（`horizon_min`）之内成交；过期 thesis 的旧成交不许再认领。
+#
+#   两条都只用**已有的事实来源**（`trades.fill_key` / pending_theses 的
+#   arming 锚点与 horizon），不新造第二个事实源，也不看 note 文案。
+#
+#   判据读不出来时（老行缺锚点、交易所不报 update_time、账本读失败）
+#   **不拦** —— 拦错的代价是一笔真实成交不落账（仓位失去保护），
+#   比放过更糟。只有拿到**肯定的事实**（账本已有账目 / 成交时刻在窗外）
+#   才拦。这与 R2「宁可不下结论」是同一条取舍的另一面：
+#   那里「不下结论」是安全侧，这里「不下结论」是继续按老路落账。
+
+#: 认领窗口两侧的宽限。成交回报可能有延迟、机器时钟也会抖，
+#: 所以窗口只用来拦**明显过期**的旧成交，不做精确到秒的判定。
+PENDING_CLAIM_GRACE_MS = 30 * 60 * 1000
+
+#: 老行（2026-12-02 HORIZON-1 之前建的，`horizon_min`/`horizon_bars` 都是 0）
+#: 没有存活时长。用户口径是 90 分钟，这里取一个明显更宽的值 ——
+#: 目的只是挡住「几小时/几天前」的旧成交，不是收紧挂单存活时间。
+PENDING_CLAIM_ASSUMED_HORIZON_MIN = 180
+
+
+def pending_fill_key(thesis_id) -> str:
+    """挂单成交在 `trades.fill_key` 上的身份。**写端与读端必须调同一个函数**。
+
+    ★ 为什么不是两处各写一遍字面量：这是「同一笔成交」的身份。
+      写端一改（比如截断长度）而读端没改，认领判据就会永远查不到账本 →
+      判据静默失效，回到"每次 FILLED 都放行"的老路上。本仓库为
+      「同一事实两个来源」已经付过至少 8 次账，这次从一开始就只留一个函数。
+    """
+    return ("P|%s" % thesis_id)[:120]
+
+
+def pending_claim_window(row) -> Tuple[int, int]:
+    """这条 thesis 的成交存活窗口 ``(lo, hi)``（毫秒）。0 = 该端未知。
+
+    锚点只用**已有列**（不新造事实源）：
+
+      · `armed_at_sub_ts` —— arming 那一刻的 5m 子 K（精确锚点）
+      · `armed_bar_ts`    —— arming 那根粗周期 K 的 open_time（兜底锚点）
+      · `bar_ts`          —— 计划那根（"至少在此之后"的最保守锚点）
+
+    两端都取**最宽**的口径：起点用三者里最早的，终点用最晚的锚点加存活
+    时长再加宽限。判据的目的是拦住「几小时前的旧成交被重新认领」，
+    不是把窗口收紧到某一根 K 上 —— 收紧会误杀真实的延迟成交回报。
+    """
+    if not row:
+        return 0, 0
+
+    def _i(key):
+        try:
+            return int(row.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    anchors = [t for t in (_i("armed_at_sub_ts"), _i("armed_bar_ts"),
+                           _i("bar_ts")) if t > 0]
+    if not anchors:
+        return 0, 0
+    hmin = _i("horizon_min")
+    if hmin <= 0:
+        # 老行没有分钟口径。**不用 horizon_bars 换算**：同一个数字在 5m
+        # 路径是 60 分钟、在 15m 路径是 180 分钟（HORIZON-1 换单位的原因），
+        # 拿它算窗口只会在某条路径上悄悄算窄。取假定上限，方向偏宽。
+        hmin = PENDING_CLAIM_ASSUMED_HORIZON_MIN
+    horizon_ms = int(hmin) * 60 * 1000
+    return (min(anchors) - PENDING_CLAIM_GRACE_MS,
+            max(anchors) + horizon_ms + PENDING_CLAIM_GRACE_MS)
+
+
+def pending_claim_already_booked(executed_qty, claimed_qty) -> bool:
+    """条件 a：这笔成交是否**已经被认领过**（账本里的量已覆盖交易所报的量）。
+
+    ★ 为什么比"量"而不是比"有没有行"：部分成交是合法的 —— 交易所报 0.02
+      而账本只记了 0.01 时，还有 0.01 没落账，这一笔**必须**放行
+      （否则那半边仓位永远没有账）。只有「已认领 >= 本次成交量」
+      才说明没有新的量可认领。
+    """
+    try:
+        e = float(executed_qty or 0.0)
+        c = float(claimed_qty or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return c > 0 and c >= e - 1e-9
+
+
+def pending_claim_out_of_window(fill_ts, row) -> bool:
+    """条件 b：成交时刻是否**确定**落在存活窗口之外。
+
+    成交时刻未知（0）、窗口未知（老行没有锚点）→ 一律 False（不拦）。
+    """
+    try:
+        ts = int(fill_ts or 0)
+    except (TypeError, ValueError):
+        return False
+    if ts <= 0:
+        return False
+    lo, hi = pending_claim_window(row)
+    if lo <= 0 or hi <= 0:
+        return False
+    return ts < lo or ts > hi
+
+
+async def pending_own_fill_ts(ex, thesis_id) -> int:
+    """问交易所：**我这张单**最后一次变更的时刻（毫秒）。查不到返回 0。
+
+    ★ 为什么要单独问一次时间：`query_order` 说 FILLED 只证明"这张单成交过"，
+      不证明"什么时候成交的"。而条件 b 要判的正是**时刻** ——
+      过期 thesis 被重新认领时，那张单的成交时刻在几小时/几天前，
+      是唯一能从交易所取到的、与"存活窗口"可比的事实。
+
+    ★ 调用点只有认领闸这一处（每次落账尝试最多一次 REST），不在热路径上。
+      查不到/不支持 → 0 = 不知道 → 不拦。
+    """
+    q = getattr(ex, "query_order", None)
+    if q is None:
+        return 0
+    try:
+        od = await q(client_id=pending_client_id(thesis_id))
+    except Exception as e:                      # noqa: BLE001
+        logger.warning("[挂单] %s 查成交时刻失败（本轮不判窗口）：%s",
+                       thesis_id, e)
+        return 0
+    if od is None:
+        return 0
+    try:
+        return int(getattr(od, "update_time", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 async def pending_own_fill_fee(ex, thesis_id) -> float:
     """问交易所：**我们这张单**开仓时实际付了多少手续费。拿不到返回 0。
 
@@ -8187,7 +8340,11 @@ class DecisionEngine:
             _booked_now = False
             if _should_book_fill(newp["state"], prog):
                 _book = await self._pending_book_fill(th)
-                _booked_now = (_book == "booked")
+                # ★ 2026-12-09（T202）："already" 也算「有成交事实」——
+                #   那条 thesis 的成交早被认领过（filled_ts 已按账本补上），
+                #   锚点是有事实支撑的。把它当成没落账会把 fill_bar_ts
+                #   清成 0，反而毁掉 EXIT-1 的精确锚点。
+                _booked_now = _book in ("booked", "already")
                 if _book == "phantom":
                     # 交易所确认这张单从未成交/从未存在 → 成交是推出来的，
                     # 把信念和状态一起撤回，别让它下一轮再判一次。
@@ -8642,7 +8799,7 @@ class DecisionEngine:
             logger.warning(
                 "[对账] %s 我方单已成交 %.6f 但本地账里没有 → 先按策略仓落账", tid, q)
             try:
-                await self._pending_book_fill(_PTS.thesis_of(row))
+                _res = await self._pending_book_fill(_PTS.thesis_of(row))
             except Exception as e:
                 logger.error("[对账] 归属纠偏落账失败 %s：%s", tid, e, exc_info=True)
                 try:
@@ -8650,6 +8807,22 @@ class DecisionEngine:
                                      "%s: %s" % (tid, str(e)[:200]))
                 except Exception:
                     pass
+                continue
+            # ★★★ 2026-12-09（T202）：只有真的落了账，才算"搬动了一笔仓"，
+            #   才能从人工仓里扣回量。
+            #
+            #   "already"/"stale" 是**认领被拒**：交易所报的成交量属于一次
+            #   更早的认领（或者根本不在那条 thesis 的存活窗口里）。这时
+            #   按 q 去扣人工仓，扣的其实是**用户手工仓的量** —— 02:11 那次
+            #   正是把用户 0.028 的持仓算进了别人的账里。方向必须选保守的
+            #   那一边：不搬、不扣、只留痕（认领闸自己已经留过）。
+            #   只对**明确的拒绝**跳过（而不是"不等于 booked 就跳过"）：
+            #   老测试桩的 _pending_book_fill 返回 None，那是"没告诉我结论"，
+            #   不是"被拒了"；生产实现永远返回上面那五种之一。
+            if _res in ("already", "stale", "phantom", "unknown"):
+                logger.warning(
+                    "[对账] %s 有成交回报但这次没有落账（%s）→ 不计入归属纠正",
+                    tid, _res)
                 continue
             moved += 1
             self._claim_back_from_adopted(q, tid)
@@ -8702,6 +8875,174 @@ class DecisionEngine:
                 pass
         else:
             a["qty"] = left
+
+    # ------------------------------------------------------ 成交认领闸（T202）
+    #
+    # 见模块级 `pending_claim_window` 上面那段注释：02:11 的事故是
+    # 「一张早就成交过的单被重新认领了一次」，而旧判据只问得到
+    # 「这张单曾经成交过吗」，问不出「这笔成交还没被认领吗」。
+
+    def _claimed_fill_row(self, tid: str) -> Optional[Dict[str, Any]]:
+        """账本里这笔成交（`fill_key=P|<tid>`）的那一行；没有/读不到返回 None。"""
+        fn = getattr(self.db, "claim_row_for_fill_key", None)
+        if fn is None:
+            # 老库/测试替身没有这个读接口。这不影响交易（认领闸降级为
+            # 「只能靠存活窗口」），但不能静默 —— 否则判据静默失效没人知道。
+            logger.debug("[挂单] %s 账本没有 claim_row_for_fill_key，"
+                         "跳过「已认领」判据", tid)
+            return None
+        try:
+            return fn(pending_fill_key(tid))
+        except Exception as e:                    # noqa: BLE001
+            logger.warning("[挂单] %s 查成交认领账目失败（本轮不判重复认领）：%s",
+                           tid, e)
+            return None
+
+    def _claim_refusal_note(self, tid: str, verdict: str, detail: str,
+                            risk_kind: str) -> None:
+        """认领被拒的留痕。**每条预期每种拒绝在每个进程里只留一次**。
+
+        ★ 为什么要节流（不是为了少写几行日志）：`_attribute_own_fills`
+          每 12 秒遍历一次"活着的"预期。一条被拒、却因为账本那行还没平
+          而仍留在 live() 里的 thesis，每 12 秒就会再被问一次 ——
+          不节流的话 risk_events 每天多 7200 行，真事件会被淹掉
+          （第 ⑨ 类：告警疲劳）。留痕的价值在"第一次"，不在"每一次"。
+        """
+        key = "%s|%s" % (tid, verdict)
+        seen = getattr(self, "_claim_refused", None)
+        if seen is None:
+            seen = self._claim_refused = set()
+        if key in seen:
+            logger.debug("[挂单] %s 认领仍被拒（%s），本次不重复留痕",
+                         tid, verdict)
+            return
+        # 键会无限增长（理论上一条 thesis 一条）：太多就整体重置。
+        # 只影响"下一次是否再留痕"，不影响任何判据。
+        if len(seen) > 512:
+            seen = set()
+            self._claim_refused = seen
+        seen.add(key)
+        logger.error("%s", detail)
+        try:
+            self.db.log_risk(risk_kind, detail[:300])
+        except Exception:                         # noqa: BLE001
+            pass
+        try:
+            self._push("【拒绝重复认领】%s" % tid, detail,
+                       key="pending_claim_refused",
+                       min_gap_s=3600)
+        except Exception:                         # noqa: BLE001
+            pass
+
+    async def _pending_claim_refusal(self, th, filled_qty: float) -> str:
+        """★★★ T202：这笔成交现在能不能被认领？返回 ``""`` = 可以。
+
+        ``"already"``  账本里这笔成交已经落过账（且量已覆盖本次成交量）
+        ``"stale"``    成交时刻确定落在 thesis 的存活窗口之外
+
+        两个条件（见模块级注释）分别落在：
+          a) 条件 a = `_claimed_fill_row` + `pending_claim_already_booked`
+          b) 条件 b = `pending_own_fill_ts` + `pending_claim_out_of_window`
+
+        ★ 只拦"肯定的事实"，读不出来一律放行（理由见模块级注释）。
+        """
+        tid = str(getattr(th, "thesis_id", "") or "")
+        # ---- a) 这笔成交已经被认领过？
+        _row = DecisionEngine._claimed_fill_row(self, tid)
+        if _row is not None and pending_claim_already_booked(
+                filled_qty, _row.get("qty")):
+            _amt = float(_row.get("qty") or 0.0)
+            DecisionEngine._claim_refusal_note(
+                self, tid, "already",
+                ("[挂单] %s 拒绝重复认领：交易所报成交 %.6f，而账本里这笔成交"
+                 "（fill_key=%s，trade#%s）已认领 %.6f —— 这不是新成交"
+                 % (tid, float(filled_qty or 0.0), pending_fill_key(tid),
+                    _row.get("id"), _amt)),
+                "pending_claim_already_booked")
+            # 把这条 thesis 收敛到账本已经记录的事实上，否则它会一直留在
+            # live() 里每 12 秒重问一次交易所（见 _settle_thesis_from_ledger）。
+            DecisionEngine._settle_thesis_from_ledger(self, th, _row)
+            return "already"
+        # ---- b) 成交时刻在存活窗口之外？
+        _trow = None
+        try:
+            _get = getattr(self.pending, "get", None)
+            if _get is not None:
+                _trow = _get(tid)
+        except Exception as e:                    # noqa: BLE001
+            logger.warning("[挂单] %s 读 thesis 行失败（本轮不判窗口）：%s",
+                           tid, e)
+            _trow = None
+        if not _trow:
+            return ""
+        _lo, _hi = pending_claim_window(_trow)
+        if _lo <= 0 or _hi <= 0:
+            # 老行没有可用锚点 → 窗口未知 → 不判，也**不发那次 REST**
+            # （对账链每 12 秒一轮，白跑一次查单没有意义）。
+            return ""
+        _ts = await pending_own_fill_ts(self.ex, tid)
+        if not pending_claim_out_of_window(_ts, _trow):
+            return ""
+        DecisionEngine._claim_refusal_note(
+            self, tid, "stale",
+            ("[挂单] %s 拒绝认领：交易所报的成交时刻 %s 不在存活窗口 "
+             "[%s, %s] 内 —— 这条 thesis 在那一刻早已过了挂单存活期"
+             "（horizon_min=%s），旧成交不许再被认领"
+             % (tid, _ts, _lo, _hi, _trow.get("horizon_min"))),
+            "pending_claim_out_of_window")
+        return "stale"
+
+    def _settle_thesis_from_ledger(self, th, row) -> None:
+        """把这条 thesis 收敛到**账本已经记录的事实**上（重复认领被拦之后）。
+
+        ★ 为什么必须收敛：账本已经证明这笔成交落过账了，剩下的问题只是
+          "这条 thesis 自己有没有走到终态"。不收敛的话它会一直
+          `live()` 里每 12 秒被问一次交易所（`_attribute_own_fills`），
+          每轮都命中认领闸 —— 那只是把"错误落账"换成了"永久空转"。
+
+        ★ 事实来源仍然只有一个：账本那一行（`fill_key = P|<tid>`）。
+          已平仓 → 用它的出场价写 thesis 终态（走 `_book_thesis_exit`，
+          与正常平仓同一条路径、同一套定价口径）；
+          还没平 → 只补成交时刻（`set_fill`），仓位由 5 分钟对账重建。
+          任何一步失败都只留痕，**不影响**认领闸的结论。
+        """
+        tid = str(getattr(th, "thesis_id", "") or "")
+        try:
+            _ets = int(row.get("entry_ts") or 0)
+            _epx = float(row.get("entry_price") or 0.0)
+        except (TypeError, ValueError):
+            return
+        try:
+            _xts = int(row.get("exit_ts") or 0)
+        except (TypeError, ValueError):
+            _xts = 0
+        if _xts <= 0:
+            # 账本里这笔还开着 → 只需要补"已成交"这个事实。
+            try:
+                if _ets > 0:
+                    self.pending.set_fill(tid, _ets, _epx)
+            except Exception as e:                # noqa: BLE001
+                logger.warning("[挂单] %s 按账本补成交时刻失败：%s", tid, e)
+            return
+        try:
+            _known = bool(int(row.get("exit_price_known") or 0))
+        except (TypeError, ValueError):
+            _known = False
+        try:
+            _xpx = float(row.get("exit_price") or 0.0) if _known else 0.0
+        except (TypeError, ValueError):
+            _xpx = 0.0
+        _side = "long" if str(row.get("side") or "").strip().lower() in (
+            "long", "buy") else "short"
+        _stub = {"thesis_id": tid, "entry": _epx,
+                 "stop": float(getattr(th, "stop_price", 0.0) or 0.0),
+                 "side": _side}
+        try:
+            DecisionEngine._book_thesis_exit(
+                self, _stub, _xpx, _xts,
+                "重复认领被拦下（按账本已有的出场收敛）", 0.0, 0)
+        except Exception as e:                    # noqa: BLE001
+            logger.warning("[挂单] %s 按账本收敛 thesis 终态失败：%s", tid, e)
 
     def _pending_fill_bar_ts(self, tid: str) -> int:
         """成交所在那根 5m 的开盘时刻 —— EXIT-1 找锚点的**兜底**来源。
@@ -8767,6 +9108,15 @@ class DecisionEngine:
           ``"booked"``   落账成功（`self.pos` 已建/已加仓）
           ``"phantom"``  交易所证明这单**从未成交/从未存在** → 成交信念必须撤
           ``"unknown"``  证明不了（查单失败、仓位读取失败、仍在挂着、数据不自洽）
+          ``"already"``  这笔成交**早就认领过**（账本里已有 `fill_key=P|<tid>` 的
+                        账目且量已覆盖）→ 不重复落账，按账本收敛这条 thesis
+                        （2026-12-09 T202，02:11 事故）
+          ``"stale"``    成交时刻**确定**落在 thesis 存活窗口之外 → 同样不落账
+                        （2026-12-09 T202 条件 b：过期 thesis 不许再被认领）
+
+          ★ 只有 "booked" 才代表"这次真的落了一笔账"。调用方用这个区分来
+            决定要不要宣称"我方仓位进来了"、要不要从人工仓里扣回量 ——
+            "already"/"stale" 里没有任何新的量属于本次认领。
 
           以前返回 None、失败就 `return` —— 于是「成交」这个信念留在库里，
           下一轮状态机拿它再判一次成交：15m反包K 那条预期就是这样
@@ -8864,6 +9214,23 @@ class DecisionEngine:
                 pass
             return "unknown"
 
+        # ★★★ 2026-12-09（T202）：**认领闸**。上面那句只证明了「这张单成交过」，
+        #   没有证明「这笔成交还没被认领」。02:11 的事故正是后者：一条早已
+        #   平掉的 thesis 拿旧的 FILLED 记录又认领了一次，把用户手工空单的
+        #   成交价 47763.20 记成了它的出场（净 -5.3185R，而那条 thesis 的
+        #   入场是 46287.79 —— 差 1475 点，只有"记到别人的仓上"能解释）。
+        #
+        #   两个条件见模块级 `pending_claim_window` 上面那段注释。
+        #   判据读不出来时不拦（拦错 = 真实成交不落账 = 仓位失去保护）。
+        #   ★ 用 `DecisionEngine._xxx(self, ...)` 而不是 `self._xxx(...)`：
+        #     与 `_book_thesis_exit` 同一个理由（见那里的注释）—— 十几个测试
+        #     把这个函数绑到 SimpleNamespace 桩上跑，桩上没有这些方法。
+        #     显式传 self 保证跑到**产品真实现**，又不用给每个桩再绑一次。
+        _refuse = await DecisionEngine._pending_claim_refusal(
+            self, th, _filled_qty)
+        if _refuse:
+            return _refuse
+
         side = "long" if str(th.direction).lower() == _T.UP else "short"
         now_ms = int(time.time() * 1000)
         stop = float(th.stop_price)
@@ -8922,7 +9289,11 @@ class DecisionEngine:
                 #   对应一笔真实持仓。12-05 那笔空仓被记了两次（id 93/94），
                 #   两次的 entry_ts 差 10 分钟（重挂单时刻）—— 所以按时间戳
                 #   去重根本拦不住，只有 thesis 身份拦得住。
-                "fill_key": ("P|%s" % th.thesis_id)[:120],
+                # ★ 2026-12-09（T202）：「这笔成交认领过没有」的读端
+                #   （`_claimed_fill_row`）按**同一个** key 反查账本。
+                #   写读两处都调 `pending_fill_key()` —— 一处改、另一处没改
+                #   就会让认领闸静默失效（回到"每次 FILLED 都放行"）。
+                "fill_key": pending_fill_key(th.thesis_id),
                 # ★ 2026-12-08（修复 1c）：thesis 归属必须落库。只记在内存里
                 #   没用 —— pos 每 5 分钟从这行账重建一次，归属就丢了。
                 "thesis_id": str(th.thesis_id),
@@ -9126,7 +9497,10 @@ class DecisionEngine:
             elif kind == "cancel":
                 # ★ B5（2026-12-08 审计）：撤单没成 -> 不许记成已执行，
                 #   否则那张单留在交易所变成没人管的孤儿单。
-                if not await self._pending_cancel(act):
+                # ★★ 2026-12-09（T202/R4）：把 thesis 传进去 —— 撤单时
+                #   发现「其实已成交」必须**当场落账**，落不了就不许推进
+                #   终态（否则进了终态、成交没落账）。
+                if not await self._pending_cancel(act, thesis_obj):
                     return False
             elif kind == "close":
                 # ★ B5：没真平仓（拒绝平别人的仓 / 接管仓差额待归因）->
@@ -10388,7 +10762,16 @@ class DecisionEngine:
                          "%s %s %.6f @ %.1f" % (tid, api_side, qty, intent.entry))
         return True, order, ""
 
-    async def _pending_cancel(self, act) -> bool:
+    #: 撤单时「认定已成交」最多尝试把它落账几次。
+    #:
+    #: ★ 为什么必须有上限（2026-12-09 T202/R4）：落账可能一直"证明不了"
+    #:   （仓位读不到、成交/仓位数据不自洽）。那时如果坚持"不落账就不推进"，
+    #:   状态机会每根 5m 重来一次，永远不收敛 —— 这正是本项目最忌讳的
+    #:   「永久重试」。所以给一个很小的次数，超过就**放行并大声留痕**：
+    #:   宁可留下一条"成交没落账"的可见记录，也不要一个永远转圈的状态机。
+    MAX_CANCEL_FILL_BOOK_TRIES = 3
+
+    async def _pending_cancel(self, act, thesis_obj=None) -> bool:
         """撤挂单。“已经不在了”按成功处理（目的状态已达成）。
 
         ★ B5（2026-12-08 审计）：返回 True/False，**撤单没成不许记成已执行**。
@@ -10400,6 +10783,20 @@ class DecisionEngine:
           前缀）。两处各写一份就会撤不掉自己的单，而报错只有
           "撤单失败" —— 项目里这类"同一事实两个来源"已经出过很多次，
           所以这里和下单处调**同一个函数** `pending_client_id()`。
+
+        ★★ 2026-12-09（T202/R4）：**「认定已成交」与「成交落账」必须同一个结果**。
+
+          旧实现只做前半句：点查发现这张单已成交 → 返回 True →
+          `_apply_pending_action` 立刻 `mark_applied` → thesis 进终态。
+          而成交落账（`_attribute_own_fills`）是**另一条链**，它可能
+          根本不跑：例如这条 thesis 已经在别的时刻落过账、或者
+          `_thesis_in_pos` 认了别的仓 —— 于是"进了终态，成交没落账"。
+
+          `thesis_obj` 就是为此传进来的第二个参数：拿到它才可能在推进
+          之前先落账。落不成 → 返回 False（不 mark_applied、不推进终态），
+          下一根 5m 再来；`MAX_CANCEL_FILL_BOOK_TRIES` 次之后放行并留痕
+          （见那个常量的注释：必须收敛，不许无限重试）。
+          `thesis_obj is None`（老调用点 / 测试桩）时保持旧行为。
         """
         tid = str(getattr(act, "thesis_id", "") or "")
         cid = pending_client_id(tid)
@@ -10436,7 +10833,17 @@ class DecisionEngine:
             self.db.log_risk(
                 "pending_cancel_target_already_filled",
                 "%s: reason=%s" % (tid, getattr(act, "reason", ""))[:200])
-            return True
+            # ★ 2026-12-09（T202/R4）：拿到 thesis 才能在推进之前先落账。
+            #   拿不到（老调用点 / 测试桩）就保持旧行为 —— 那条分支由
+            #   下面那个 warning 留痕，不会静默。
+            if thesis_obj is None:
+                logger.warning(
+                    "[挂单] %s 撤单认定已成交，但没有 thesis 对象 → 无法在此"
+                    "落账，保持旧行为（成交由对账落账）", tid)
+                return True
+            # 与 `_book_thesis_exit` 同一理由用显式 self（桩上没有这个方法）。
+            return await DecisionEngine._cancel_finish_filled(
+                self, act, thesis_obj)
         if _filled and _reprice:
             # 抬价路径：撤旧必须真撤成功才能挂新。这笔单其实已经成交了，
             # **绝不能**再挂一张 → 返回 False（不挂新单），并大声留痕。
@@ -10450,6 +10857,84 @@ class DecisionEngine:
                      getattr(act, "reason", ""))
         self.db.log_risk("pending_cancel_failed", tid)
         return False
+
+    async def _cancel_finish_filled(self, act, thesis_obj=None) -> bool:
+        """撤单时发现「其实已成交」→ **先把这笔成交落账，再允许推进终态**。
+
+        返回 True = 可以 mark_applied（落账成功 / 早就认领过 / 达到重试上限）。
+        返回 False = 这次落不了账，**不要推进终态**，下一根再来一次。
+
+        ★ 为什么 already 也算成功（2026-12-09 T202）：认领闸拒绝重复认领时，
+          账本里已经有这笔成交的账目了 —— 落账事实存在，只是不是这一次
+          落进去的。此时推进终态是对的（否则一条早已记账的成交会把状态机
+          永久卡在「尝试」里）。
+
+        ★ 为什么 phantom 算失败：交易所说这单从没成交，那「撤单被拒但已成交」
+          这个前提本身不成立 —— 不许拿一个自相矛盾的前提推进终态。
+        """
+        tid = str(getattr(act, "thesis_id", "") or "")
+        _book = "unknown"
+        try:
+            _book = await DecisionEngine._pending_book_fill(self, thesis_obj)
+        except Exception as e:                    # noqa: BLE001
+            logger.error("[挂单] %s 撤单认定已成交后落账失败：%s", tid, e,
+                         exc_info=True)
+            try:
+                self.db.log_risk("pending_cancel_fill_book_error",
+                                 "%s: %s" % (tid, str(e)[:200]))
+            except Exception:                     # noqa: BLE001
+                pass
+        if _book in ("booked", "already"):
+            logger.warning("[挂单] %s 撤单认定已成交，且成交已落账（%s）→ "
+                           "允许推进终态", tid, _book)
+            return True
+        _tries = DecisionEngine._cancel_fill_book_tries(self, tid)
+        if _tries >= DecisionEngine.MAX_CANCEL_FILL_BOOK_TRIES:
+            # 收敛阀：手数/仓位对不上这类「证明不了」的状态可能永远不好。
+            # 到这个次数就必须放行，但**留一条看得见的记录** ——
+            # 放行的代价是「成交没落账」，必须有人能看到并核对。
+            logger.error(
+                "[挂单] %s 撤单认定已成交，但落账连续 %d 次未成（%s）→ "
+                "放行（不再重试）。成交可能未落账，需人工核对持仓",
+                tid, _tries, _book)
+            try:
+                self.db.log_risk(
+                    "pending_cancel_fill_unbooked",
+                    "%s: tries=%d result=%s（放行，成交可能未落账）"
+                    % (tid, _tries, _book))
+            except Exception:                     # noqa: BLE001
+                pass
+            try:
+                self._push("【成交未落账】%s" % tid,
+                           "撤单时交易所说这张单已成交，但连续 %d 次落账未成"
+                           "（%s）。已放行、不再重试 —— 请核对持仓与账目。"
+                           % (_tries, _book),
+                           key="pending_cancel_fill_unbooked", min_gap_s=300)
+            except Exception:                     # noqa: BLE001
+                pass
+            return True
+        logger.error(
+            "[挂单] %s 撤单认定已成交，但落账未成（%s，第 %d 次）→ "
+            "**不推进终态**，下一根再来", tid, _book, _tries)
+        return False
+
+    def _cancel_fill_book_tries(self, tid: str) -> int:
+        """这条 thesis 已经重试过几次「撤单转落账」。
+
+        判据用**现成的事实**：pending_thesis_actions 里还没 applied 的
+        cancel 动作行 —— 每失败一次，本轮的 cancel 动作就留在 applied=0，
+        下一根再插一条。不新造计数器（计数器会和真实流水对不上，
+        而且进程重启就丢）。
+        """
+        try:
+            rows = self.pending.actions(str(tid)) or []
+        except Exception as e:                    # noqa: BLE001
+            logger.warning("[挂单] %s 读动作历史失败（按首次尝试处理）：%s",
+                           tid, e)
+            return 0
+        return len([a for a in rows
+                    if str(a.get("kind") or "") == "cancel"
+                    and not int(a.get("applied") or 0)])
 
     async def _cancel_says_filled(self, tid: str) -> bool:
         """★ 2026-12-09：撤单失败时，交易所是不是其实已经成交了？

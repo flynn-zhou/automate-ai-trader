@@ -501,6 +501,27 @@ def _exec_flow_one(tid, row, acts, risks, now, max_attempts):
         code = "blocked"
         last_fail = [s for s in steps if s["k"] == "place" and not s["ok"]]
         verdict = "连续 %d 次没挂出去" % len(last_fail) if last_fail else "还没挂出去"
+    # ★★ 2026-12-09（用户现场反馈）：「既然我有开仓持有中，为什么还在倒计时尝试」。
+    #
+    #   真相：有接管的人工仓时引擎**根本不会下这张单**（`engine.py` 的
+    #   `_adopted` 压制分支），但那句话只写进日志、页面上一片「等待中」——
+    #   再配上一个真实的 `horizon_min` 倒计时，读起来就是「马上要下单了」。
+    #
+    #   引擎现在会在首次压制时落 `pending_suppressed_by_adopted`，这里据此
+    #   把状态说清楚。倒计时**保留**（那是 horizon 的真实期限，不是编的），
+    #   但结论必须写明白：它不会下单。
+    #   ★ 必须把 `"placed"` 也包进来：`_STATE_VERDICT["ARMED"]` 映射成
+    #     ("placed", "已挂单，等价格走到") —— 但被压制的计划状态一直是
+    #     ARMED（它"武装好了"，却**从没发出去过**），于是页面显示
+    #     「已挂单」。用户看到的「等待中」背后其实是这句谎话。
+    #     判据是 `placed_ts == 0`：**没有真实的挂单动作**，就不许说已挂单。
+    if (not terminal and not placed_ts
+            and code in ("waiting", "blocked", "placed")):
+        if any(str(e.get("kind") or "") == "pending_suppressed_by_adopted"
+               for e in mine):
+            code = "suppressed_adopted"
+            verdict = ("被接管仓挡住，不会下单"
+                       "（人工仓平掉后条件仍成立会自动重挂）")
 
     # ---- 「预计剩余等待时间 / 何时撤单」
     #
@@ -978,22 +999,26 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
                 acts = []
             it = _exec_flow_one(tid, r, acts, risks, now,
                                 MAX_PLACE_ATTEMPTS)
-            # 数量：先按挂单 client_id 精确匹配，再按方向退回持仓数量。
+            # 数量：**只认挂单 client_id 的精确匹配**（2026-12-09 起不再退回持仓量）。
             _q = 0.0
             if _pcd is not None:
                 try:
                     _q = _qty_by_cid.get(_pcd(tid), 0.0)
                 except Exception:              # noqa: BLE001
                     _q = 0.0
-            if _q <= 0:
-                _dir = str(r.get("direction") or "").lower()
-                # direction 是策略口径（up/down；或 long/short），
-                # 交易所口径是 LONG/SHORT。两边都认，但**不做猜谜**：
-                # 认不出来就留 0，由前端显示「—」。
-                if _dir in ("up", "long"):
-                    _q = _qty_by_side.get("LONG", 0.0)
-                elif _dir in ("down", "short"):
-                    _q = _qty_by_side.get("SHORT", 0.0)
+            # ★★ 2026-12-09（用户现场反馈）：**不再退回持仓量**。
+            #
+            #   原来的回退逻辑是：挂单 `client_id` 匹配不到就按方向取
+            #   `_qty_by_side` —— 也就是**把当前持仓量当成这张计划的下单量**
+            #   显示。现场后果：一张从没挂出去过的计划，卡片上写着
+            #   「做多 0.1 BTC」，而那 0.1 其实是用户自己的持仓。
+            #   按 100U 本金 / 48077 算，0.1 BTC 名义约 4807U（≈48 倍），
+            #   真按这个量下单是不可能的 —— 反过来说明它就是错的值。
+            #
+            #   这两个数是**两件事**：计划的量在挂单成功后才存在于交易所，
+            #   拿持仓量顶替等于用「账户事实」冒充「计划意图」。认不出来
+            #   就留 0，由前端显示「—」，那才是诚实的。
+
             it["qty"] = round(_q, 6)
             # 盈亏只对**终态**有意义：在途/被拦的计划还没有结果，
             # 给它一个 0 就是拿"还没发生"冒充"没赚没亏"。

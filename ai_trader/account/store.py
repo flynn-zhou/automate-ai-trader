@@ -220,6 +220,34 @@ class AccountStore:
                               "origin": str(r[5] or "")}
         return out
 
+    def ledger_alive_view(self, limit: int = 4000) -> Dict[str, Dict[str, Any]]:
+        """账本里**自称活着**的全部单（NEW / PARTIALLY_FILLED / SENT）。
+
+        ★ 为什么必须单开一个方法，而不是复用 `ledger_view`（2026-12-09 T213）：
+          `ledger_view` 是「最近 500 行」的时间窗视图，给一致性判定做轻量查询用。
+          但漂移扫描拿它当「账本全貌」是**错的**：实测生产账本 1134 行、
+          154 张自称活着的人工单里有 **150 张落在 500 名之外** —— 扫描
+          根本看不见它们，于是它们永远不会被发现、也永远不会被退休。
+          一个为了省内存的 LIMIT 静默地把正确性截断了。
+
+        ★ 为什么按 status 过滤而不是放大 limit：活单天然是有界的（正常只有几张
+          到几十张），而历史行会无限增长（1134 且每天 +N）。按状态取才是
+          「要什么取什么」，limit 只是最后的保险丝。
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT client_id, status, thesis_id, side, reduce_only, origin"
+                " FROM order_ledger WHERE UPPER(status) IN"
+                " ('SENDING','NEW','PARTIALLY_FILLED')"
+                " ORDER BY updated_ts DESC LIMIT ?", (int(limit),)).fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            out[str(r[0])] = {"status": str(r[1] or ""),
+                              "thesis_id": str(r[2] or ""),
+                              "side": str(r[3] or ""),
+                              "reduce_only": bool(r[4]),
+                              "origin": str(r[5] or "")}
+        return out
     def ledger_set_status(self, client_id: str, status: str, *,
                           ts: int = 0) -> bool:
         """只改状态的窄口子（成交/撤单/过期回写用）。

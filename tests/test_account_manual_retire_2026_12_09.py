@@ -212,3 +212,42 @@ def test_误退休后交易所再报它活着会自愈(tmp_path):
     row = svc.store.ledger_row("aos_A")
     assert row["status"] == "NEW"
     assert row["origin"] == "MANUAL", "自愈时归属被改成 SYSTEM 了"
+
+
+def test_淹没在500行之外的人工单仍能被退休(tmp_path):
+    """★ 第二层缺陷（2026-12-09 上线后实测发现）：
+
+    `ledger_view()` 是「最近 500 行」的时间窗视图。生产账本 1134 行，
+    154 张自称活着的人工单里 **150 张落在 500 名之外** —— 漂移扫描
+    根本看不见它们，于是它们永不退休、永不被人发现。
+    一个为了省内存的 LIMIT 静默地把正确性截断了。
+
+    这条测试把「老的人工单 + 600 行新流水」摆出来：用 ledger_view(500)
+    它落在窗口外（看不见），用 ledger_alive_view() 它必须在窗口内。
+    """
+    svc = _svc(tmp_path, [], alive=[], fresh=False)
+    # 老的人工单：最早更新 → 一定落在「最近 500 行」之外
+    svc.store.ledger_upsert(client_id="aos_OLD", origin="MANUAL",
+                            purpose="人工", thesis_id="", symbol="BTCUSDT",
+                            side="BUY", otype="LIMIT", qty=0.5, price=100.0,
+                            stop_price=0.0, reduce_only=False,
+                            status="NEW", ts=1, raw={})
+    # 600 行更新的历史流水（把老的挤出时间窗）
+    for i in range(600):
+        svc.store.ledger_upsert(client_id="AI-old-%d" % i, origin="SYSTEM",
+                                purpose="engine", thesis_id="", symbol="BTCUSDT",
+                                side="SELL", otype="LIMIT", qty=0.1, price=100.0,
+                                stop_price=0.0, reduce_only=False,
+                                status="FILLED", ts=1000 + i, raw={})
+    # 前提自证：它确实被时间窗挡住了（否则这条测试测不到那个缺陷）
+    assert "aos_OLD" not in svc.store.ledger_view(500), (
+        "前提不成立：aos_OLD 还在 ledger_view 的窗口内，测不到那个缺陷")
+    assert "aos_OLD" in svc.store.ledger_alive_view(), (
+        "活单视图漏掉了它 —— 那它永远不会被退休")
+
+    svc.mirror.apply_orders([])
+    svc.mirror.note_poll_ok()
+    out = svc.verify_invariants()
+    assert out["manual_retired"] == ["aos_OLD"], (
+        "被 LIMIT 挡在窗口外的幽灵单没有被退休")
+    assert svc.store.ledger_row("aos_OLD")["status"] == "GONE"

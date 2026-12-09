@@ -230,7 +230,16 @@ class AccountService:
         Returns: `{"ghost": [...], "unknown": [...], "alive": [...], "ok": bool}`
         """
         f = self.facts()
-        ledger_alive = {cid for cid, row in (f.ledger or {}).items()
+        # ★★ 2026-12-09（T213）：这里必须用**活单完整视图**，不能用 f.ledger。
+        #
+        #   `f.ledger` 来自 `store.ledger_view()` —— 一个「最近 500 行」的
+        #   时间窗视图。生产实测 1134 行账本里，154 张自称活着的人工单
+        #   有 150 张落在 500 名之外：扫描看不见它们，它们就永远不退休、
+        #   也永远不被任何人发现。`LIMIT` 是为了省内存，但它静默地
+        #   把正确性截断了 —— 这类「看起来在工作、其实只看了一部分」
+        #   是本项目最容易长期潜伏的缺陷形状。
+        ledger_rows = self.store.ledger_alive_view()
+        ledger_alive = {cid for cid, row in (ledger_rows or {}).items()
                         if str(row.get("status") or "").upper()
                         in CN.ALIVE_CONFIRMED}
         ex_alive = set(f.exchange_alive or set())
@@ -250,7 +259,7 @@ class AccountService:
         #     账本对它唯一要回答的问题是"它还占不占额度"。
         retired = []
         if emit:
-            retired = self._retire_manual_ghosts(ghost, f)
+            retired = self._retire_manual_ghosts(ghost, f, ledger_rows)
             if retired:
                 ghost = [c for c in ghost if c not in retired]
 
@@ -288,7 +297,7 @@ class AccountService:
         self.stats["drift_ghost"] = len(ghost)
         self.stats["drift_unknown"] = len(unknown)
         self.stats["manual_retired"] = len(retired)
-        self.stats["manual_orders"] = _count_manual(f.ledger) + len(registered)
+        self.stats["manual_orders"] = _count_manual(ledger_rows) + len(registered)
 
         # ★★ 只在漂移**特征变化**时发事件（2026-12-01 上线后发现）。
         #
@@ -318,7 +327,7 @@ class AccountService:
                 logger.debug("[账户] 漂移事件落库失败", exc_info=True)
         return out
 
-    def _retire_manual_ghosts(self, ghost, facts) -> List[str]:
+    def _retire_manual_ghosts(self, ghost, facts, ledger_rows=None) -> List[str]:
         """把「账本说活、交易所挂单簿里已没有」的**人工单**行收敛成 GONE。
 
         ★ 为什么必须有（2026-12-09 T213 生产实测）：
@@ -345,7 +354,10 @@ class AccountService:
 
         Args:
             ghost: verify_invariants 算出的「账本活、交易所没有」集合。
-            facts: 同一轮的事实快照（只读，用来查 origin 与新鲜度）。
+            facts: 同一轮的事实快照（只读，用来查新鲜度）。
+            ledger_rows: 本轮算 ghost 用的那份活单视图（含 origin）。
+                ★ 必须与算 ghost 用的是同一份数据，否则会出现「ghost 里有它、
+                  这份里没有」的错位，于是该退休的不退休（静默漏修）。
 
         Returns: 被退休的 client_id 列表（顺序稳定，便于测试与签名比较）。
         """
@@ -356,9 +368,10 @@ class AccountService:
             # 挂单簿不新鲜 → 一律不动账本。宁可让幽灵多挂一会，
             # 也不能拿「不知道」去把用户的单判死。
             return []
+        rows = ledger_rows if ledger_rows is not None else (facts.ledger or {})
         out: List[str] = []
         for cid in ghost:
-            row = facts.ledger_row(cid)
+            row = dict(rows.get(str(cid)) or {})
             if str(row.get("origin") or "") != _ORIGIN_MANUAL:
                 continue                       # SYSTEM 的幽灵留给对账链路判
             try:

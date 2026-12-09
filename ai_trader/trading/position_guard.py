@@ -33,6 +33,7 @@ from .policy import (
 #:   不许在别处再写 `getattr(tcfg, "surge_amplitude_pts", ...)` ——
 #:   那正是三份解析的来源。
 from .policy import surge_amplitude_pts as _surge_pts
+from .policy import surge_amplitude_pts_manual as _surge_pts_manual
 
 # 决策动作
 HOLD = "HOLD"
@@ -463,11 +464,21 @@ def amplitude_tp(direction: str, bar_open: float, bar_high: float,
 
 
 def surge_tp(feed: Any, direction: str, entry: float,
-             tcfg: Any = None) -> Optional[float]:
-    """5m 单根顺向振幅止盈的**唯一入口**（人工仓 / 系统仓共用这一份）。
+             tcfg: Any = None, manual: bool = False) -> Optional[float]:
+    """5m 单根顺向振幅止盈的**唯一入口**（人工仓 / 系统仓共用这一份实现）。
 
     用户 2026-11-30：「接到所有持仓，不管是人工还是系统单。」
     两份实现必然漂移，所以引擎里两个调用点都走这里。
+
+    ★ 门槛**按仓主分两把尺子**（用户 2026-12-09 裁决）：
+        · 系统仓：`policy.SURGE_AMPLITUDE_PTS`（600）；
+        · 人工仓（接管仓）：`policy.SURGE_AMPLITUDE_PTS_MANUAL`（900），
+          用户原话「如果是人工单，这个值改成900立即止盈！系统单的值不变！」
+      实现仍是一份，只是门槛来源不同 —— 这样「两把尺子」不会变成两份代码。
+
+    Args:
+        manual: True 表示这是**人工仓/接管仓**。默认 False（系统仓），
+            以保证漏传参数的调用点退回系统仓口径，而不是悄悄放宽到 900。
 
     ★ 取的是**正在形成**的那根 5m（`feed.agg.current(300000)`），不是收盘后
       的历史 K：等收盘就把最肥的一段还回去了，这条规则的全部价值在「不等」。
@@ -487,7 +498,7 @@ def surge_tp(feed: Any, direction: str, entry: float,
     # ★ P2-b：解析只走 `policy.surge_amplitude_pts`。
     #   原来这里是一段手写的 getattr + 兜底，和 `trail_tp` 的百分比兜底
     #   构成「同一事实两个来源」：配置没了就一边退回 600、一边退回 238。
-    pts = _surge_pts(tcfg)
+    pts = _surge_pts_manual(tcfg) if manual else _surge_pts(tcfg)
     try:
         return amplitude_tp(
             direction,

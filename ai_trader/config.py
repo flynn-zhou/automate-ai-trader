@@ -9,7 +9,8 @@ from typing import List
 
 import yaml
 
-from .trading.policy import SURGE_AMPLITUDE_PTS, SURPRISE_PTS
+from .trading.policy import (SURGE_AMPLITUDE_PTS, SURGE_AMPLITUDE_PTS_MANUAL,
+                             SURPRISE_PTS)
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,8 @@ DEFAULT_SURPRISE_PTS = SURPRISE_PTS
 #: 5m 单根顺向**振幅**止盈阈值（点）。用户 2026-11-30 定 600，
 #: 语义见 `TradingCfg.surge_amplitude_pts` 的注释（与 surprise_pts 不同判据）。
 DEFAULT_SURGE_AMPLITUDE_PTS = SURGE_AMPLITUDE_PTS
+#: 人工仓专用（用户 2026-12-09 裁决：人工单 900，系统单不变）。
+DEFAULT_SURGE_AMPLITUDE_PTS_MANUAL = SURGE_AMPLITUDE_PTS_MANUAL
 
 
 @dataclass
@@ -280,6 +283,15 @@ class TradingCfg:
     #:   同一根 K 线在两条链上有两个判据是**故意的**，不是"同一事实两个来源"：
     #:   它们判的不是同一件事（收盘确认 vs 盘中抢跑）。
     surge_amplitude_pts: float = DEFAULT_SURGE_AMPLITUDE_PTS
+    #: ★★ 人工仓（接管仓）专用的 5m 单根振幅止盈门槛（点）。
+    #:
+    #:   用户 2026-12-09 裁决：「如果是人工单，这个值改成900立即止盈！
+    #:   系统单的值不变！」
+    #:
+    #:   系统仓用上面的 `surge_amplitude_pts`（600），人工仓用这个（900）。
+    #:   解析入口是 `policy.surge_amplitude_pts_manual()` —— 别在调用点自己
+    #:   getattr，那会绕开「绝不返回 0/None」的保证。
+    surge_amplitude_pts_manual: float = DEFAULT_SURGE_AMPLITUDE_PTS_MANUAL
     max_hold_bars: int = 600          # 仅在没有 σ 数据时的兜底
     max_hold_hours: float = 24.0      # 持仓硬上限（小时），远超则强平
     reach_min_bars: int = 60          # 可达性门：目标至少要能在这个根数内被行情够到         # 3s 桶数 = 30 分钟

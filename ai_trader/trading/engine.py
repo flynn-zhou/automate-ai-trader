@@ -6601,8 +6601,10 @@ class DecisionEngine:
         #   「一到 600 点就平仓，别等收盘」——所以放在守卫判定**之前**：
         #   它比 P0/P2/P3 都更需要抢时间，晚一个 tick 就是几十点。
         #   人工仓与系统仓共用 `position_guard.surge_tp` 一份实现。
+        # ★★ 2026-12-09 用户裁决：人工仓用 900 点尺子（系统仓仍 600）。
+        #   manual=True 只在**这一处**传 —— 那里是 `_adopted_close`（接管仓）。
         _amp = _pg_surge_tp(getattr(self, "feed", None), side, entry,
-                            getattr(self, "tcfg", None))
+                            getattr(self, "tcfg", None), manual=True)
         if _amp is not None:
             logger.warning("[接管] 5m 单根顺向振幅 %.0f 点 → 立即止盈（不等收盘）",
                            _amp)

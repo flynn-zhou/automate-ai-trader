@@ -85,6 +85,40 @@ def surge_amplitude_pts(tcfg=None) -> float:
         pass
     return float(SURGE_AMPLITUDE_PTS)
 
+
+#: ★★ 人工仓（接管仓）专用的 5m 单根顺向振幅止盈门槛（点）。
+#:
+#:   用户 2026-12-09 裁决（原话）：「人工单的止盈有一个是5m涨幅超过500还是600
+#:   立即止盈，我想改一下，如果是人工单，这个值改成900立即止盈！系统单的值
+#:   不变！」
+#:
+#:   为什么人工仓要更宽：接管仓的入场价是**用户自己的**成交价。系统的 600 点
+#:   尺子量的是「这一根走了多远」，而用户手工单往往是在一段行情中途进的，
+#:   同样的 600 点对他意味着更小的净利；900 点留更多空间。
+#:
+#:   ★ 两个值故意分开定义、分开解析（见 `surge_amplitude_pts_manual`），
+#:     不合并成一个带默认参数的函数：合并之后调用点只要少传一个参数，
+#:     人工仓就会静默退回 600 —— 那正是本项目反复出事的形状。
+SURGE_AMPLITUDE_PTS_MANUAL = 900.0
+
+
+def surge_amplitude_pts_manual(tcfg=None) -> float:
+    """人工仓（接管仓）的振幅止盈门槛。语义同 `surge_amplitude_pts`。
+
+    解析顺序：`tcfg.surge_amplitude_pts_manual`（>0）→ `SURGE_AMPLITUDE_PTS_MANUAL`。
+    **绝不返回 0 / None / 负值**（0 在 `amplitude_tp` 里等于「永不触发」）。
+    """
+    try:
+        if tcfg is not None:
+            v = getattr(tcfg, "surge_amplitude_pts_manual", None)
+            if v is not None:
+                fv = float(v)
+                if fv > 0:
+                    return fv
+    except (TypeError, ValueError):
+        pass
+    return float(SURGE_AMPLITUDE_PTS_MANUAL)
+
 #: 收盘后的意外波动门槛（点）。它与 `SURGE_AMPLITUDE_PTS` 是**两套口径**，
 #: 故意不合并：尖峰止盈是在盘中抢时间（形成中的极值），
 #: 这个是收盘后给状态机判「这根算不算意外」用的（close − open）。

@@ -568,12 +568,37 @@ class PendingThesisStore:
             % (cols2, marks2, sets2), [row["thesis_id"]] + vals)
         self._conn.commit()
 
-    def set_fill(self, thesis_id: str, ts: int, price: float) -> None:
+    def set_fill(self, thesis_id: str, ts: int, price: float) -> bool:
+        """写成交事实。**首次成交才写**，已有 filled_ts 的行不再改写。
+
+        返回 True = 本次写入了（这行原来没有成交时刻）；
+             False = 已有成交时刻，保持原值不动（本次什么都没做）。
+
+        ★★ 2026-12-09 改成 first-wins（原来是无条件 UPDATE）。
+
+        事故：12-09 那笔 15m反包K 做空，`filled_ts` 本来是 01:15:08，
+        到 02:11 被一条**过期的重复认领**改写成了 02:11:45 —— 同一行
+        同时还被写进了别人仓的出场价（net_r -5.3185 就是这么来的）。
+        `filled_ts` 的语义是「这一笔**成交**于何时」，不是「最后一次有人
+        碰它是什么时候」；被改写之后它同时指代两件不同的事，而 engine 里
+        多处拿它当「落过账的持久化证据」用（见 engine.py:1355 附近）。
+        改成 first-wins 之后，重复认领即便漏过了认领闸，也**写不动**这条事实。
+
+        ★ 为什么不做成「保留最早、价格取最新」：filled_price 必须与
+        filled_ts 描述**同一次**成交，否则又是一条自相矛盾的事实。
+        部分成交的增量由 trades 表的多条 lot 表达，不由这一列表达。
+        """
+        _row = self._conn.execute(
+            "SELECT filled_ts FROM pending_theses WHERE thesis_id=?",
+            (thesis_id,)).fetchone()
+        if _row and int(_row[0] or 0) > 0:
+            return False
         self._conn.execute(
             "UPDATE pending_theses SET filled_ts=?, filled_price=?, "
             "updated_ts=? WHERE thesis_id=?", (int(ts), float(price),
                                                int(time.time() * 1000), thesis_id))
         self._conn.commit()
+        return True
 
     def set_exit(self, thesis_id: str, ts: int, price: float, net_r: float,
                  note: str = "", priced: Optional[bool] = None) -> None:

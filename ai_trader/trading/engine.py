@@ -10784,32 +10784,33 @@ class DecisionEngine:
                                    % (tid, _cw_lev.deny_reason),
                                    key="cancel_warrant_denied", min_gap_s=3600)
                         return False, None, _cw_lev.deny_reason
-                    n = await self._clear_foreign_orders(tid, warrant=_cw_lev)
-                    logger.warning(
-                        "[挂单] %s 杠杆 %.1f 倍被外来挂单挡住，已撤 %d 张占位单后重设",
-                        tid, lev, n)
-                    if n:
-                        status = await setter(lev)
-                elif status == "skipped_position":
-                    n = await self._clear_foreign_orders(tid, include_own=True,
-                                                         warrant=_cw_lev)
-                    logger.warning(
-                        "[挂单] %s 有持仓，杠杆 %.1f 倍需先腾保证金："
-                        "已撤 %d 张占保证金挂单（reduceOnly 保护单保留）后重设",
-                        tid, lev, n)
-                    if n:
-                        status = await setter(lev)
-                    if status not in ("set", "same"):
-                        logger.error(
-                            "[挂单] %s 杠杆收敛失败（返回 %s，目标 %.1f 倍）："
-                            "仓自身占的保证金腾不出来，本轮不开仓",
-                            tid, status, lev)
-                        self.db.log_risk(
-                            "leverage_not_converged",
-                            "%s: 目标 lev=%.1f，set_leverage 返回 %s，"
-                            "已撤 %d 张挂单仍失败 → 跳过开仓（止损在爆仓价外，"
-                            "开了也没有保护）" % (tid, lev, status, n))
-                        return False, None, "杠杆未收敛到 %.1f 倍" % lev
+                    # ★★ 2026-12-09 用户裁决（原话）：「授权收紧的前提是无论如何
+                    #   系统的决策不要停止，如果挂不出单，执行链路写明原因」，
+                    #   并选定选项 **(b)：放弃这一笔，把原因写进执行链路失败原因**。
+                    #
+                    #   所以这里**不再撤销任何挂单**（尤其是用户手工挂的那些）。
+                    #   以前这里是 `_clear_foreign_orders(...)` —— 为了把杠杆降到
+                    #   目标倍数，把这个账户上所有"外来"挂单全清掉。2026-12-01
+                    #   就因此把用户两张低位做多单在一秒内撤光（注释在 12-01 那段
+                    #   里有完整记录），2026-12-09 14:45 又撤了两张
+                    #   （aos_GI5MEXNwirS9jlmjtdUt / aos_zxig2CdFd2wy0vsKIHl9）。
+                    #
+                    #   现在的口径：交易所不接受在挂单占着保证金时下调杠杆 ——
+                    #   那是**我们自己的约束**，代价不该由用户的挂单承担。
+                    #   降不了杠杆就放弃这一笔，并把原因写进执行链路。
+                    why_lev = (
+                        "杠杆未收敛到 %.1f 倍（%s 挡住，按 2026-12-09 裁决"
+                        "不撤销任何挂单）→ 放弃这一笔开仓"
+                        % (lev, "有挂单占用保证金" if status == "skipped_orders"
+                           else "仓位自身占用保证金"))
+                    logger.warning("[挂单] %s %s", tid, why_lev)
+                    self.db.log_risk("leverage_not_converged",
+                                     "%s: 目标 lev=%.1f，返回 %s，未撤任何挂单"
+                                     " → 放弃开仓" % (tid, lev, status))
+                    self._push("【放弃开仓】杠杆未收敛",
+                               "%s\n%s" % (tid, why_lev),
+                               key="leverage_not_converged", min_gap_s=3600)
+                    return False, None, why_lev
                 logger.info("[挂单] %s 杠杆处置：%s（目标 %.1f 倍，"
                             "止损 %.3f%%，安全上限见 sizing）",
                             tid, status or "set", lev,

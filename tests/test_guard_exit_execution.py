@@ -513,18 +513,18 @@ def test_5m单根尖峰止盈对人工仓仍然生效():
     st, b15, calls = _adopted_engine(entry=entry, stop=42000.0,
                                      side="long", qty=0.04, price=0.0)
     st.adopted_pos["best"] = entry + 100.0     # 峰值不高，先排除回撤那套
-    # ★ 2026-12-09 用户裁决：人工仓门槛改为 **900 点**（系统仓仍 600）。
-    #   所以这里用 950 点验证"规则仍然生效"；700 点的反向断言见下一条测试。
-    st.feed = _Feed(_Bar5m(43000.0, 43950.0, 42980.0))
+    # ★ 2026-12-09 用户裁决：人工仓门槛改为 **1100 点**（系统仓 600）。
+    #   所以这里用 1150 点验证"规则仍然生效"；700 点的反向断言见下一条测试。
+    st.feed = _Feed(_Bar5m(43000.0, 44150.0, 42980.0))
     _run(E.DecisionEngine._step_adopted_exit(
-        st, {}, b15, 43950.0, 1795027000000))
+        st, {}, b15, 44150.0, 1795027000000))
     reasons = [c["reason"] for c in calls["closed"]]
     assert reasons, "5m 单根尖峰止盈失效了 —— 这条是用户明确要保留的"
     assert any("振幅" in r for r in reasons), \
         "平仓原因不是 5m 尖峰振幅：%r" % (reasons,)
 
 
-def test_人工仓七百点不再止盈_门槛已改为九百():
+def test_人工仓七百点不再止盈_门槛已改为一千一():
     """★ 2026-12-09 用户裁决：「如果是人工单，这个值改成900立即止盈！」
 
     这条钉住的是**改动的实质**：700 点过去会平，现在不该平了。
@@ -534,13 +534,13 @@ def test_人工仓七百点不再止盈_门槛已改为九百():
     st, b15, calls = _adopted_engine(entry=entry, stop=42000.0,
                                      side="long", qty=0.04, price=0.0)
     st.adopted_pos["best"] = entry + 100.0
-    # 顺向 700 点：≥ 系统仓 600，但 < 人工仓 900
+    # 顺向 700 点：≥ 系统仓 600，但 < 人工仓 1100
     st.feed = _Feed(_Bar5m(43000.0, 43700.0, 42980.0))
     _run(E.DecisionEngine._step_adopted_exit(
         st, {}, b15, 43700.0, 1795027000000))
     reasons = [c["reason"] for c in calls["closed"]]
     assert not any("振幅" in r for r in reasons), \
-        "人工仓 700 点就止盈了 —— 门槛没改成 900：%r" % (reasons,)
+        "人工仓 700 点就止盈了 —— 门槛没改成 1100：%r" % (reasons,)
 def test_引擎里不许再引用trail_tp():
     """★★ 结构性保证：MFE 回撤止盈删掉之后，**不许再被接回来**。
 

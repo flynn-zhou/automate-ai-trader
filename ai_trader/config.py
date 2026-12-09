@@ -285,8 +285,7 @@ class TradingCfg:
     surge_amplitude_pts: float = DEFAULT_SURGE_AMPLITUDE_PTS
     #: ★★ 人工仓（接管仓）专用的 5m 单根振幅止盈门槛（点）。
     #:
-    #:   用户 2026-12-09 裁决：「如果是人工单，这个值改成900立即止盈！
-    #:   系统单的值不变！」
+    #:   用户 2026-12-09 裁决：「人工仓止盈门槛改成1100点，系统原先700改600点！」
     #:
     #:   系统仓用上面的 `surge_amplitude_pts`（600），人工仓用这个（900）。
     #:   解析入口是 `policy.surge_amplitude_pts_manual()` —— 别在调用点自己

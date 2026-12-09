@@ -90,7 +90,7 @@ def surge_amplitude_pts(tcfg=None) -> float:
 #:
 #:   用户 2026-12-09 裁决（原话）：「人工单的止盈有一个是5m涨幅超过500还是600
 #:   立即止盈，我想改一下，如果是人工单，这个值改成900立即止盈！系统单的值
-#:   不变！」
+#:   不变！」→ 同日再改：「人工仓止盈门槛改成1100点，系统原先700改600点！」
 #:
 #:   为什么人工仓要更宽：接管仓的入场价是**用户自己的**成交价。系统的 600 点
 #:   尺子量的是「这一根走了多远」，而用户手工单往往是在一段行情中途进的，
@@ -99,7 +99,7 @@ def surge_amplitude_pts(tcfg=None) -> float:
 #:   ★ 两个值故意分开定义、分开解析（见 `surge_amplitude_pts_manual`），
 #:     不合并成一个带默认参数的函数：合并之后调用点只要少传一个参数，
 #:     人工仓就会静默退回 600 —— 那正是本项目反复出事的形状。
-SURGE_AMPLITUDE_PTS_MANUAL = 900.0
+SURGE_AMPLITUDE_PTS_MANUAL = 1100.0
 
 
 def surge_amplitude_pts_manual(tcfg=None) -> float:

@@ -46,9 +46,9 @@ def _feed(move):
 
 def test_默认常量_系统600_人工900():
     assert P.SURGE_AMPLITUDE_PTS == 600.0
-    assert P.SURGE_AMPLITUDE_PTS_MANUAL == 900.0
+    assert P.SURGE_AMPLITUDE_PTS_MANUAL == 1100.0
     assert P.surge_amplitude_pts() == 600.0
-    assert P.surge_amplitude_pts_manual() == 900.0
+    assert P.surge_amplitude_pts_manual() == 1100.0
 
 
 def test_人工仓七百点不平_系统仓七百点平():
@@ -56,11 +56,11 @@ def test_人工仓七百点不平_系统仓七百点平():
     sys_hit = surge_tp(f, "short", 48000.0, None, manual=False)
     man_hit = surge_tp(f, "short", 48000.0, None, manual=True)
     assert sys_hit == pytest.approx(700.0), "系统仓 700 点必须止盈"
-    assert man_hit is None, "人工仓 700 点不该止盈（门槛 900）—— 顺手改了系统单？"
+    assert man_hit is None, "人工仓 700 点不该止盈（门槛 1100）—— 顺手改了系统单？"
 
 
-def test_人工仓九百点要平():
-    assert surge_tp(_feed(900.0), "short", 48000.0, None, manual=True) == pytest.approx(900.0)
+def test_人工仓一千一百点要平():
+    assert surge_tp(_feed(1100.0), "short", 48000.0, None, manual=True) == pytest.approx(1100.0)
 
 
 def test_漏传manual时按系统仓600_不许悄悄放宽():
@@ -69,21 +69,21 @@ def test_漏传manual时按系统仓600_不许悄悄放宽():
 
 
 def test_配置可覆盖人工仓门槛():
-    cfg = types.SimpleNamespace(surge_amplitude_pts_manual=1200.0)
-    assert P.surge_amplitude_pts_manual(cfg) == 1200.0
-    assert surge_tp(_feed(1000.0), "short", 48000.0, cfg, manual=True) is None
-    assert surge_tp(_feed(1250.0), "short", 48000.0, cfg, manual=True) == pytest.approx(1250.0)
+    cfg = types.SimpleNamespace(surge_amplitude_pts_manual=1400.0)
+    assert P.surge_amplitude_pts_manual(cfg) == 1400.0
+    assert surge_tp(_feed(1200.0), "short", 48000.0, cfg, manual=True) is None
+    assert surge_tp(_feed(1450.0), "short", 48000.0, cfg, manual=True) == pytest.approx(1450.0)
 
 
 def test_人工仓门槛不接受零值_否则等于永不触发():
     cfg = types.SimpleNamespace(surge_amplitude_pts_manual=0.0)
-    assert P.surge_amplitude_pts_manual(cfg) == 900.0
+    assert P.surge_amplitude_pts_manual(cfg) == 1100.0
     bad = types.SimpleNamespace(surge_amplitude_pts_manual="x")
-    assert P.surge_amplitude_pts_manual(bad) == 900.0
+    assert P.surge_amplitude_pts_manual(bad) == 1100.0
 
 
 def test_两把尺子互不影响():
     cfg = types.SimpleNamespace(surge_amplitude_pts=500.0,
-                                surge_amplitude_pts_manual=900.0)
+                                surge_amplitude_pts_manual=1100.0)
     assert P.surge_amplitude_pts(cfg) == 500.0
-    assert P.surge_amplitude_pts_manual(cfg) == 900.0
+    assert P.surge_amplitude_pts_manual(cfg) == 1100.0

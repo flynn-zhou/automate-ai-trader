@@ -286,11 +286,13 @@ def test_gate_is_wired_after_sizing_and_before_placing():
     """
     st = _env(_Ex([500.0]))
     for name in ("_gate_pending_unattended",
+                 "_gate_pending_same_dir",
                  "_gate_pending_single_position", "_gate_pending_size"):
         setattr(st, name, getattr(E.DecisionEngine, name).__get__(st))
     r = E.DecisionEngine._pending_router(st)
     names = r.gate_names()
     assert names == ["_gate_pending_unattended",
+                     "_gate_pending_same_dir",
                      "_gate_pending_single_position", "_gate_pending_size",
                      "_gate_pending_margin"], (
         "闸门顺序变了（保证金闸必须排在仓位闸之后、下单之前）：%r" % (names,))

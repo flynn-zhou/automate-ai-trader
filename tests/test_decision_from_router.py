@@ -167,7 +167,9 @@ def _place_engine_stub(can_open=True, place_err=""):
     st._last_route = None
 
     for name in ("_pending_place", "_pending_router",
-                 "_gate_pending_unattended", "_gate_pending_single_position",
+                 # 2026-12-09 T207：同向多单限制闸进链，桩必须绑。
+                 "_gate_pending_unattended", "_gate_pending_same_dir",
+                 "_gate_pending_single_position",
         "_gate_pending_size",
             # MGN-2（2026-11-25）：可用保证金闸排在仓位闸之后（要用它的手数）。
             "_gate_pending_margin", "_pending_need_margin",

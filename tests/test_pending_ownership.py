@@ -96,6 +96,9 @@ _ENGINE_METHODS = ("_is_adopted", "_pending_place", "_pending_close",
                    # 只负责拼 EntryIntent，真正跑闸门/下单的是这四个。
                    # 不绑它们，桩上的 `_pending_place` 就调不到产品代码。
                    "_pending_router", "_gate_pending_unattended",
+                   # 2026-12-09 T207：同向多单限制闸进了路由链，桩必须绑，
+                   # 否则 _pending_place 在桩上就调不到产品代码。
+                   "_gate_pending_same_dir",
                    "_gate_pending_single_position", "_gate_pending_size",
         "_place_pending_order",
                    # MGN-2：可用保证金闸要先跳过（桩上没有 available_margin）。

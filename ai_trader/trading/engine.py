@@ -9998,6 +9998,7 @@ class DecisionEngine:
         """
         return OrderRouter(
             gates=[self._gate_pending_unattended,
+                   self._gate_pending_same_dir,
                    self._gate_pending_single_position,
                    self._gate_pending_size,
                    self._gate_pending_margin],
@@ -10020,6 +10021,98 @@ class DecisionEngine:
         self._push("【拒单】被安全闸拦下", "%s\n%s" % (intent.thesis_id, g_why),
                    key="pending_blocked_by_guard", min_gap_s=3600)
         return GateResult(gate=GATE_UNATTENDED, ok=False, detail=str(g_why or ""))
+
+    #: 同向同时存活的挂单上限（2026-12-09 用户裁决「策略参数：要限制同向多单」）。
+    #:
+    #: 事故形状：同一波里两根不同的 15m K 各出一个空单计划，限价 47585.6 与
+    #: 47528.6（相差 57 点），各 0.02 —— 等于把「一个观点」下了两次注，合起来
+    #: 0.04。用户原话：「两单0.02BTC的空限价单，价格相差在100以内」。
+    #:
+    #: 这不是去重失效：去重合并的是**同一根 bar**上的重复计划，这两条分属
+    #: 1796796900000 与 1796764800000，是两个合法的独立信号。所以要拦的是
+    #: 「同向累积暴露」，不是「重复」。
+    #:
+    #: 两个判据，任一触发就拒：
+    #:   1. 同向活着的挂单已达上限（默认 2 张）；
+    #:   2. 与某张同向活单的限价相差不到 `SAME_DIR_MIN_GAP_PTS`（默认 100 点）
+    #:      —— 保留**先挂出去的那张**，新来的让位。
+    #:
+    #: 参数可用 cfg 覆盖：`trading.max_same_dir_live` /
+    #: `trading.same_dir_min_gap_pts`（缺省走常量）。
+    MAX_SAME_DIR_LIVE = 2
+    SAME_DIR_MIN_GAP_PTS = 100.0
+
+    async def _gate_pending_same_dir(self, intent, ctx) -> Optional[GateResult]:
+        """同向多单限制：不许把同一个观点下两次注（2026-12-09 用户裁决）。
+
+        只对**开仓**生效；撤单/平仓不过这道闸（同 `_gate_pending_unattended`）。
+
+        ★ 读的是 `pending_theses` 里还没进终态的行（`live()`），不读内存：
+          用户随时可能在交易所手工撤单/加单，拿内存当依据就是今天一整天
+          那些"对不上"的来源。这里的判据只关心「系统自己还打算挂几张」，
+          所以用计划表是对的；真实敞口由 `_gate_pending_margin` 与对账负责。
+        """
+        try:
+            store = getattr(self, "pending", None) or getattr(self, "pending_store", None)
+            if store is None:
+                return None
+            side = str(getattr(intent, "side", "") or "").upper()
+            if not side:
+                return None
+            want_px = float(getattr(intent, "entry", 0.0) or 0.0)
+            tid = str(getattr(intent, "thesis_id", "") or "")
+            # 参数优先级：cfg 覆盖 > 类常量 > 内置缺省。
+            # 一律 getattr 兜底：单测桩是 SimpleNamespace，取不到类属性；
+            # 「取不到就当作没配」比 AttributeError 更合适。
+            cap = (int(getattr(self.tcfg, "max_same_dir_live", 0) or 0)
+                   or int(getattr(self, "MAX_SAME_DIR_LIVE", 0) or 0) or 2)
+            gap = float(getattr(self.tcfg, "same_dir_min_gap_pts", 0.0) or 0.0)
+            if gap <= 0:
+                gap = float(getattr(self, "SAME_DIR_MIN_GAP_PTS", 0.0) or 0.0) or 100.0
+            rows = [r for r in (store.live() or [])
+                    if str(r.get("side", "") or "").upper() == side
+                    and str(r.get("thesis_id", "")) != tid]
+            live_n = len(rows)
+            if live_n >= cap:
+                why = ("同向（%s）已有 %d 张挂单存活（上限 %d），本单不挂：%s"
+                       % (side, live_n, cap,
+                          "、".join(str(r.get("thesis_id", ""))[:40] for r in rows[:4])))
+                logger.warning("[挂单] %s %s", tid, why)
+                self.db.log_risk("pending_same_dir_capped", "%s: %s" % (tid, why))
+                self._push("【同向上限】本单不挂", "%s\n%s" % (tid, why),
+                           key="pending_same_dir_capped", min_gap_s=3600)
+                return GateResult(gate=GATE_SIZING, ok=False, detail=why)
+            if want_px > 0:
+                for r in rows:
+                    try:
+                        px = float(r.get("entry") or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if px <= 0:
+                        continue
+                    if abs(px - want_px) < gap:
+                        why = ("与同向已挂单 %s 的限价 %.1f 相差仅 %.1f 点"
+                               "（阈值 %.0f）→ 保留先挂的那张，本单不挂"
+                               % (str(r.get("thesis_id", ""))[:40], px,
+                                  abs(px - want_px), gap))
+                        logger.warning("[挂单] %s %s", tid, why)
+                        self.db.log_risk("pending_same_dir_too_close",
+                                         "%s: %s" % (tid, why))
+                        self._push("【同向过近】本单不挂", "%s\n%s" % (tid, why),
+                                   key="pending_same_dir_too_close", min_gap_s=3600)
+                        return GateResult(gate=GATE_SIZING, ok=False, detail=why)
+        except Exception as e:                                  # noqa: BLE001
+            # 判不出来就放行：这条闸是"少下注"，误拦会丢掉真实信号；
+            # 但必须留痕，别让它安静失效 ——「安全闸静默失效」正是本项目
+            # 反复出事的那类形状（闸还在，只是不再管用）。
+            logger.error("[挂单] 同向限制判定失败，放行本单：%s", e)
+            try:
+                self.db.log_risk("pending_same_dir_check_failed",
+                                 "%s: %s" % (getattr(intent, "thesis_id", ""),
+                                             str(e)[:200]))
+            except Exception:                               # noqa: BLE001
+                pass
+        return GateResult(gate=GATE_SIZING, ok=True)
 
     async def _gate_pending_single_position(self, intent, ctx):
         """单仓门：**已有持仓时不许再开反包K**（SPEC §2.7 方案A）。
@@ -10772,6 +10865,40 @@ class DecisionEngine:
                     getattr(order, "status", ""))
         self.db.log_risk("pending_placed",
                          "%s %s %.6f @ %.1f" % (tid, api_side, qty, intent.entry))
+        # ★★ 2026-12-09（T206 用户要求）：**挂单必须落 orders 表**。
+        #
+        #   事故现场：生产 orders 表全表只有 16 行，最新一行 12-09 02:11:46，
+        #   而且全是 `AI-CLOSE-*` 平仓单。14:45 之后系统明明挂了入场限价单、
+        #   止盈单（AI-TPT-）、地板单（AI-SLP-），orders 表**一行都没有** ——
+        #   因为 `log_order` 全仓只有两个调用点：`_open`（市价开仓）和
+        #   `_close`（AI-CLOSE）。挂单这条路从来没写过。
+        #
+        #   代价不是"少一张表"：本地没有订单账之后，
+        #     · "这张单是谁的"只能去问交易所（悬空依赖，离线就瞎）；
+        #     · 撤单/改单的历史无从回溯，用户问「你为啥撤我的单」时没有本地证据；
+        #     · 对账只能比持仓，比不了挂单。
+        #   所以这里与 `_open` 用**同一个** log_order 口径，不许各写一份。
+        try:
+            self.db.log_order({
+                "ts": int(getattr(intent, "bar_ts", 0) or 0) or int(time.time() * 1000),
+                "client_id": str(getattr(intent, "client_id", "") or ""),
+                "symbol": self.tcfg.symbol,
+                "side": "buy" if api_side == "BUY" else "sell",
+                "type": str(otype or ""),
+                "qty": float(qty or 0.0),
+                "price": float(intent.entry or 0.0),
+                "stop_price": _stop_px,
+                "reduce_only": 0,
+                "status": str(getattr(order, "status", "") or ""),
+                "exchange_id": str(getattr(order, "order_id", "") or ""),
+                "reason": ("挂单开仓 %s" % tid)[:200],
+            })
+        except Exception as e:                                  # noqa: BLE001
+            # 落库失败不许拖垮下单：单已经出去了，本地账缺一行比丢单一轻。
+            # 但必须大喊 —— 静默的账本就是下一个"对不上"的来源。
+            logger.error("[挂单] %s 订单落库失败（单已下出）：%s", tid, e)
+            self.db.log_risk("pending_order_log_failed",
+                             "%s: %s" % (tid, str(e)[:200]))
         return True, order, ""
 
     #: 撤单时「认定已成交」最多尝试把它落账几次。

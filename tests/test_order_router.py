@@ -270,9 +270,13 @@ def _pending_engine_stub(can_open=True, place_err=""):
     class _Db(object):
         def __init__(self):
             self.risks = []
+            self.orders = []          # T206：挂单必须落 orders 表
 
         def log_risk(self, kind, detail=""):
             self.risks.append((kind, detail))
+
+        def log_order(self, o):
+            self.orders.append(o)
 
         def kinds(self):
             return [k for k, _ in self.risks]
@@ -294,7 +298,8 @@ def _pending_engine_stub(can_open=True, place_err=""):
         0.01, "")
 
     for name in ("_pending_place", "_pending_router",
-                 "_gate_pending_unattended", "_gate_pending_single_position",
+                 "_gate_pending_unattended", "_gate_pending_same_dir",
+                 "_gate_pending_single_position",
         "_gate_pending_size",
             "_gate_pending_margin", "_pending_need_margin",
             "_reclaim_margin",
@@ -342,6 +347,17 @@ async def test_pending_place_goes_through_the_router():
     assert qty == pytest.approx(0.01)
     assert cid.startswith("AI-pend-")
     assert "pending_placed" in st.db.kinds()
+    # ★ T206（2026-12-09）：挂单必须落 orders 表。
+    #   生产上 orders 全表只有 16 行、全是 AI-CLOSE-*，入场/止盈/地板单
+    #   一条都没写 —— 因为 log_order 只在 _open/_close 两处调用过。
+    assert len(st.db.orders) == 1, "挂单没落 orders 表：%r" % (st.db.orders,)
+    o = st.db.orders[0]
+    assert o["client_id"] == cid
+    assert o["side"] == "sell", "落库的 side 必须是接口口径 buy/sell"
+    assert o["type"] == "LIMIT"
+    assert o["qty"] == pytest.approx(0.01)
+    assert o["price"] == pytest.approx(61000.0)
+    assert o["symbol"] == "BTCUSDT"
 
 
 @pytest.mark.asyncio
@@ -375,5 +391,6 @@ def test_pending_router_declares_its_gates_in_order():
     st, _ = _pending_engine_stub()
     names = st._pending_router().gate_names()
     assert names == ["_gate_pending_unattended",
+                     "_gate_pending_same_dir",
                      "_gate_pending_single_position", "_gate_pending_size",
                      "_gate_pending_margin"]

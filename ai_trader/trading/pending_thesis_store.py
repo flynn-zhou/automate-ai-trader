@@ -897,6 +897,60 @@ class PendingThesisStore:
         self._conn.commit()
         return bool(cur.rowcount)
 
+    def mark_terminal(self, thesis_id: str, state: str,
+                      note: str = "") -> bool:
+        """由**外部事实**（交易所 / 账本核对）把一条计划推进终态。
+        返回 True = 真的改了。
+
+        ★★ 为什么需要这条路径（2026-12-10 生产实证）：
+
+          17:30:11 系统挂出 AI-pend-26e6835246f368b6（BUY LIMIT 47491.20）。
+          17:31:06 这张单在交易所侧变成 CANCELED。17:31:12 账本核对
+          **明确发现了**并回写了 order_ledger —— 但 pending_theses
+          那一行的 state 一直停在 ARMED，到 18:00 还在被每根 K 推进。
+
+          于是同一个事实有了两个消费者：账户账本知道，状态机不知道。
+          而挂单对账（engine._reconcile_orders）比的是 working_orders 与
+          交易所，**压根不覆盖 thesis 这一层** —— 一条 ARMED 但单子已经
+          没了的计划，刚好落在两套账的交界处，谁都不报。
+
+          危害不是「多一条陈旧记录」：那条计划的入场价在现价下方，
+          价格一旦触及，状态机会按「价格穿过 = 成交」判成持仓，
+          再给一个**不存在的仓位**挂止损 —— 2026-11-24 就是这个形状。
+
+        ★ 只允许写终态：本方法的语义是「事实已经终结了这条计划」。
+          想写回 EXPECTED / ARMED 是另一个需求，该走 upsert_thesis
+          （那里有 _block_state_rewind 守门）。
+
+        ★ 已经是终态的行**不覆盖**：第一次的原因（成交/撤单/过期）比
+          后到的核对更接近事实，覆盖只会让复盘对不上账。
+        """
+        from .thesis import TERMINAL_STATES
+        want = str(state or "").upper()
+        terms = {str(s).upper() for s in TERMINAL_STATES}
+        if want not in terms:
+            raise ValueError("mark_terminal 只接受终态，收到 %r" % (state,))
+        try:
+            r = self._conn.execute(
+                "SELECT state FROM pending_theses WHERE thesis_id=?",
+                (str(thesis_id),)).fetchone()
+        except Exception as e:                       # noqa: BLE001
+            logger.error("[挂单] %s 读状态失败，无法推进终态：%s",
+                         thesis_id, e)
+            return False
+        if r is None:
+            return False
+        old = str(r[0] or "")
+        if old.upper() in terms:
+            return False
+        cur = self._conn.execute(
+            "UPDATE pending_theses SET state=?, note=?, updated_ts=?"
+            " WHERE thesis_id=?",
+            (want, str(note or "")[:400], int(time.time() * 1000),
+             str(thesis_id)))
+        self._conn.commit()
+        return bool(cur.rowcount)
+
     def thesis_brief(self, thesis_id: str) -> Optional[Dict[str, Any]]:
         """读一条 thesis 的极小快照（人工终止入口用来判断能不能动手）。
 

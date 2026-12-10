@@ -3323,6 +3323,21 @@ class DecisionEngine:
                 ]
             else:
                 self._foreign_stop_hints = []
+
+            # ★★ T219（2026-12-10）：thesis 一侧的核对。
+            #
+            #   上面这套比的是 working_orders 与交易所，**不覆盖**说「我还挂着
+            #   一张入场单」的 thesis。一条 ARMED 但单子已经没了的计划，正好
+            #   落在两张账的交界处：挂单对账说「一致 1」，计划侧说「ARMED」，
+            #   谁都不报。生产实证见 _reconcile_pending_ghosts 的 docstring。
+            #
+            #   ★ 独立 try：它失败不该被写成「挂单对账失败」（那是另一件事），
+            #     也不该连累 working_orders 那一半的结果。
+            try:
+                await self._reconcile_pending_ghosts(remote)
+            except Exception as e:                   # noqa: BLE001
+                logger.error("[挂单] 幽灵计划核对失败（不影响交易）：%s", e,
+                             exc_info=True)
         except Exception as e:
             logger.error("挂单对账失败（不影响交易）", exc_info=True)
             # P3 的验收写的是「失败只记 risk 和日志」—— 只写日志不够：
@@ -3336,6 +3351,167 @@ class DecisionEngine:
                 pass
         finally:
             self._orders_busy = False
+
+    def _thesis_of_client_id(self, cid: str) -> str:
+        """clientOrderId → 计划 id。只查**活着**的计划，并**精确比对**推导值。
+
+        ★ 不用前缀猜归属：pending_client_id() 是唯一推导口径，
+          把它对每条活计划算一遍再比即可，错不了，也骗不过。
+          前缀判定归属另有硬性规定（走 provenance.classify），这里不需要。
+        """
+        c = str(cid or "")
+        if not c:
+            return ""
+        store = getattr(self, "pending", None)
+        fn = getattr(store, "live", None) if store is not None else None
+        if fn is None:
+            return ""
+        try:
+            rows = fn(limit=200) or []
+        except Exception as e:                       # noqa: BLE001
+            logger.warning("[挂单] 按 client_id 找计划失败：%s", e)
+            return ""
+        for row in rows:
+            tid = str((row or {}).get("thesis_id") or "")
+            if tid and pending_client_id(tid) == c:
+                return tid
+        return ""
+
+    def _settle_pending_thesis(self, tid: str, state: str, why: str) -> bool:
+        """按**外部事实**把一条计划推进终态。同步：**不碰交易所**。
+
+        ★ 为什么单独抽出来：账本核对（同步回调）与幽灵核对（异步查询）
+          要落的是同一种事实，留痕/推送/幂等必须只有一份实现。
+          两份实现迟早有一份忘了记 risk —— 那正是「沉默的失效」。
+        """
+        store = getattr(self, "pending", None)
+        fn = getattr(store, "mark_terminal", None)
+        if fn is None:
+            return False
+        try:
+            ok = bool(fn(tid, state, why))
+        except Exception as e:                       # noqa: BLE001
+            logger.error("[挂单] %s 推进终态 %s 失败：%s", tid, state, e)
+            return False
+        if not ok:
+            return False
+        logger.warning("[挂单] %s 依交易所事实推进终态 %s：%s",
+                       tid, state, why)
+        try:
+            self.db.log_risk("pending_ghost_settled",
+                             "%s → %s：%s" % (tid, state, str(why)[:200]))
+        except Exception:                            # noqa: BLE001
+            pass
+        try:
+            self._push("【挂单】计划已按交易所事实终止",
+                       "%s\n%s" % (tid, why),
+                       key="pending_ghost_settle", min_gap_s=60)
+        except Exception:                            # noqa: BLE001
+            pass
+        return True
+
+    async def _reconcile_pending_ghosts(self, remote) -> Dict[str, int]:
+        """thesis 一侧的核对：ARMED 计划必须有一张对应的交易所挂单。
+
+        ★★ 为什么必须有这一层（2026-12-10 生产实证）：
+
+          现成的挂单对账比的是 working_orders（交易所单的本地影子）与
+          交易所，**压根不覆盖 thesis**。于是出现这种形状：
+
+            17:30:11 挂出 AI-pend-26e6835246f368b6（BUY 47491.20）
+            17:31:06 交易所侧变 CANCELED
+            17:54 / 17:59 挂单对账：交易所 1 张 / 本地 1 张 / 一致 1
+            → 那条计划仍是 ARMED，不在任何一档计数里，谁都不报
+
+          两张账各自都「平」，交界处却漏了一条 —— 这正是
+          「计数但没人看 = 没有计数」的另一种写法。
+
+        ★ 只处理 ARMED：EXPECTED 本来就不该有单；FILLED 之后的单属于
+          出场链（保护单），由掉单清扫和账本核对负责。
+
+        ★ 查不到真实终态**不动手**：与 _resolve_vanished 同一条纪律 ——
+          把不知道写成已撤销，会凭空吞掉一笔真实成交。
+        """
+        from . import thesis as _T
+        empty = {"checked": 0, "ghost": 0, "settled": 0, "unknown": 0,
+                 "filled": 0}
+        store = getattr(self, "pending", None)
+        ex = getattr(self, "ex", None)
+        if store is None or ex is None:
+            return empty
+        live_fn = getattr(store, "live", None)
+        if live_fn is None or getattr(store, "mark_terminal", None) is None:
+            return empty
+        try:
+            rows = live_fn(limit=200) or []
+        except Exception as e:                       # noqa: BLE001
+            logger.warning("[挂单] 幽灵核对：读计划失败（本轮跳过）：%s", e)
+            return empty
+        live_cids = set()
+        for o in (remote or ()):
+            try:
+                c = order_cid(o)
+            except Exception:                        # noqa: BLE001
+                c = ""
+            if c:
+                live_cids.add(c)
+        stats = dict(empty)
+        for row in rows:
+            row = row or {}
+            if str(row.get("state") or "") != _T.ARMED:
+                continue
+            tid = str(row.get("thesis_id") or "")
+            if not tid:
+                continue
+            stats["checked"] += 1
+            cid = pending_client_id(tid)
+            if cid in live_cids:
+                continue
+            stats["ghost"] += 1
+            try:
+                cur = await ex.query_order(client_id=cid)
+            except Exception as e:                   # noqa: BLE001
+                logger.warning("[挂单] 幽灵 %s 查真实终态失败（不改）：%s",
+                               tid, e)
+                stats["unknown"] += 1
+                continue
+            # ★ 查不到（None）与查到一个中间态都归到下面循环末尾的
+            #   unknown 兜底：这里**刻意不写一条单独的 if** —— 那种写法
+            #   等价于「多余的 continue」，删掉它测试照样绿。
+            #   一条测不到的守卫比没有守卫更坏：它让人以为这条路被保护了。
+            st = str(getattr(cur, "status", "") or "").upper()
+            if st == "FILLED":
+                # 成交了：账要记，但**不在这一层判** —— 成交与出场的判定权
+                # 在状态机（_step_pending），这里只负责「单没了」。
+                # ★ 计数而不是静默跳过：这条数就是「有多少成交是交易所
+                #   先知道、计划后知道的」—— 它若持续大于 0，说明成交
+                #   判定本身滞后，那是另一个要查的问题。
+                stats["filled"] += 1
+                logger.warning("[挂单] 幽灵 %s 其实已 FILLED，交给成交路径", tid)
+                continue
+            if st in ("CANCELED", "EXPIRED", "REJECTED"):
+                want = {"CANCELED": _T.CANCELLED,
+                        "EXPIRED": _T.EXPIRED,
+                        "REJECTED": _T.INVALIDATED}[st]
+                if self._settle_pending_thesis(
+                        tid, want,
+                        "交易所挂单已 %s（本地仍 ARMED）" % st):
+                    stats["settled"] += 1
+                continue
+            stats["unknown"] += 1
+        if stats["ghost"]:
+            logger.error(
+                "[挂单] ★ 幽灵计划 %d 张（本地 ARMED，交易所查不到对应挂单）"
+                " → 落终态 %d 张、查不清 %d 张",
+                stats["ghost"], stats["settled"], stats["unknown"])
+            try:
+                self.db.log_risk(
+                    "pending_ghost_thesis",
+                    "幽灵 %d 张、落终态 %d 张、查不清 %d 张"
+                    % (stats["ghost"], stats["settled"], stats["unknown"]))
+            except Exception:                        # noqa: BLE001
+                pass
+        return stats
 
     async def _resolve_vanished(self, vanished) -> int:
         """对「本地认为挂着、交易所查不到」的单逐张查真实终态。返回查清的张数。
@@ -11035,15 +11211,25 @@ class DecisionEngine:
         return ""
 
     def _place_attempts(self, tid: str) -> int:
-        """这条计划已经尝试挂单多少次（含失败的）。读不到就返回 0。
+        """这条计划已经**失败**挂单多少次。读不到就返回 0。
 
         ★ 返回 0 而不是大数：读不到历史时应当**放行**，
           不能因为存储抖动把正常计划判成僵尸。
+
+        ★★ 2026-12-10（T220）：口径从「所有 place_order」收紧成「**失败**的
+          place_order」（applied=0）。这不是洁癖 —— 因为这个计数现在会
+          **直接写终态**（不可逆）：旧口径数的是全部尝试，「撤旧单按新价
+          重挂」那种健康计划每挂一次就 +1，攒到 12 次就被判死。判据没变，
+          代价却从「少试一次」变成了「杀掉一个正跑着的计划」。
+
+          生产实证：僵尸那一条的 40 条动作里 39 条 applied=0、1 条 applied=1；
+          差的那一条正是它最终挂成功的证据。
         """
         try:
             rows = self.pending.actions(str(tid)) or []
             return len([a for a in rows
-                        if str(a.get("kind") or "") == "place_order"])
+                        if str(a.get("kind") or "") == "place_order"
+                        and not int(a.get("applied") or 0)])
         except Exception:                      # noqa: BLE001
             logger.warning("[挂单] %s 读挂单历史失败 → 不按次数判僵尸", tid)
             return 0
@@ -11081,6 +11267,91 @@ class DecisionEngine:
           这条不是我在放宽授权 —— 撤它不解决保证金问题，只会制造裸仓。
         """
         tid = str(getattr(intent, "thesis_id", "") or "")
+        # ★★★ T220（2026-12-10）：下面这两道判据必须排在「够就放行」**之前**。
+        #
+        #   生产实证：僵尸闸从上到下咬了 26 次，每次都写「不再重试」，
+        #   第 40 次保证金恰好够了 → `if avail >= need` 提前 return →
+        #   **压根没评估僵尸判据** → 一条 10 小时前、入场价比现价高 5.9%
+        #   的信号被真的挂了出去（用户当天看到的那张单）。
+        #
+        #   也就是说：旧实现里这两道判据只在**没钱的时候**才生效。
+        #   方向正好反了 —— 越有钱越该谨慎，不是越随便。
+        # ★★ 2026-12-03（ZOMBIE）：**先确认这单按现在的价挂得出去，再去碰任何人的单。**
+        #
+        #   生产事故（用户原话「我的单子无缘无故被撤」）：
+        #     20:00:20 与 20:15:05 各撤掉用户一张人工单腾保证金，
+        #     一秒后下单分别被 -2019 与 -4016 拒掉 —— 用户的单白白没了，
+        #     什么也没换来。
+        #
+        #   根因不是保证金算错，是**顺序错**：撤单排在提交之前，
+        #   而"提交能不能成"要等交易所校验价格带才知道。
+        #
+        #   更根本的是那张计划本身早就失效了：入场价 53478.10 已经比
+        #   市价 51727 高 3.38% —— 一张 BUY **LIMIT** 挂在市价上方会
+        #   **立即以市价成交**，早已不是这张计划设计的那笔交易
+        #   （判据就是 `thesis.triggers_when_price_falls`：成交侧已经
+        #   被现价跨过去了）。交易所的价格带（-4016）恰好替我们挡了一下。
+        #
+        #   所以两道前置判据，都排在撤单之前，且**都不撤任何外来单**：
+        #     ① 价位已失效（成交侧被现价跨过）→ 这单挂出去也是错的交易；
+        #     ② 已经失败太多次（`MAX_PLACE_ATTEMPTS`）→ 僵尸，别再试。
+        #   查不到标记价时**不判死**：接口抖动不能杀掉一条好计划。
+        #
+        #   ★ 两个辅助方法一律用 `getattr` 取：本闸会被**单独**调用
+        #     （`test_pending_margin_gate.py` 用 SimpleNamespace 造假引擎，
+        #      以及未来的其它策略入口）。缺槽位就当"这道判据不适用"，
+        #     绝不能抛 AttributeError —— 抛了就变成"因为门自己崩了所以
+        #     放行/拒单"，是最坏的一种。这条纪律见
+        #     `_gate_pending_single_position` 里同样的注释。
+        _stale_fn = getattr(self, "_stale_entry_reason", None)
+        _stale = await _stale_fn(tid, intent) if _stale_fn else ""
+        if _stale:
+            logger.warning("[挂单] %s 计划已失效，不挂单、也不撤任何人的单：%s",
+                           tid, _stale)
+            self.db.log_risk("pending_stale_entry",
+                             "%s: %s" % (tid, str(_stale)[:220]))
+            self._push("【作废】计划价位已过期",
+                       "%s\n%s" % (tid, str(_stale)[:300]),
+                       key="pending_stale_entry", min_gap_s=3600)
+            return GateResult(gate=GATE_MARGIN, ok=False, detail=str(_stale))
+
+        _tries_fn = getattr(self, "_place_attempts", None)
+        _tries = int(_tries_fn(tid) or 0) if _tries_fn else 0
+        if _tries >= MAX_PLACE_ATTEMPTS:
+            why_z = ("同一条计划已失败挂单 %d 次（上限 %d）→ 判定为僵尸计划，"
+                     "不再重试，也不再为它撤任何人的单"
+                     % (_tries, MAX_PLACE_ATTEMPTS))
+            logger.error("[挂单] %s %s", tid, why_z)
+            self.db.log_risk("pending_zombie_plan", "%s: %s" % (tid, why_z))
+            self._push("【作废】僵尸计划停止重试",
+                       "%s\n%s" % (tid, why_z),
+                       key="pending_zombie_plan", min_gap_s=3600)
+            # ★★★ T220（2026-12-10）：僵尸判定必须**落终态**，不能只是当轮拒绝。
+            #
+            #   生产实证（就是用户当天看到的那张单）：
+            #     08:00 ~ 17:45 每 15 分钟重试一次，同一份 place_order 记了 40 条；
+            #     僵尸闸从上到下咬了 26 次，每次都写「不再重试」，
+            #     然后**下一根 K 继续试** —— 第 40 次因为保证金恰好够了，
+            #     就把一条 10 小时前、入场价比现价高 5.9% 的信号真的挂了出去
+            #     （用户原话：「貌似是之前的做空挂单，突然出现了，我记得过期很久了」）。
+            #
+            #   根因不是阈值不对，是**判据下了结论、状态没跟上**：本闸返回的
+            #   GateResult 只约束这一轮，而计划状态仍然是 EXPECTED，于是每一根
+            #   K 都从零重新评估一遍。这和 T218 那个「只投动作不执行 → 谎报
+            #   已撤」是同一类错误形状：一句话说得斩钉截铁，系统行为却是下一根
+            #   继续。僵尸判据一旦成立，这条计划的命运就已经定了，必须写下去。
+            #
+            #   ★ 用 INVALIDATED 而不是 CANCELLED：它从来没挂出去过，
+            #     「撤单」这个词会让复盘以为交易所上曾经有过一张我们的单。
+            #   ★ getattr 取：本闸会被 SimpleNamespace 假引擎单独调用，
+            #     没有这个方法时当作「这层不适用」，绝不能抛（见上面同款注释）。
+            _settle = getattr(self, "_settle_pending_thesis", None)
+            if _settle is not None:
+                from . import thesis as _T
+                _settle(tid, _T.INVALIDATED,
+                        "僵尸计划：已失败挂单 %d 次（上限 %d）"
+                        % (_tries, MAX_PLACE_ATTEMPTS))
+            return GateResult(gate=GATE_MARGIN, ok=False, detail=why_z)
         # 纸面/不可查余额的执行器：跳过（没有"可用保证金"这个概念）。
         fn = getattr(self.ex, "available_margin", None)
         if fn is None:
@@ -11141,57 +11412,6 @@ class DecisionEngine:
             return GateResult(gate=GATE_MARGIN, ok=True,
                               detail="可用 %.2fU ≥ 需要 %.2fU" % (avail, need))
 
-        # ★★ 2026-12-03（ZOMBIE）：**先确认这单按现在的价挂得出去，再去碰任何人的单。**
-        #
-        #   生产事故（用户原话「我的单子无缘无故被撤」）：
-        #     20:00:20 与 20:15:05 各撤掉用户一张人工单腾保证金，
-        #     一秒后下单分别被 -2019 与 -4016 拒掉 —— 用户的单白白没了，
-        #     什么也没换来。
-        #
-        #   根因不是保证金算错，是**顺序错**：撤单排在提交之前，
-        #   而"提交能不能成"要等交易所校验价格带才知道。
-        #
-        #   更根本的是那张计划本身早就失效了：入场价 53478.10 已经比
-        #   市价 51727 高 3.38% —— 一张 BUY **LIMIT** 挂在市价上方会
-        #   **立即以市价成交**，早已不是这张计划设计的那笔交易
-        #   （判据就是 `thesis.triggers_when_price_falls`：成交侧已经
-        #   被现价跨过去了）。交易所的价格带（-4016）恰好替我们挡了一下。
-        #
-        #   所以两道前置判据，都排在撤单之前，且**都不撤任何外来单**：
-        #     ① 价位已失效（成交侧被现价跨过）→ 这单挂出去也是错的交易；
-        #     ② 已经失败太多次（`MAX_PLACE_ATTEMPTS`）→ 僵尸，别再试。
-        #   查不到标记价时**不判死**：接口抖动不能杀掉一条好计划。
-        #
-        #   ★ 两个辅助方法一律用 `getattr` 取：本闸会被**单独**调用
-        #     （`test_pending_margin_gate.py` 用 SimpleNamespace 造假引擎，
-        #      以及未来的其它策略入口）。缺槽位就当"这道判据不适用"，
-        #     绝不能抛 AttributeError —— 抛了就变成"因为门自己崩了所以
-        #     放行/拒单"，是最坏的一种。这条纪律见
-        #     `_gate_pending_single_position` 里同样的注释。
-        _stale_fn = getattr(self, "_stale_entry_reason", None)
-        _stale = await _stale_fn(tid, intent) if _stale_fn else ""
-        if _stale:
-            logger.warning("[挂单] %s 计划已失效，不挂单、也不撤任何人的单：%s",
-                           tid, _stale)
-            self.db.log_risk("pending_stale_entry",
-                             "%s: %s" % (tid, str(_stale)[:220]))
-            self._push("【作废】计划价位已过期",
-                       "%s\n%s" % (tid, str(_stale)[:300]),
-                       key="pending_stale_entry", min_gap_s=3600)
-            return GateResult(gate=GATE_MARGIN, ok=False, detail=str(_stale))
-
-        _tries_fn = getattr(self, "_place_attempts", None)
-        _tries = int(_tries_fn(tid) or 0) if _tries_fn else 0
-        if _tries >= MAX_PLACE_ATTEMPTS:
-            why_z = ("同一条计划已尝试挂单 %d 次仍失败（上限 %d）→ 判定为僵尸计划，"
-                     "不再重试，也不再为它撤任何人的单"
-                     % (_tries, MAX_PLACE_ATTEMPTS))
-            logger.error("[挂单] %s %s", tid, why_z)
-            self.db.log_risk("pending_zombie_plan", "%s: %s" % (tid, why_z))
-            self._push("【作废】僵尸计划停止重试",
-                       "%s\n%s" % (tid, why_z),
-                       key="pending_zombie_plan", min_gap_s=3600)
-            return GateResult(gate=GATE_MARGIN, ok=False, detail=why_z)
 
         # ---- 不够：先拿凭证，再清外来占位单 ----
         #
@@ -14224,6 +14444,30 @@ class DecisionEngine:
                    d.get("side"), otype, d.get("qty")))
         except Exception:                                # noqa: BLE001
             pass
+        # ★★ T219（2026-12-10）：同一条事实必须传导到**计划状态**。
+        #
+        #   生产实证：17:31:06 入场单在交易所被撤，17:31:12 这条核对
+        #   已经发现并回写了 order_ledger —— 而 pending_theses 那一行
+        #   到 18:00 仍是 ARMED，每根 K 继续推进，还随时可能按
+        #   「价格穿过 = 成交」判成持仓，再给不存在的仓位挂止损。
+        #
+        #   ★ 只处理「撤单/过期/拒单」三种终态：
+        #     · FILLED 不走这里 —— 成交与出场的判定权在状态机
+        #       （_step_pending 要同时落 filled_ts / 手数 / 出场计划），
+        #       在这里抢着写一遍就是第二份几何推理。
+        #   ★ client_id 对不上任何活计划时 _thesis_of_client_id 返回空，
+        #     止损单/止盈单的差异自然走到下面的推送逻辑，不受影响。
+        _tid = self._thesis_of_client_id(cid)
+        _st = str(d.get("new_status") or "").upper()
+        if _tid and _st in ("CANCELED", "EXPIRED", "REJECTED"):
+            from . import thesis as _T
+            _want = {"CANCELED": _T.CANCELLED,
+                     "EXPIRED": _T.EXPIRED,
+                     "REJECTED": _T.INVALIDATED}[_st]
+            self._settle_pending_thesis(
+                _tid, _want,
+                "交易所挂单已 %s（账本核对发现；原状态 %s）"
+                % (_st, d.get("old_status")))
         # ★ 只看**订单类型**判断"这是不是保护单"，不看 cid 前缀 ——
         #   前缀判归属必须走 provenance.classify（项目硬性测试钉的）。
         #   而这里本来也不需要判归属：能进这个方法的一定是账本里的

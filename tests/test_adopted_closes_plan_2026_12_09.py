@@ -270,13 +270,24 @@ def test_判定必须写在迭代入口而不是place_order分支里():
     """
     src = io.open(os.path.join(ROOT, "ai_trader", "trading", "engine.py"),
                   encoding="utf-8").read()
-    i = src.find("for row in rows:")
-    assert i > 0, "找不到挂单主循环"
-    seg = src[i:i + 3000]
-    assert "await self._close_pending_by_adopted(row)" in seg, (
-        "判定没有写在每条计划迭代的最前面 —— 计划会一直挂着倒计时")
-    j = seg.find("await self._close_pending_by_adopted(row)")
-    k = seg.find("_PTS.thesis_of(row)")
+    # ★ 定位口径：**包住调用点的那一个** `for row in rows:`，不是全文第一个。
+    #
+    #   2026-12-10 这里红过一次，而代码一个字都没动：同文件新增了另一个
+    #   `for row in rows:`（按 client_id 反查计划的辅助方法），它排在前面，
+    #   于是老的「全文第一个 + 3000 字符窗口」直接把真正的调用点挤出窗口。
+    #   报错文案还言之凿凿地说「判定没写在最前面」—— 定位方式脆弱，
+    #   守卫就会在无关改动上误报，久了没人信它，等于没有守卫。
+    j = src.find("await self._close_pending_by_adopted(row)")
+    assert j > 0, "找不到作废判定的调用点"
+    i = src.rfind("for row in rows:", 0, j)
+    assert i > 0, "作废判定不在任何挂单主循环里"
+    # 「写在迭代入口」= 调用点必须紧贴着循环头。
+    # 下面只允许 tid 取值、注释、和一个 if —— 用行数把这件事钉住：
+    # 掉进下面的动作循环（place_order 分支）会离开几十行，直接红。
+    assert src[i:j].count("\n") <= 40, (
+        "判定离循环开头太远 —— 多半又掉进了 place_order 分支："
+        "那样「本轮没有挂单动作」的轮次根本走不到它，计划会一直挂着倒计时")
+    k = src.find("_PTS.thesis_of(row)", i)
     assert 0 < j < k, (
         "作废判定必须在推进状态机（thesis_of）之前，实际顺序位置 %d vs %d"
         % (j, k))

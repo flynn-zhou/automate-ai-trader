@@ -144,6 +144,22 @@ def test_stale_check_runs_before_any_cancel():
     assert i_tries < i_reclaim, (
         "僵尸判定排到了撤单之后 —— 同一条僵尸计划会一直消耗用户的手工单")
 
+    # ★★★ 2026-12-10（T220）：还必须排在「够就放行」那个提前 return **之前**。
+    #
+    #   旧实现里这两道判据在 `if avail >= need: return ok` 之后 —— 也就是
+    #   **只有没钱的时候才生效**。生产实证：僵尸闸咬了 26 次，第 40 次
+    #   保证金恰好够了 → 提前放行 → 压根没评估僵尸判据 → 一条 10 小时前、
+    #   入场价比现价高 5.9% 的信号被真的挂了出去（用户当天看到的那张单）。
+    #
+    #   方向是反的：越有钱越该谨慎。这条顺序也必须钉住 —— 调回去不会有
+    #   任何单条行为测试报警（两段各自都「正确」，错只存在于相对位置）。
+    i_early = src.find("if avail + 1e-9 >= need:")
+    assert i_early > 0, "保证金闸里找不到「够就放行」那一行 —— 测试需要更新"
+    assert i_stale < i_early, (
+        "失效判定排到了「够就放行」之后 —— 有钱时这条判据根本不跑")
+    assert i_tries < i_early, (
+        "僵尸判定排到了「够就放行」之后 —— 有钱时僵尸会被真的挂出去")
+
 
 def test_zombie_cap_is_finite():
     from ai_trader.trading import engine as ENG

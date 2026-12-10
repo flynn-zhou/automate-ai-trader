@@ -326,29 +326,67 @@ async def test_our_own_lost_fill_still_hard_stops():
 
 
 @pytest.mark.asyncio
-async def test_executor_without_fill_history_still_hard_stops():
-    """保守：查不到成交历史（纸面/现货/老执行器）→ 照旧硬停。
+async def test_executor_without_fill_history_adopts_without_halt():
+    """查不到成交历史（纸面/现货/老执行器）→ **纳管 + 标注，不硬停**。
 
-    ★ 这一条防的是「为了放行人工仓而把闸整个拆掉」。
-      不知来源时宁可停下来等人，也不能猜。
+    ★★ T215（2026-12-10）**改判**：这条测试原来叫
+       test_executor_without_fill_history_still_hard_stops，断言必须硬停。
+       改判的理由是生产 12 小时的实证，不是「觉得太严了」：
+
+         12-09 21:34 用户手工开了 0.04 空头，引擎按交易所把账**修正正确**，
+         却因为凑不出是哪笔成交造成的而硬停，机器人一直停到 12-10 09:40，
+         期间一张新仓都没开。硬停要防的是「不知道真实敞口」，
+         而纳管之后敞口就是交易所那个数 —— 我们知道。
+
+       所以新契约是：照旧纳管，但必须（a）不硬停、(b) 写一条明确的
+       风险事件、(c) 在持仓上标注「来源未知，需人工确认」。
+       三件缺一不可 —— 只放行不标注，才是真的把闸拆了。
     """
     ex = _NoHistoryEx(qty=0.06)
     e, db, g = _eng(ex, db_qty=None)
     await e.reconcile_live()
-    ok, _why = g.can_open()
-    assert not ok, u"查不到成交历史却放行了：这是把闸拆了，不是对齐约定"
-    assert g.st.halted_hard is True
+    ok, why = g.can_open()
+    assert ok, u"查不到成交历史却把机器人停了（T215 改判）：%r" % (why,)
+    assert g.st.halted_hard is False, u"不该硬停"
+    assert "position_adopted_unknown_origin" in db.risk_kinds(), (
+        u"纳管了来源不明的仓却不留痕：等于静默放过")
+    detail = dict(db.risks)["position_adopted_unknown_origin"]
+    assert u"无法归因" in detail, u"事件里没写清为什么会来源不明：%r" % (detail,)
+    assert u"人工确认" in detail, u"事件里没要求人工确认：%r" % (detail,)
+    assert e.adopted_pos is not None, u"仓没纳管"
+    assert e.adopted_pos.get("needs_confirm") is True, (
+        u"纳管了却标记为已确认 —— 后续判断会以为这笔仓来历清楚")
+    assert e.adopted_pos.get("origin") == "unknown"
 
 
 @pytest.mark.asyncio
-async def test_fill_history_error_still_hard_stops():
-    """保守：查成交历史报错（网络/签名/限频）→ 照旧硬停，不能当成人工仓。"""
+async def test_fill_history_error_adopts_without_halt():
+    """查成交历史报错（网络/签名/限频）→ 同上：纳管+标注，不硬停。
+
+    理由同上：「查不到」是网络问题，不是「账错了」。用停止交易去回答
+    一次 HTTP 500，惩罚的不是错误本身，而是整个机器人。
+    """
     ex = _LiveEx(qty=0.06, boom=RuntimeError("HTTP 500"))
     e, db, g = _eng(ex, db_qty=None)
     await e.reconcile_live()
     ok, _why = g.can_open()
-    assert not ok, u"查询失败被静默当成人工仓放行了"
-    assert g.st.halted_hard is True
+    assert ok, u"查询失败被当成必须停摆的理由了（T215 改判）"
+    assert g.st.halted_hard is False
+    assert "position_adopted_unknown_origin" in db.risk_kinds()
+
+
+def test_unknown_origin_event_must_say_no_exchange_stop():
+    """标注里必须写明「没有交易所侧止损」。
+
+    接管仓的保护单只撤不挂（T214 的裁决 C），所以这笔仓在交易所上是裸的。
+    用户看到「已纳管」时会以为系统接管了保护 —— 不说清楚就是骗人。
+    """
+    src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "ai_trader", "guard.py"), encoding="utf-8").read()
+    i = src.find("def position_adopted_unknown_origin")
+    assert i > 0, u"guard 里没有来源不明持仓的公开入口"
+    body = src[i:i + 2600]
+    assert u"只撤不挂" in body, u"没写明交易所侧没有止损单"
 
 
 @pytest.mark.asyncio

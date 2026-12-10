@@ -901,6 +901,32 @@ class Guard:
         self._event("manual_position_closed", detail, alert=True,
                     title="已对齐人工平仓（不硬停）")
 
+    def position_adopted_unknown_origin(self, detail: str) -> None:
+        """账外持仓的来源判不出来：**纳管 + 标注，但不硬停**（T215，2026-12-10）。
+
+        ★ 为什么这一条必须和 `position_mismatch()` 分开：
+
+          生产实证（12-09 21:34 → 12-10 09:40，约 12 小时）：用户手工开了
+          0.04 空头，引擎按交易所把账**修正对了**，却因为「差额凑不出是哪笔
+          成交造成的」而调 `position_mismatch()` 硬停 —— 机器人停摆 12 小时，
+          一张新仓没开过。而那笔仓其实早就接管进账了（账是准的）。
+
+          也就是说：硬停惩罚的不是「账错了」，而是「账对了但我说不清来历」。
+          这个交换从哪个方向看都不划算 —— 账实不符要防的是「不知道敞口」，
+          而纳管之后我们**恰恰知道**敞口（就是交易所那个数）。
+
+        ★ 仍然必须硬停的那一类不许退化：
+          `PROV_OURS`（解释差额的成交里有我们自己的 AI- 前缀单）= 我们漏了
+          成交回报，账是真错的，继续交易等于在错账上加注。那条走
+          `position_mismatch()`，一个字都不改。
+
+        ★ 标注比沉默重要：这类仓我们不知道是谁的，所以
+            · 事件与推送里写明「来源未知，需人工确认」；
+            · 写明「系统不会替你挂交易所侧止损」（接管仓只撤不挂，见 T214）；
+            · 引擎侧仍按 §13.2 保留盘中熔断（那是这套系统对人工仓的既定承诺）。
+        """
+        self._event("position_adopted_unknown_origin", detail, alert=True,
+                    title=u"已纳管来源不明的持仓（不硬停，需人工确认）")
     def executor_halt(self, detail: str, recovered: bool = False) -> None:
         """执行器熔断的状态跳变。
 

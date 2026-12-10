@@ -4306,11 +4306,42 @@ class DecisionEngine:
                     except Exception:
                         logger.error("人工仓接管的通知通道失败（账已修正，继续）",
                                      exc_info=True)
+            elif prov == PROV_UNKNOWN:
+                # ★★ T215（2026-12-10）：来源判不出来 → **纳管 + 标注**，不硬停。
+                #
+                #   病根不在「账错了」，而在「账对了却说不清来历」。生产实证：
+                #   用户手工开空 0.04，引擎已按交易所把账修正，却因为凑不出
+                #   是哪笔成交造成的而硬停，机器人静默 12 小时。
+                #   硬停要防的是「不知道敞口」；纳管之后我们恰恰知道敞口。
+                #
+                #   ★ 但这一条不能顺手把 PROV_OURS 也放过去（见下面的 else）：
+                #     差额里有我方单 = 我们漏了成交回报 = 账真的错了。
+                _u = ("已纳管来源不明的持仓：数据库 %+.6f(%s)，交易所 %+.6f，"
+                      "差额 %+.6f 无法归因（成交历史不足或查询失败）——"
+                      "继续交易，但需人工确认这笔仓的来源"
+                      % (db_qty, db_side or "空仓", ex_qty, delta))
+                logger.warning("[对账] %s；接管仓没有交易所侧止损（只撤不挂）", _u)
+                try:
+                    self.db.log_risk("position_adopted_unknown_origin", _u[:300])
+                except Exception:
+                    logger.error("来源未知接管的事件落库失败（账已修正，继续）",
+                                 exc_info=True)
+                # 标注：这笔仓的来历我们不知道，别让后续判断以为它是清楚的
+                if self.adopted_pos:
+                    self.adopted_pos["origin"] = "unknown"
+                    self.adopted_pos["origin_unknown_ts"] = int(time.time() * 1000)
+                    self.adopted_pos["needs_confirm"] = True
+                try:
+                    self.guard.position_adopted_unknown_origin(_u)
+                except Exception:
+                    logger.error("来源未知的告警通道失败（账已按交易所修正，继续）",
+                                 exc_info=True)
             else:
-                if prov == PROV_UNKNOWN:
-                    logger.error("[对账] 无法判定差额 %+.6f 的来源"
-                                 "（成交历史不足或查询失败），按未知处理并硬停",
-                                 delta)
+                # ★★ 红线（T215 不许动）：差额里有我方 AI- 前缀的单 = 我们漏了
+                #   成交回报，账是**真的错了**，继续交易等于在错账上加注。
+                logger.critical("[对账] 无法判定差额 %+.6f 的来源，且含我方成交"
+                                "（成交历史不足或查询失败），按未知处理并硬停",
+                                delta)
                 try:
                     self.guard.position_mismatch(why)
                 except Exception:

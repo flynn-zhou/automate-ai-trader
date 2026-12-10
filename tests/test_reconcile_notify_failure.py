@@ -122,6 +122,18 @@ class _Ex:
                            client_id=""):
         raise AssertionError("对账路径不该下单")
 
+    # ★★ T215（2026-12-10）：本文件的三个测试都用「账实不符必须硬停」当
+    #   观测点，而「来源不明 → 纳管不硬停」改判之后，这个观测点只剩一条路：
+    #   差额里**有我们自己的单**（AI- 前缀）= 我们漏了成交回报。
+    #   所以替身故意声明支持成交历史并给出一笔 AI- 单 —— 这样三个测试
+    #   守的东西（通知炸了不中断对账、硬停照旧）一个字都没变，
+    #   只是把「硬停」的成因换成了唯一仍然合法的那一类。
+    supports_fill_history = True
+
+    async def recent_fills(self, *a, **k):
+        return [{"ts": 3000, "side": "BUY", "qty": self.qty,
+                 "price": self.entry, "client_id": "AI-1793499651238-1"}]
+
 
 def _eng(notify):
     """数据库空仓、交易所有 0.001 BTC —— 必然走接管 + 硬停。"""

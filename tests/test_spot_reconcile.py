@@ -82,6 +82,13 @@ def _env(btc=0.0, px=30000.0):
         def position_mismatch(self, detail):
             self.mismatches.append(detail)
 
+        def position_adopted_unknown_origin(self, detail):
+            # 真实 Guard 有这个方法（T215）：来源不明的账外持仓 → 纳管+标注，
+            # 不硬停。桩缺了它，引擎里的 try/except 会吞成一条 ERROR 日志，
+            # 测试就对着「想象的行为」通过了。
+            self.mismatches_unknown = getattr(self, "mismatches_unknown", [])
+            self.mismatches_unknown.append(detail)
+
     # 桩必须和【真实 TradeDB】接口一致，否则测试会对着想象通过。
     # 历史教训：这里原先只实现了 open_trade(d)，而真实 TradeDB 的
     # open_trade() 是无参读取方法；引擎里也错误地调用了 open_trade({...})。
@@ -151,7 +158,11 @@ async def test_reconcile_adopts_unknown_position_without_system_stop():
       2. `stop` **精确 == 0.0**，成交记录里的 `stop_price` 也是 0.0；
       3. 必须留痕：`log_risk("adopted_no_stop", ...)`，文本能看出
          「不派生 / 止损由用户管理」——旧政策「禁止静默消失」的精神延续；
-      4. 账实不符仍然必须踩第 6 条闸（硬停等人查）。
+      4. 账实不符**不再**无条件硬停（T215 改判，2026-12-10）：
+         来源判得出来 → 纳管、不硬停；判不出来 → 纳管 + 标注 needs_confirm，
+         也不硬停；只有「差额里有我方 AI- 单」才硬停。
+         本测试只钉「纳管本身成立、且不派生止损」，闸门行为见
+         test_guard_position_mismatch.py 的两个方向。
 
     ★ 不要改回 `stop > 0`：0 是裁决结果，不是漏算。
     """
@@ -187,10 +198,23 @@ async def test_reconcile_adopts_unknown_position_without_system_stop():
     assert ("不派生" in hits[0]) and ("用户" in hits[0]), (
         "adopted_no_stop 的文本没说清「不派生止损 / 止损由用户管理」：%r" % (hits[0],))
 
-    # 接管之后必须踩第 6 条闸（账实不符 = 停下来等人查）。
-    # 以前这里只接管不停，等于"不一致？修正一下继续交易"。
-    assert eng.guard.mismatches, "接管了孤儿仓位却没有硬停"
-    assert "对账" in eng.guard.mismatches[0]
+    # ★ T215（2026-12-10）改判：接管之后**不再**无条件踩第 6 条闸。
+    #
+    #   旧断言要求「必须硬停」，理由写的是「以前这里只接管不停，
+    #   等于不一致？修正一下继续交易」。生产 12 小时的实证推翻了它：
+    #   账已经被修正对了、敞口就是交易所那个数，停下来惩罚的只是交易能力
+    #   （12-09 21:34 停到 12-10 09:40，一张新仓没开）。
+    #
+    #   现在守三件事，缺一不可：接管成立、**不硬停**、且**必须标注**
+    #   （来源未知 + 需人工确认）。只放行不标注才是真的把闸拆了。
+    assert not eng.guard.mismatches, (
+        "来源不明的账外持仓又把机器人停了（T215 改判）：%r"
+        % (eng.guard.mismatches,))
+    assert getattr(eng.guard, "mismatches_unknown", None), (
+        "既没硬停也没标注 —— 这是最糟的一态：放行了却没人知道这件事")
+    assert "无法归因" in eng.guard.mismatches_unknown[0]
+    assert eng.adopted_pos.get("needs_confirm") is True, (
+        "没在持仓上标注「需人工确认」")
 
 
 @pytest.mark.asyncio

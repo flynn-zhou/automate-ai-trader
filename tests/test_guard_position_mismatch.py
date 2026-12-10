@@ -129,6 +129,24 @@ class _Ex:
         return FillResult(ok=True, price=self.mark, qty=qty, fee=0.08, status="filled")
 
 
+class _OwnFillEx(_Ex):
+    """现货执行器替身，但**成交历史里有一笔我方 AI- 单**。
+
+    ★ T215 改判后，「仍然必须硬停」只剩这一类场景：解释差额的成交里有
+      我们自己的单 = 我们漏了成交回报 = 账是真的错了。用它来验证硬停
+      闸没有被「来源不明就纳管」这条新规顺手拆掉。
+    """
+
+    # ★ 必须声明支持成交历史，否则 `_classify_position_delta` 直接判 unknown
+    #   （engine.py: getattr(ex, "supports_fill_history")）—— 那这条测试就
+    #   退化成又测一遍 unknown 分支，红线反而没被守住。
+    supports_fill_history = True
+
+    async def recent_fills(self, *a, **k):
+        return [{"ts": 3000, "side": "BUY", "qty": self.qty,
+                 "price": self.entry, "client_id": "AI-1793499651238-1"}]
+
+
 def _eng(ex, db_qty=None, guard=None):
     """db_qty=None 表示数据库空仓；否则给一个已在手的仓位。"""
     cfg = AppCfg()
@@ -152,20 +170,40 @@ def _eng(ex, db_qty=None, guard=None):
 
 
 @pytest.mark.asyncio
-async def test_adopting_an_orphan_position_hard_halts():
-    """★ 交易所有仓、数据库空仓 —— 这是文档点名要硬停的情形。
+async def test_adopting_an_orphan_position_marks_instead_of_halting():
+    """★ 交易所有仓、数据库空仓 → **纳管 + 标注**，不再硬停（T215 改判）。
 
-    修之前：接管完就当没事发生，can_open 仍然是 True。
+    ── 旧契约（2026-11 → 2026-12-09）──
+    这条原来叫 test_adopting_an_orphan_position_hard_halts，断言必须硬停，
+    理由是「账实不符意味着我们不知道真实敞口」。
+
+    ── 为什么改判 ──
+    生产实证（12-09 21:34 → 12-10 09:40，约 12 小时）：用户手工开了 0.04
+    空头，引擎**已经**按交易所把账修正对了，却仍然硬停 —— 机器人停摆 12
+    小时，一张新仓没开。硬停要防的是「不知道敞口」，而纳管之后敞口就是
+    交易所那个数：我们知道。用「停止交易」回答「说不清来历」是罚错了对象。
+
+    ── 现在守什么 ──
+      1. 仓位必须被接管（账要对上）；
+      2. **不硬停**（can_open 保持 True）；
+      3. 必须标注：持仓上 needs_confirm / origin=unknown，
+         并落 risk_events 的 position_adopted_unknown_origin。
+
+    ★ 红线不在这里：差额里有我方 AI- 单（我们漏了成交回报）**仍然硬停**，
+      见 test_the_halt_says_it_was_a_reconciliation_mismatch。
     """
     ex = _Ex(qty=0.001)
     e, db, g = _eng(ex, db_qty=None)
     await e.reconcile_live()
     assert e.adopted_pos is not None, "构造前提：孤儿仓位应被接管"
     ok, why = g.can_open()
-    assert not ok, (u"交易所有 0.001 BTC 而数据库空仓，对账不一致，"
-                    u"文档要求硬停，实际 can_open=%r" % (ok,))
-    assert g.st.halted_hard is True, u"这不是「临时限制」，必须是人工资复位的硬停"
-    assert u"对账" in (why or ""), u"硬停理由要能看出是对账不一致，实际 %r" % (why,)
+    assert ok, (u"交易所有 0.001 BTC 而数据库空仓，已经纳管却不许开仓：%r" % (why,))
+    assert g.st.halted_hard is False, u"纳管之后不该硬停（T215）"
+    kinds = [k for k, _ in getattr(db, "risks", [])]
+    assert "position_adopted_unknown_origin" in kinds, (
+        u"纳管了来源不明的仓却不留痕，等于静默放过，实际 %r" % (kinds,))
+    assert e.adopted_pos.get("needs_confirm") is True, (
+        u"没标注「需人工确认」—— 后续判断会以为这笔仓来历清楚")
 
 
 @pytest.mark.asyncio
@@ -221,12 +259,16 @@ async def test_the_halt_says_it_was_a_reconciliation_mismatch():
     两者的处置完全不同：回撤硬停意味着"本金基本没了"，
     对账硬停意味着"账实不符，去查发生了什么"。
     看板上显示成同一句话，人就查错方向了。
+
+    ★ T215 改判后仍然会硬停的场景只剩一类：差额里**有我们自己的单**
+      （AI- 前缀）= 我们漏了成交回报，账是真的错了。所以这条测试改用
+      那个场景来验证硬停理由的文案 —— 语义完全没变，只是换了构造。
     """
-    ex = _Ex(qty=0.001)
+    ex = _OwnFillEx(qty=0.001)
     e, db, g = _eng(ex, db_qty=None)
     await e.reconcile_live()
     snap = g.snapshot()
-    assert snap["halted_hard"] is True
+    assert snap["halted_hard"] is True, u"我方漏了成交回报却没硬停"
     assert u"回撤" not in snap["halt_reason"], (
         u"对账不一致被写成了回撤硬停：%r" % (snap["halt_reason"],))
     assert u"对账" in snap["halt_reason"]

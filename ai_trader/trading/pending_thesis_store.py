@@ -30,9 +30,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +147,22 @@ CREATE TABLE IF NOT EXISTS pending_theses (
     --   ★ 选列而不是选"写 0"：写 0 会让历史行和「真的平在 0」混在一起，
     --     而且改写了既有语义；加一列是纯增量，老行按 note 回填即可。
     priced          INTEGER NOT NULL DEFAULT 0,
+    -- ★★ T217（2026-12-10）：分批止盈的分腿离场明细，JSON 数组。
+    --
+    --   ''（空串）= 没有分腿信息（老行，以及开关关闭时的新行）。
+    --   非空      = [{ts, price, qty}, ...]，按成交先后排列。
+    --
+    --   为什么不能用单值 `exit_price` 表达分腿出场：
+    --   分批止盈是「同一笔仓在几个价位各平一部分」。一旦分腿，
+    --   `exit_price` 只能记一个数，而 net_r 必须按**加权**离场价算。
+    --   把加权价算完只留结果、丢掉腿，等于把「怎么来的」扔了 ——
+    --   这正是本项目反复踩的「同一字段两个语义」的反面：
+    --   这里做法是**明细与汇总都留**，汇总可随时由明细重算校验。
+    --
+    --   ★ 硬不变式（见 weighted_exit_price / validate_exit_legs）：
+    --     ① sum(qty) 必须等于开仓量；
+    --     ② 单腿时加权价**逐字等于**那一腿的价格（不做任何算术）。
+    exit_legs       TEXT NOT NULL DEFAULT '',
     -- 记账
     ambiguous       INTEGER NOT NULL DEFAULT 0,
     note            TEXT NOT NULL DEFAULT '',
@@ -242,6 +259,135 @@ def action_id(thesis_id: str, bar_ts: int, kind: str) -> str:
     """
     return "%s:%d:%s" % (thesis_id, int(bar_ts), kind or "")
 
+# --------------------------------------------------------- 分批止盈（T217 骨架）
+#: T217 开关。**默认关** —— 关着时 set_exit 的行为与加这个功能之前逐字一致。
+#:
+#: 为什么先做成环境变量而不是 config 字段：这一步只跑回测/纸面，还没到
+#: 「库里能改、无需重启」那一步。等回测证明分腿本身有正边际，再升级成
+#: config 字段（对照 risk_pct_engulf 的成熟度差别，别提前给生产一把能开的枪）。
+PARTIAL_EXIT_ENV = "AI_PARTIAL_EXIT"
+
+
+def partial_exit_enabled() -> bool:
+    """分批止盈是否启用。**默认关**（未设置/空/0/false 都是关）。"""
+    return str(os.environ.get(PARTIAL_EXIT_ENV, "")).strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+class ExitLeg(NamedTuple):
+    """一条分腿离场事实。qty 是**这一腿平掉的量**，不是剩余量。"""
+
+    ts: int
+    price: float
+    qty: float
+
+
+def parse_exit_legs(raw: Any) -> List[ExitLeg]:
+    """把库里的 exit_legs 文本解析成腿列表。空/坏数据 → []。
+
+    ★ 不抛异常：这一列是**附带信息**，读它的地方（报表、复盘）不该因为
+      一行老数据格式不对就整条崩掉。真要严格校验，用 validate_exit_legs。
+    """
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        try:
+            items = json.loads(str(raw))
+        except (ValueError, TypeError):
+            logger.warning("exit_legs 不是合法 JSON，按空处理：%r", str(raw)[:80])
+            return []
+    out: List[ExitLeg] = []
+    for it in items or []:
+        try:
+            if isinstance(it, dict):
+                out.append(ExitLeg(int(it.get("ts") or 0),
+                                   float(it.get("price") or 0.0),
+                                   float(it.get("qty") or 0.0)))
+            else:
+                out.append(ExitLeg(int(it[0]), float(it[1]), float(it[2])))
+        except (TypeError, ValueError, IndexError, KeyError):
+            logger.warning("exit_legs 有一条腿读不出来，跳过：%r", it)
+    return out
+
+
+def dump_exit_legs(legs: Sequence[Any]) -> str:
+    """腿列表 → JSON 文本。空列表 → ''（与「没有分腿信息」同一个值）。"""
+    items = []
+    for leg in legs or []:
+        if isinstance(leg, ExitLeg):
+            items.append({"ts": int(leg.ts), "price": float(leg.price),
+                          "qty": float(leg.qty)})
+        elif isinstance(leg, dict):
+            items.append({"ts": int(leg.get("ts") or 0),
+                          "price": float(leg.get("price") or 0.0),
+                          "qty": float(leg.get("qty") or 0.0)})
+        else:
+            items.append({"ts": int(leg[0]), "price": float(leg[1]),
+                          "qty": float(leg[2])})
+    if not items:
+        return ""
+    return json.dumps(items, ensure_ascii=False, sort_keys=True)
+
+
+def validate_exit_legs(legs: Sequence[ExitLeg],
+                       total_qty: Optional[float] = None) -> None:
+    """校验分腿是否自洽。不合法 → ValueError（**不静默修正**）。
+
+    检查项：
+      ① 至少一条腿；
+      ② 每腿 price > 0 且 qty > 0（0 量的腿是记账错误，不是「没平」）；
+      ③ 给了 total_qty 时：sum(qty) 必须等于它（相对容差 1e-9）。
+
+    ★ 为什么③必须是硬错而不是警告：腿和总量对不上，意味着要么漏记了一腿、
+      要么同一腿记了两次。这两种情况加权价都是错的，而加权价直接进 net_r。
+      记账错了却继续算，比报错停下来危险得多。
+    """
+    if not legs:
+        raise ValueError("分批止盈至少要一条腿")
+    tot = 0.0
+    for i, leg in enumerate(legs):
+        if not (float(leg.price) > 0):
+            raise ValueError("第 %d 腿价格必须 > 0（拿到 %r）" % (i, leg.price))
+        if not (float(leg.qty) > 0):
+            raise ValueError("第 %d 腿数量必须 > 0（拿到 %r）" % (i, leg.qty))
+        tot += float(leg.qty)
+    if total_qty is not None:
+        want = float(total_qty)
+        if want <= 0:
+            raise ValueError("开仓量必须 > 0（拿到 %r）" % total_qty)
+        if abs(tot - want) > 1e-9 * max(1.0, abs(want)):
+            raise ValueError(
+                "分腿数量之和 %r 不等于开仓量 %r（差 %r）"
+                % (tot, want, tot - want))
+
+
+def weighted_exit_price(legs: Sequence[ExitLeg]) -> float:
+    """按数量加权算离场价。
+
+    ★★ 单腿走**原值返回**，不做任何算术 —— 这是硬不变式，不是优化。
+
+    为什么较真：net_r 是用离场价算出来的。单腿时如果写成
+    sum(p*q)/sum(q)，p*q/q 在浮点下不保证还原成 p（例如
+    p=0.1, q=3 → 0.30000000000000004/3 = 0.10000000000000001）。
+    那样「开关打开但只有一腿」的历史账就会与开关关闭时**差最后几位**，
+    而本项目的历史账正是靠「逐字一致」来判定重放是否可信的。
+    所以：一腿就直接 return 那一腿的价格。
+    """
+    if not legs:
+        raise ValueError("没有腿就算不出加权离场价")
+    if len(legs) == 1:
+        return float(legs[0].price)
+    tot = 0.0
+    acc = 0.0
+    for leg in legs:
+        q = float(leg.qty)
+        acc += float(leg.price) * q
+        tot += q
+    if tot <= 0:
+        raise ValueError("分腿数量之和必须 > 0")
+    return acc / tot
 
 class PendingThesisStore:
     """一张表的增删查改。刻意不碰 TradeDB 的连接池 —— 引擎那条写入是
@@ -313,6 +459,21 @@ class PendingThesisStore:
             self._conn.execute(
                 "ALTER TABLE pending_theses"
                 " ADD COLUMN fill_bar_ts INTEGER NOT NULL DEFAULT 0")
+            self._conn.commit()
+        # ★ T217（2026-12-10）：分批止盈的分腿明细。与上面几列同款 ——
+        #   SCHEMA 只对新库有效，生产库那张表早就存在，必须显式 ALTER；
+        #   而 set_exit 的 SQL 一旦引用这一列就会「表里没这列」抛错，
+        #   抛在平仓路径上就是每轮一条 ERROR。
+        #
+        #   ★ 这里**不回填**：老行没有分腿事实，回填成「单腿 = 全部量」
+        #     看起来最省事，但那等于**编造**一件没发生过的事 ——
+        #     当年那笔到底是一次平完还是分批平完，库里根本没有这个信息。
+        #     老行保持空串（= 没有分腿信息），加权价由 exit_price 承担，
+        #     语义与补列之前一致。
+        if "exit_legs" not in have:
+            self._conn.execute(
+                "ALTER TABLE pending_theses"
+                " ADD COLUMN exit_legs TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
         # ★ CURSOR-1（2026-12-02）：游标的绝对时间戳。
         #   与上面三列同款，SCHEMA 改了但老库不会自动长列。
@@ -601,7 +762,9 @@ class PendingThesisStore:
         return True
 
     def set_exit(self, thesis_id: str, ts: int, price: float, net_r: float,
-                 note: str = "", priced: Optional[bool] = None) -> None:
+                 note: str = "", priced: Optional[bool] = None,
+                 legs: Optional[Sequence[Any]] = None,
+                 total_qty: Optional[float] = None) -> None:
         """写平仓事实。
 
         ★★ `priced`（PRICED-1，2026-12-03）：`price` 是不是**真实成交价**。
@@ -621,14 +784,59 @@ class PendingThesisStore:
           推断规则（`价>0 且 净R!=0`）对"真价但恰好打平"会给出 False
           （保守：把真价当未定价，不会把占位当真价），而显式传参的
           调用点没有这个歧义。下一轮会把所有调用点改成显式。
+
+        ★★ T217（2026-12-10）：分批止盈 —— `legs` / `total_qty`。
+
+          传 `legs`（[ExitLeg 或 (ts, price, qty) 或同名字典]）时：
+            · 开关 `AI_PARTIAL_EXIT` **关着 → 整段忽略**，不改价、不写列，
+              行为与加这个功能之前逐字一致（回测里安全地批量传腿）；
+            · 开着 → 校验（每腿量价 > 0、sum(qty) 必须等于 `total_qty`）后，
+              把 `exit_price` 写成**按量加权的离场价**，并把明细落进
+              `exit_legs`。腿是权威，传进来的 `price` 会被覆盖。
+
+          ★ 单腿时加权价**逐字等于**那一腿价格（`weighted_exit_price`
+            走原值返回，不做 p*q/q 的算术）—— 否则「开关打开但只有一腿」
+            的历史账会与开关关闭时差最后几位，而本项目的重放可信度
+            正是靠"逐字一致"判定的。
+
+          ★ 本函数只保证 `exit_price` 与 `exit_legs` 自洽；`net_r` 仍由
+            调用方用**加权后的离场价**代入原公式算（公式不变，只换输入）。
+            正确顺序：先算 weighted_exit_price → 再算 net_r → 一起传进来。
         """
+        # ---- T217（2026-12-10）：分批止盈 ----------------------------------
+        # 开关关着时，这一段**完全不进入**：SQL 与参数与加这个功能之前逐字一致，
+        # 连 exit_legs 列都不碰（保持老行的空串语义）。
+        legs_text = ""
+        use_legs = bool(legs) and partial_exit_enabled()
+        if use_legs:
+            parsed = parse_exit_legs(dump_exit_legs(list(legs or [])))
+            # 硬错直接抛：腿与总量对不上时加权价是错的，而它直接进 net_r。
+            validate_exit_legs(parsed, total_qty=total_qty)
+            # ★ 分腿时以腿为权威，price 参数被加权价覆盖（不是"取更差的那个"）。
+            price = weighted_exit_price(parsed)
+            legs_text = dump_exit_legs(parsed)
+            if priced is None:
+                # 腿都是真实成交价；计价方式明确，不必再靠 note 措辞推断。
+                priced = True
+        elif legs:
+            # 传了腿但开关关着：**不写、不改价**，保持与加功能前一致。
+            # 记 debug 而不是 warning：回测里批量传腿是正常用法。
+            logger.debug("分批止盈开关未开，忽略 %d 条腿", len(list(legs)))
+
         if priced is None:
             priced = bool(float(price) > 0 and abs(float(net_r)) > 1e-12)
-        self._conn.execute(
-            "UPDATE pending_theses SET exit_ts=?, exit_price=?, net_r=?, "
-            "priced=?, note=?, updated_ts=? WHERE thesis_id=?",
-            (int(ts), float(price), float(net_r), 1 if priced else 0,
-             note, int(time.time() * 1000), thesis_id))
+        if use_legs:
+            self._conn.execute(
+                "UPDATE pending_theses SET exit_ts=?, exit_price=?, net_r=?, "
+                "priced=?, note=?, exit_legs=?, updated_ts=? WHERE thesis_id=?",
+                (int(ts), float(price), float(net_r), 1 if priced else 0,
+                 note, legs_text, int(time.time() * 1000), thesis_id))
+        else:
+            self._conn.execute(
+                "UPDATE pending_theses SET exit_ts=?, exit_price=?, net_r=?, "
+                "priced=?, note=?, updated_ts=? WHERE thesis_id=?",
+                (int(ts), float(price), float(net_r), 1 if priced else 0,
+                 note, int(time.time() * 1000), thesis_id))
         self._conn.commit()
 
     def put_action(self, *, thesis_id: str, kind: str, state_after: str,

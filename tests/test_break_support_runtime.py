@@ -29,7 +29,7 @@ def _mk_db(path, sqls):
 BASE = 1778212800000        # 2026-05-08 附近的真实整点毫秒
 
 
-def _src(tmp_path, n_hours=30, vol=7.5, base=BASE):
+def _src(tmp_path, n_hours=30, vol=7.5, base=BASE, h1_vol=99.0):
     kbar = tmp_path / "kbar.db"
     rng = tmp_path / "range.db"
     _mk_db(kbar, ["create table kbar_evolution (ts integer, symbol text, "
@@ -49,10 +49,11 @@ def _src(tmp_path, n_hours=30, vol=7.5, base=BASE):
     con = sqlite3.connect(str(rng))
     try:
         for i in range(n_hours):
-            # ★ volume 故意写 0：生产上它常为 0，量能必须来自 15m 聚合
+            # T216（2026-12-10）：量能来源已改为 bars_1h.volume（全历史）。
+            # 这里写一个**与 15m 聚合不同**的真实量，读错来源就会露。
             con.execute("insert into bars_1h values (?,?,?,?,?,?,?,?)",
                         ("BTCUSDT", base + i * HOUR, 100.0, 101.0, 99.0, 100.0,
-                         0.0, "official"))
+                         h1_vol, "official"))
         con.commit()
     finally:
         con.close()
@@ -60,13 +61,17 @@ def _src(tmp_path, n_hours=30, vol=7.5, base=BASE):
 
 
 def test_带量1h真的带上了量(tmp_path) -> None:
-    """★ 核心回归：`bars_1h.volume` 是 0 时，量能必须从 15m 聚合注入。"""
-    kbar, rng = _src(tmp_path, n_hours=8, vol=7.5)
+    """★ 核心回归：1h 量能必须被真的注入，不能颗粒无收。
+
+    T216（2026-12-10）改了**来源**：从 15m 聚合改为 bars_1h.volume。
+    这条仍然要验的是「量到底没没到形态判据里」。
+    """
+    kbar, rng = _src(tmp_path, n_hours=8, vol=7.5, h1_vol=99.0)
     src = S.PlanSource(kbar_db=kbar, range_db=rng, symbol="BTCUSDT")
     bars = src._bars_1h_vol(None)
     assert len(bars) == 8
-    # 每 1h 有 4 根 15m、每根 7.5 → 30.0
-    assert all(abs(float(b.v) - 30.0) < 1e-9 for b in bars), \
+    # 现在取 bars_1h.volume（99.0）；15m 聚合会得到 30.0，两者故意不同
+    assert all(abs(float(b.v) - 99.0) < 1e-9 for b in bars), \
         [b.v for b in bars]
     assert all(float(b.v) > 0 for b in bars), \
         "量能恒为 0 = 量能判据静默失效"
@@ -117,5 +122,7 @@ def test_量能字典的键必须是时间戳不是价格(tmp_path) -> None:
     for k in vols:
         assert k % 3_600_000 == 0, "键不是整点时间戳：%r" % (k,)
         assert k > 10 ** 9, "键看起来像价格而不是毫秒时间戳：%r" % (k,)
-    assert all(abs(float(v) - 30.0) < 1e-9 for v in vols.values()), \
+    # T216（2026-12-10）：量能现在直接取 bars_1h.volume（fixture 里是 99.0）。
+    # 若看到 30.0，说明又在聚合 15m（4 根 * 7.5）—— 那正是被修掉的缺陷。
+    assert all(abs(float(v) - 99.0) < 1e-9 for v in vols.values()), \
         sorted(vols.values())[:5]

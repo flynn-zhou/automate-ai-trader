@@ -273,33 +273,47 @@ class PlanSource:
         return {int(r[0]): ((r[1] or ""), (r[2] or "")) for r in rows}
 
     def _h1_volumes(self) -> Dict[int, float]:
-        """1h 量能：由 15m 演化行按小时聚合（`bars_1h.volume` 常为 0）。"""
-        con = _ro(self.kbar_db)
+        """1h 量能：直接读区间库的 bars_1h.volume（全历史）。
+
+        ★★ 2026-12-10（T216）改：原来是从 kbar.db 的 kbar_evolution
+          按 15m 行聚合，理由是「bars_1h.volume 常为 0」。
+
+          这个理由**在生产库上已不成立**：实测 bars_1h 3057 根（08-04 →
+          12-10），3057 根全部有量。而 kbar_evolution 只有最近约 24 小时
+          —— 它是**增量写入的派生表**，每次构建只喂 22 根
+          （见 kbar_meta 的 source:BTCUSDT:15m:facts，bars=22）。
+
+          后果不是报错，是**开仓窗口几乎全部消失**：
+          build_open_windows 里 ref <= 0 直接 continue，于是
+          「量能参考缺失」和「这根确实没量」长得一模一样，一声不响。
+          实测按旧路径建窗只有 **1** 个窗口；按 bars_1h 口径有 **52** 个。
+
+        ★ 两个来源是**同一份真值**，这点逐小时核对过：重叠的 24 小时里
+          22 个小时比值精确 1.0000，另 2 小时是 15m 根不全（0.744 / 0.90）。
+          所以这次换的不是「口径」，是「覆盖」——同一份数的更长历史。
+
+        ★ 为什么量缺失时**只告警、不回退**到 15m 聚合：回退会造出第二个
+          真值来源，正是本仓库反复吃亏的「同一事实两个来源」。缺量就该
+          fail-closed（跳过那个小时），但必须**看得见** —— 所以有 0 就喊一次，
+          计数变了才再喊，避免每小时刷屏。
+        """
+        con = _ro(self.range_db)
         try:
-            # ★★ 2026-12-08：别名**必须**避开 `h`。
-            #
-            #   表里已经有列 `h`（最高价），而原写法是
-            #       select (ts/3600000)*3600000 as h, sum(vol) ... group by h
-            #   `group by h` 到底绑定「输出别名」还是「列 h」，**取决于
-            #   SQLite 版本**：本机 3.35.5 绑定到列 h（最高价）→ 整段历史被
-            #   合成一个桶，键变成价格而不是时间戳；而生产服务器上的版本
-            #   绑定到别名，所以生产一直是对的。
-            #
-            #   这种「一半环境对、一半环境错」的 SQL 是最坏的一类：
-            #   本地测试全绿、生产也不报错，只有换台机器才炸。
-            #   一旦绑定到列 h，`vols.get(ts)` 全部落空 → 1h 量能恒为 0 →
-            #   `build_open_windows` 里 `ref <= 0` 直接 continue →
-            #   **永远没有开仓窗口**，而且一声不响（正是本仓库反复栽的坑）。
-            #
-            #   所以别名改成不可能撞名的 `hour_ms`，把正确性从版本行为里拿回来。
             rows = con.execute(
-                "select (ts/3600000)*3600000 as hour_ms, sum(vol)"
-                " from kbar_evolution"
-                " where symbol=? and interval_ms=900000 group by hour_ms",
+                "select ts, volume from bars_1h where symbol=?",
                 (self.symbol,)).fetchall()
         finally:
             con.close()
-        return {int(r[0]): float(r[1] or 0.0) for r in rows}
+        vols = {int(r[0]): float(r[1] or 0.0) for r in rows}
+        zero = sum(1 for v in vols.values() if v <= 0)
+        if zero and zero != getattr(self, "_vol_zero_logged", None):
+            self._vol_zero_logged = zero
+            logger.warning(
+                "1h 量能有 %d/%d 根为 0（%s）：这些小时的开仓窗口会被判"
+                "「量能参考缺失」而跳过。若这个数突然变大到接近全库，"
+                "说明 bars_1h 的量能掉空了 —— 窗口会静默消失。",
+                zero, len(vols), self.symbol)
+        return vols
 
     # ------------------------------------------------------------ 上下文
 

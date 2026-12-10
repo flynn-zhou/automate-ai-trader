@@ -35,8 +35,11 @@ class _Acct:
     def __init__(self, mirror):
         self.mirror = mirror
 
-    def position_view(self):
-        return self.mirror.position_view()
+    def position_view(self, symbol=""):
+        # ★ 必须收 symbol 并转发（2026-12-10 生产回归）：
+        #   镜像存的是全账户所有品种，不加过滤会把别的币算成本引擎的敞口。
+        #   替身不收这个参数，就等于把那条契约藏起来了。
+        return self.mirror.position_view(symbol)
 
 
 def _engine(mirror=None, pos=None, adopted=None, ex_name="live"):
@@ -47,6 +50,8 @@ def _engine(mirror=None, pos=None, adopted=None, ex_name="live"):
     eng.pos = pos
     eng.adopted_pos = adopted
     eng.ex = SimpleNamespace(name=ex_name)
+    # 引擎按自己的品种问镜像，替身必须给出这个属性
+    eng.tcfg = SimpleNamespace(symbol="BTCUSDT")
     eng._truth_cache_state = None
     # 替身必须满足真实类的契约（类常量也是契约的一部分）
     eng.TRUTH_CACHE_TTL_MS = DecisionEngine.TRUTH_CACHE_TTL_MS

@@ -5793,7 +5793,11 @@ class DecisionEngine:
                     "stale": True, "stale_reason": "no_account_module",
                     "source": "none"}
         try:
-            view = dict(acct.position_view() or {})
+            # ★ 必须按【本引擎交易的品种】过滤：镜像存的是全账户所有品种，
+            #   加总出来的数字不是我们的敞口（2026-12-10 生产回归：账户里有
+            #   2.4 的其它品种 → 每 60 秒一次假分歧 + 一次全量对账）。
+            view = dict(acct.position_view(
+                getattr(self.tcfg, "symbol", "") or "") or {})
         except Exception as e:                              # noqa: BLE001
             # 镜像读失败 = 不知道。绝不当成空仓。
             logger.warning("[事实] 读镜像持仓失败（按未知处理）：%s", e)

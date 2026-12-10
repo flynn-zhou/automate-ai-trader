@@ -179,8 +179,16 @@ class AccountMirror:
     def _bump(self) -> None:
         self._version = int(getattr(self, "_version", 0)) + 1
 
-    def position_view(self) -> Dict[str, Any]:
+    def position_view(self, symbol: str = "") -> Dict[str, Any]:
         """交易所**净持仓**的统一读法：值 + 它的证据（版本/新鲜度）。
+
+        ★ `symbol` 是**必给的**（2026-12-10 生产回归）：镜像里存的是
+          **全账户所有品种**的持仓，把它们加总成一个数字没有任何意义。
+          上线后立刻炸出来：账户里有一笔 2.4 的其它品种，BTC 其实是空仓，
+          而这里返回 +2.4 —— 引擎每 60 秒判一次「内存与镜像分歧」，
+          一天 223 条告警 + 223 次强制全量对账。
+          所以按品种过滤，默认空串只用于「我确实想看全账户合计」的场合，
+          决策侧一律显式传 symbol。
 
         ★ 为什么单开一个方法（T211 立场反转的第一块砖）：
           引擎过去各自读 `self.pos` / `self.adopted_pos`（内存），
@@ -202,7 +210,10 @@ class AccountMirror:
         now = _now_ms()
         self._evaluate(now)
         qty = 0.0
+        _want = str(symbol or "").strip().upper()
         for p in (self._positions or ()):
+            if _want and str(p.get("symbol") or "").strip().upper() != _want:
+                continue
             q = _num(p.get("qty"))
             if str(p.get("side") or "").upper() == "SHORT":
                 q = -q

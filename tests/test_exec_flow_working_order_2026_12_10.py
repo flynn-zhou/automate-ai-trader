@@ -119,3 +119,123 @@ def test_stoppable_follows_filled_fact_not_state_word():
     # 状态写着已终止，但没成交过 —— 仍然不是「能不能终止」的依据
     assert _stoppable_of({"filled_ts": 0, "state": "CANCELLED"}) is True
     assert _stoppable_of({}) is True
+
+
+# ============================================ 端到端：真的打一次 /api/trade/exec-flow
+#
+# ★ 为什么必须有这一条：上面那些只钉了纯函数。路由里少一个变量名
+#   （`_pcd` / `_order_by_cid`）纯函数测试**全绿**，而生产上面板一打开就是
+#   500 —— 用户看到的仍然是「看不到那张单」。这个项目吃过太多次这种亏。
+
+def _cfg():
+    from types import SimpleNamespace as _S
+    return _S(web=_S(auth_token=""),
+              store=_S(path="data/x.db"),
+              trading=_S(mode="paper", strategy="pending", symbol="BTCUSDT",
+                         exec_market="perp", risk_pct=8.0, leverage=22.0,
+                         api_key="", api_secret=""),
+              strategies={}, market=_S(http_proxy=""))
+
+
+def _feed():
+    from types import SimpleNamespace as _S
+    return _S(store=None, snapshot=lambda: {"src": "test", "bars": {}})
+
+
+class _Acct:
+    """账户镜像替身：orders 里放那张**条件单**（交易所事实）。"""
+
+    def __init__(self, orders):
+        self._orders = orders
+        from types import SimpleNamespace as _S
+        self.hub = _S(subscribe=lambda: None, unsubscribe=lambda q: None)
+        self.mirror = _S(stats=lambda: {"poller_ok": 0})
+        self.store = _S(recent=lambda limit=0: [], since=lambda seq, limit=0: [],
+                        search=lambda q, limit=0: [])
+
+    def snapshot(self):
+        return {"ts": 1, "balance": 117.0, "equity": 106.94, "available": 52.72,
+                "stale": False, "stale_reason": "", "age_ms": 0,
+                "positions": [], "orders": self._orders}
+
+    def recent(self, limit=0):
+        return []
+
+    def state(self):
+        return {"snapshot": self.snapshot(), "stats": {},
+                "stream_connected": False, "stream_reconnects": 0,
+                "poller_rounds": 0}
+
+
+def test_exec_flow_route_exposes_the_conditional_order(tmp_path):
+    """端到端：面板那一行必须带着「交易所上那张条件单」+ 可终止。"""
+    from types import SimpleNamespace as _S
+    from ai_trader.trading.pending_thesis_store import PendingThesisStore
+    from ai_trader.web.app import create_app
+
+    cid = str(pending_client_id(TID))
+    orders = [{"client_id": cid, "qty": 0.02, "price": 47870.8,
+               "stop_price": 47870.8, "type": "STOP",
+               "order_id": "3000002533609992"}]
+
+    st = PendingThesisStore(str(tmp_path / "p.db"))
+    try:
+        st.upsert_thesis({"thesis_id": TID,
+                          "kind": "下跌中继EMA多次拒绝上引线突破限价单",
+                          "direction": "down", "side": "SELL",
+                          "order_type": "STOP", "order_price": 47870.8,
+                          "stop_price": 48388.15, "bar_ts": 1796910600000,
+                          "updated_ts": 1796911110642, "state": "ARMED",
+                          "horizon_min": 90})
+        eng = _S(pending=st, cfg=_cfg())
+        app = create_app(_cfg(), _feed(), engine=eng, account=_Acct(orders))
+        app.config["TESTING"] = True
+        r = app.test_client().get("/api/trade/exec-flow?limit=8")
+        assert r.status_code == 200, r.get_data(as_text=True)[:300]
+        items = r.get_json()["items"]
+        mine = [i for i in items if i["id"] == TID]
+        assert mine, "这条计划没出现在执行链路里"
+        it = mine[0]
+        assert it["working"] is not None, "交易所上那张单没被带出来"
+        assert it["working"]["client_id"] == cid
+        assert it["working"]["type"] == "STOP"
+        assert it["working"]["price"] == 47870.8
+        assert it["working"]["qty"] == 0.02
+        assert it["working"]["is_algo"] is True, "条件单没被标成条件单"
+        assert it["stoppable"] is True
+        assert it["manual_stop_ts"] == 0
+    finally:
+        try:
+            st.close()
+        except Exception:                      # noqa: BLE001
+            pass
+
+
+def test_exec_flow_route_says_no_order_when_exchange_has_none(tmp_path):
+    """端到端对照组：交易所上没有它 → working 必须是 None，不许编一个 0 价。"""
+    from types import SimpleNamespace as _S
+    from ai_trader.trading.pending_thesis_store import PendingThesisStore
+    from ai_trader.web.app import create_app
+
+    st = PendingThesisStore(str(tmp_path / "p2.db"))
+    try:
+        st.upsert_thesis({"thesis_id": TID, "kind": "k", "direction": "down",
+                          "order_type": "STOP", "order_price": 47870.8,
+                          "bar_ts": 1796910600000, "updated_ts": 1796911110642,
+                          "state": "EXPECTED"})
+        eng = _S(pending=st, cfg=_cfg())
+        app = create_app(_cfg(), _feed(), engine=eng,
+                         account=_Acct([{"client_id": "aos_coin_other",
+                                         "qty": 2.0, "price": 1429.73,
+                                         "type": "LIMIT"}]))
+        app.config["TESTING"] = True
+        r = app.test_client().get("/api/trade/exec-flow?limit=8")
+        assert r.status_code == 200
+        it = [i for i in r.get_json()["items"] if i["id"] == TID][0]
+        assert it["working"] is None
+        assert it["stoppable"] is True
+    finally:
+        try:
+            st.close()
+        except Exception:                      # noqa: BLE001
+            pass

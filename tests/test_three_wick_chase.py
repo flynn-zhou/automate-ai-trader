@@ -419,3 +419,55 @@ def test_history_rows_without_chase_fields_keep_the_old_behaviour():
     for n in (0, 1, 7, 20):
         assert price_after(th, n) == BASE
 
+# ============================ 五、粗周期 arming 的 5m 时钟（T221，2026-12-10）
+
+def test_coarse_arming_records_the_5m_chase_clock():
+    """★★ T221：三引线走的是**粗周期确认**（claim_on_entry=False）。
+
+    这一支以前**从不设** armed_at_sub_ts，而抬价把它当唯一时钟：
+    `_chase_price()` 的前置条件「armed_at_sub_ts is not None」永不成立 →
+    直接原样返回计划价 → want_price == 交易所上的挂单价 → 撤旧挂新判
+    「已对齐」→ **静默 return False、零日志**。
+
+    生产实证：全库 11 条配了 chase_step_pts 的行，armed_at_sub_ts 全是 NULL；
+    挂单价冻结在基准价（50617.60 一动不动 18 分钟）。追价这个特性
+    **上线至今一次都没生效过**。
+
+    ★ 以前为什么测不出来：本文件所有场景都用 claim_on_entry=True（子根分支），
+      而那一支本来就会设这一列 —— 测的是另一条路。测试绿得很，生产没跑过。
+    """
+    bars15, subs = scenario()
+    res = T.run(wick_thesis(), bars15, T.LineBook(),
+                claim=claim_at(T0), entry_bars=subs, claim_on_entry=False)
+    transition_to(res, T.ARMED)
+    assert res.armed_at_sub_ts is not None, \
+        "粗周期 arming 必须记下 5m 时钟，否则抬价永远是死的"
+    # 锚点 = 本桶最后一根 5m 的开盘时刻（= arming 这一刻刚收盘的那根）。
+    # 本桶 T0..T0+15m 里的 5m 是 T0 / T0+5m / T0+10m，末根就是 T0+10m。
+    # ★ 这个约定与子根分支逐字一致：锚点当根 elapsed=0 不抬，
+    #   **下一根** elapsed=1 抬 10U（= 用户口径「B 之后每过 1 根 5m」）。
+    assert int(res.armed_at_sub_ts) == int(T0 + 2 * M5)
+
+
+def test_coarse_arming_without_chase_keeps_anchor_none():
+    """控制组：没配抬价的计划**一个字节都不变**（老行行为逐字保留）。"""
+    bars15, subs = scenario()
+    res = T.run(wick_thesis(chase_step_pts=0.0), bars15, T.LineBook(),
+                claim=claim_at(T0), entry_bars=subs, claim_on_entry=False)
+    transition_to(res, T.ARMED)
+    assert res.armed_at_sub_ts is None
+
+
+def test_coarse_anchor_makes_chase_actually_move():
+    """端到端：拿粗周期 arming 落下来的锚点算抬价 —— 锚点当根不动，
+    下一根就动（用户口径「B 之后每过 1 根 5m 抬 10U」）。"""
+    bars15, subs = scenario()
+    res = T.run(wick_thesis(), bars15, T.LineBook(),
+                claim=claim_at(T0), entry_bars=subs, claim_on_entry=False)
+    transition_to(res, T.ARMED)
+    th = wick_thesis()
+    anchor_ts = int(res.armed_at_sub_ts)
+    assert T._chase_price(th, anchor_ts, anchor_ts, M5) == BASE
+    assert T._chase_price(th, anchor_ts + M5, anchor_ts, M5) == BASE + 10.0
+    assert T._chase_price(th, anchor_ts + 7 * M5, anchor_ts, M5) == BASE + 70.0
+

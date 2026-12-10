@@ -1656,6 +1656,55 @@ def run(thesis: Thesis,
                     # ★★ FREEZE-1：粗周期锚点必须是**时间戳**。
                     #   只记下标的话，它恒等于缓冲末尾，成交守卫永远进不去。
                     armed_bar_ts = int(ts)
+                    # ★★★ T221（2026-12-10）：抬价（追价）的 5m 时钟。
+                    #
+                    #   这一支（三引线 / EMA 拒绝）**从来不设** armed_at_sub_ts，
+                    #   而 T189 的抬价把它当唯一时钟：
+                    #     _chase_price() 的前置条件「armed_at_sub_ts is not None」
+                    #   永不成立 → 它直接原样返回计划价 → 引擎拿到的 want_price
+                    #   与交易所上的挂单价相等 → 撤旧挂新判「已对齐」→
+                    #   **静默 return False，零日志**。
+                    #
+                    #   生产实证：全库 11 条配了 chase_step_pts 的行，
+                    #   armed_at_sub_ts 全是 NULL（0 条有值）；全部日志里
+                    #   「追价/重挂/reprice」0 次命中；挂单价冻结在基准价
+                    #   （50617.60 / 47491.20 一动不动）。也就是说这个特性
+                    #   **上线至今一次都没生效过**。
+                    #
+                    #   ★ 为什么以前的测试全绿：test_three_wick_chase.py 的
+                    #     场景用的是 claim_on_entry=True（子根分支），那一支
+                    #     本来就会设这一列 —— 测的是另一条路。
+                    #
+                    #   在这里补记「arming 那一刻的 5m 子 K」，正是这一列在
+                    #   SCHEMA 里的定义（子根分支早就在做同一件事）。
+                    #
+                    #   ★ 对成交守卫**等价**，不是放宽：两者都排除本桶内的子根
+                    #     —— 锚点 = 本桶最后一根 5m，sb_ts <= 锚点 → 不算成交；
+                    #     旧的下标/粗锚点判据同样把本桶整桶排除。
+                    #   ★ 只对**配了抬价**的计划记：其它计划一个字节都不变，
+                    #     这样这条修补的影响面正好等于它的动机。
+                    try:
+                        _chase_cfg = float(
+                            getattr(thesis, "chase_step_pts", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        _chase_cfg = 0.0
+                    #   ★ 锚点取「本桶最后一根 5m 的开盘时刻」—— 那一根正是
+                    #     在 arming 这一刻**刚收盘**的 5m（15m 收盘 = 桶内末根
+                    #     5m 收盘）。于是抬价的 elapsed_bars =
+                    #     (下一根 sb_ts - 锚点) // 300_000 在下一根正好 = 1，
+                    #     与用户口径「B 之后每过 1 根 5m 抬 10U」逐字对上。
+                    #   ★ 不能用 `_b5_for_read`：它是 `_b5_since()` 的结果，
+                    #     在**成交之前恒为 None**（那段注释写明「还没成交判不了」），
+                    #     拿它当锚点等于什么也没做 —— 我第一版就这么写的。
+                    #   ★ 没有 5m 数据（纯 15m 回放）时 subs 为空 → 不记，
+                    #     与今天的行为一致（宁可抬不了价，也不许瞎猜时钟）。
+                    if _chase_cfg > 0 and subs:
+                        try:
+                            _a5 = int(getattr(subs[-1], "ts", 0) or 0)
+                        except Exception:                # noqa: BLE001
+                            _a5 = 0
+                        if _a5 > 0:
+                            armed_at_sub_ts = _a5
                     armed_ref_close = float(bar.c)
             continue
 

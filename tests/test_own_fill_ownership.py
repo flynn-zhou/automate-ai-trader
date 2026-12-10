@@ -59,7 +59,7 @@ def _row(tid, state="ARMED"):
 @pytest.mark.asyncio
 async def test_own_fill_is_booked_before_adoption(monkeypatch):
     """我方单已成交 → 先按策略仓落账，不许走接管。"""
-    async def fake_qty(ex, tid):
+    async def fake_qty(ex, tid, truth=None):
         return 0.01 if tid == "T1" else None
 
     monkeypatch.setattr(E, "pending_own_filled_qty", fake_qty)
@@ -75,7 +75,7 @@ async def test_own_fill_is_booked_before_adoption(monkeypatch):
 @pytest.mark.asyncio
 async def test_no_fill_means_no_booking(monkeypatch):
     """交易所查不到我方成交 → 什么都不做（人工仓该接管就接管）。"""
-    async def fake_qty(ex, tid):
+    async def fake_qty(ex, tid, truth=None):
         return None
 
     monkeypatch.setattr(E, "pending_own_filled_qty", fake_qty)
@@ -92,7 +92,7 @@ async def test_quantity_is_claimed_back_from_adopted(monkeypatch):
     「交易所比本地账少 0.01」→ 判 position_shrunk_externally → 硬停。
     用新故障掩盖旧故障，比原故障更难查。
     """
-    async def fake_qty(ex, tid):
+    async def fake_qty(ex, tid, truth=None):
         return 0.01
 
     monkeypatch.setattr(E, "pending_own_filled_qty", fake_qty)
@@ -122,7 +122,7 @@ async def test_quantity_is_claimed_back_from_adopted(monkeypatch):
 @pytest.mark.asyncio
 async def test_reverse_side_is_not_claimed(monkeypatch):
     """方向相反不扣：那是两笔不同的仓，不是归属问题。"""
-    async def fake_qty(ex, tid):
+    async def fake_qty(ex, tid, truth=None):
         return 0.01
 
     monkeypatch.setattr(E, "pending_own_filled_qty", fake_qty)

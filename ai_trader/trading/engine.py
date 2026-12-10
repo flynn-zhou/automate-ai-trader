@@ -1477,7 +1477,17 @@ def _trusted_fill_anchor(tid, anchor, booked_now, prog, pos) -> int:
     return 0
 
 
-async def pending_own_order_probe(ex, thesis_id) -> Tuple[str, float]:
+# ★★ T211 第二步（2026-12-10）：交易所对**订单**的事实也走镜像/推流，
+#    不再只靠 5 分钟对账去问。这张缓存由 `on_exchange_order_update`
+#    写入（推流里的 `X` 字段就是最终状态），`pending_own_order_probe` 优先读它。
+#
+#    为什么必须有 TTL：订单状态是**终态**，但缓存不能无限期可信 ——
+#    交易所会丢推流（断线重连）、也会补发旧消息。超过 TTL 就退回
+#    REST 查单，宁可多一次请求，也不要拿一份可能过期的"事实"去改状态机。
+ORDER_TRUTH_TTL_MS = 900_000        # 15 分钟
+
+
+async def pending_own_order_probe(ex, thesis_id, truth=None) -> Tuple[str, float]:
     """问交易所：**我这张单**现在是什么状态、成交了多少？
 
     返回 ``(状态大写, 已成交数量)``；查不到或执行器不支持返回 ``("", 0.0)``。
@@ -1501,11 +1511,21 @@ async def pending_own_order_probe(ex, thesis_id) -> Tuple[str, float]:
     ★ 为什么不能顺手清掉 `filled_ts`：那可能是更早一次**真实**成交留下的
       锚点（EXIT-1 依赖它）。纠正状态与抹掉成交事实是两件事，只做前者。
     """
+    cid = pending_client_id(thesis_id)
+    # ★ 先读推流带来的事实（秒级，且不花配额）。只有拿不到或已过期才问 REST。
+    #   `truth` 是调用方传进来的读取器（引擎持有缓存），模块级函数不碰全局状态。
+    if truth is not None:
+        try:
+            _st, _got, _age = truth(cid)
+            if _st and _age >= 0 and _age <= ORDER_TRUTH_TTL_MS:
+                return str(_st).upper(), float(_got or 0.0)
+        except Exception as e:                           # noqa: BLE001
+            logger.debug("[挂单] 读订单事实缓存失败，退回查单：%s", e)
     q = getattr(ex, "query_order", None)
     if q is None:
         return "", 0.0
     try:
-        od = await q(client_id=pending_client_id(thesis_id))
+        od = await q(client_id=cid)
     except Exception as e:
         logger.error("[挂单] %s 查单失败：%s", thesis_id, e)
         return "", 0.0
@@ -1525,7 +1545,7 @@ def _is_open_status(status: str) -> bool:
     return str(status or "").upper() in ("NEW", "PENDING", "PENDING_NEW")
 
 
-async def pending_own_filled_qty(ex, thesis_id) -> Optional[float]:
+async def pending_own_filled_qty(ex, thesis_id, truth=None) -> Optional[float]:
     """问交易所：**我这张单**成交了多少？返回已成交数量，未成交/查不到返回 None。
 
     ★ 为什么不能用「账户里有仓」当成交证据：账户级净持仓分不清来源。
@@ -1541,7 +1561,7 @@ async def pending_own_filled_qty(ex, thesis_id) -> Optional[float]:
       记成自己的 —— 后者会让 `_pending_close` 得到一个错误的"归属权"，
       进而把用户的仓卖掉。方向必须选保守的那一边。
     """
-    st, got = await pending_own_order_probe(ex, thesis_id)
+    st, got = await pending_own_order_probe(ex, thesis_id, truth=truth)
     if not st:
         # 执行器不支持查单 → 无法证明归属。挂单策略在 live 才需要它，
         # paper/测试桩可能没有；此时按「无法证明即不接管」处理。
@@ -8724,7 +8744,9 @@ class DecisionEngine:
                 _mine = 0.0
                 try:
                     _mine = float(
-                        await pending_own_filled_qty(self.ex, tid) or 0.0)
+                        await pending_own_filled_qty(
+                            self.ex, tid,
+                            truth=getattr(self, "_order_truth_status", None)) or 0.0)
                 except Exception as e:                # noqa: BLE001
                     logger.warning("[挂单] %s 压制前查成交失败（按原逻辑压制）：%s",
                                    tid, e)
@@ -9211,7 +9233,9 @@ class DecisionEngine:
             if self.pos and self._thesis_in_pos(tid):
                 continue
             try:
-                q = await pending_own_filled_qty(self.ex, tid)
+                q = await pending_own_filled_qty(
+                    self.ex, tid,
+                    truth=getattr(self, "_order_truth_status", None))
             except Exception as e:
                 logger.warning("[对账] 查 %s 的成交失败（跳过）：%s", tid, e)
                 continue
@@ -9232,7 +9256,8 @@ class DecisionEngine:
                 #     只有拿到明确的状态才继续。这一次多问只发生在
                 #     「本来就要报警」的路径上，不是热路径。
                 try:
-                    _st, _q2 = await pending_own_order_probe(self.ex, tid)
+                    _st, _q2 = await pending_own_order_probe(
+        self.ex, tid, truth=getattr(self, "_order_truth_status", None))
                 except Exception:              # noqa: BLE001
                     _st, _q2 = "", 0.0
                 if _q2 > 0:
@@ -9648,7 +9673,9 @@ class DecisionEngine:
             return "unknown"
 
         # ★ 归属证据：我那张单真的成交了吗？
-        _filled_qty = await pending_own_filled_qty(self.ex, th.thesis_id)
+        _filled_qty = await pending_own_filled_qty(
+            self.ex, th.thesis_id,
+            truth=getattr(self, "_order_truth_status", None))
         if _filled_qty is None:
             logger.error(
                 "[挂单] %s 判定成交，但交易所查不到这张单的成交"
@@ -11585,7 +11612,8 @@ class DecisionEngine:
         两种误判各有各的代价，但把它当成成交会伪造一笔平仓。
         """
         try:
-            st, got = await pending_own_order_probe(self.ex, tid)
+            st, got = await pending_own_order_probe(
+        self.ex, tid, truth=getattr(self, "_order_truth_status", None))
         except Exception as e:                           # noqa: BLE001
             logger.warning("[挂单] %s 撤单后回读交易所失败（按未成交处理）：%s",
                            tid, e)
@@ -14791,6 +14819,62 @@ class DecisionEngine:
         except Exception:                                    # noqa: BLE001
             pass
 
+    # ------------------------------------------------ 订单事实缓存（T211 第二步）
+
+    def _order_truth_note(self, cid: str, status: str, cum_qty: float,
+                          px: float, ts: int = 0) -> None:
+        """记下交易所对这张单的**最终说法**（推流来源，秒级）。
+
+        ★ T211 第二步的实质：订单状态以前只有一条路能知道 ——
+          5 分钟一次的 `_sync_working_orders` / 逐张 REST 查单。
+          用户改单、我方单被撤，本地视图最长 5 分钟不收敛；
+          而这段时间里状态机会继续按「它还挂着」判断，
+          甚至用 K 线推断出一次并不存在的成交（`fill_bar_ts` 的老坑）。
+
+        ★ 只记账、不动作：这个方法在推流的协程里被调用，
+          不许改 `self.pos` / 状态机 —— 单一写入者原则，见
+          `on_exchange_order_update` 的说明。
+        """
+        cid = str(cid or "")
+        if not cid:
+            return
+        try:
+            cache = getattr(self, "_order_truth", None)
+            if cache is None:
+                cache = self._order_truth = {}
+            cache[cid] = {
+                "status": str(status or "").upper(),
+                "cum_qty": float(cum_qty or 0.0),
+                "px": float(px or 0.0),
+                "ts": int(ts or 0) or int(time.time() * 1000),
+                "seen_ms": int(time.time() * 1000),
+            }
+            if len(cache) > 400:        # 兜底：只留最近的一批
+                for _k in sorted(cache, key=lambda k: cache[k]["seen_ms"])[:-300]:
+                    cache.pop(_k, None)
+        except Exception as e:                               # noqa: BLE001
+            # ★ 这里曾在 debug 级吞掉一个 NameError（`_now_ms` 是 mirror 的，
+            #   不是引擎的），于是「记事实」整个静默失效、测试全绿而我以为接线了。
+            #   记事实失败不能影响交易，但**必须看得见**。
+            logger.warning("[挂单] 记订单事实失败（不影响交易）：%s", e)
+
+    def _order_truth_status(self, cid: str):
+        """读订单事实缓存 → `(状态, 已成交量, 已过去毫秒)`。
+
+        读不到返回 `("", 0.0, -1)`：调用方据此退回 REST 查单。
+        注意空状态必须和「拿到空状态」区分开 —— 后者不存在（写入时已过滤）。
+        """
+        try:
+            cache = getattr(self, "_order_truth", None) or {}
+            row = cache.get(str(cid or ""))
+            if not row:
+                return "", 0.0, -1
+            age = max(0, int(time.time() * 1000) - int(row.get("seen_ms") or 0))
+            return (str(row.get("status") or "").upper(),
+                    float(row.get("cum_qty") or 0.0), age)
+        except Exception:                                    # noqa: BLE001
+            return "", 0.0, -1
+
     def on_exchange_order_update(self, msg) -> None:
         """把一条 `ORDER_TRADE_UPDATE` 接进账本。**同步、绝不抛**。
 
@@ -14811,6 +14895,25 @@ class DecisionEngine:
             o = d.get("o") or {}
             if not o:
                 return
+            # ★★ T211 第二步：**先**把交易所对这张单的最终说法记下来，再做别的。
+            #
+            #   放在所有 early-return **之前**是刻意的：
+            #   · `x != "TRADE"` 的报文（NEW/CANCELED/EXPIRED/AMENDED）
+            #     以前直接丢弃 → 用户改单、我方单被撤，本地最长 5 分钟不知道；
+            #   · 非我方单（用户手单）以前也直接丢弃 → 引擎对账户挂单瞎着。
+            #   而"这张单现在什么状态"本来就是交易所的事实，
+            #   记下来不花钱、不改状态、不影响任何决策路径 ——
+            #   它只是让后面的判断有事实可读（T211 的立场：事实在镜像，
+            #   内存只是缓存；缓存要么新鲜，要么承认自己不知道）。
+            try:
+                self._order_truth_note(
+                    str(o.get("c") or o.get("C") or ""),
+                    str(o.get("X") or ""),
+                    float(o.get("z") or 0.0),
+                    float(o.get("ap") or o.get("L") or 0.0),
+                    int(d.get("E") or d.get("T") or 0))
+            except Exception as e:                        # noqa: BLE001
+                logger.warning("[挂单] 订单事实记录异常（不影响交易）：%s", e)
             if str(o.get("x") or "").upper() != "TRADE":
                 return                      # 只处理「成交」执行类型
             fill_qty = float(o.get("l") or 0.0)

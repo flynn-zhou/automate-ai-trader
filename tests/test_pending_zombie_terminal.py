@@ -104,7 +104,7 @@ def _row(tid, state=T.EXPECTED, bar_ts=1796876100000):
             "next_index": 0, "next_bar_ts": 0}
 
 
-def _eng(tmp_path, tid="t1"):
+def _eng(tmp_path, tid="t1", stale=""):
     store = PTS.PendingThesisStore(str(tmp_path / "p.db"))
     store.upsert_thesis(_row(tid))
     st = SimpleNamespace()
@@ -113,6 +113,12 @@ def _eng(tmp_path, tid="t1"):
     st.pending = store
     st.account = None
     st._sizing_params = lambda: {"sizing.leverage": 22.0}
+
+    # 「价位已失效」判据：默认不成立（返回空串），需要时由测试注入原因。
+    async def _stale(_tid, _intent):
+        return stale
+
+    st._stale_entry_reason = _stale
     for name in ("_gate_pending_margin", "_place_attempts",
                  "_settle_pending_thesis", "_pending_need_margin",
                  "_reclaim_margin", "_is_ours", "_push"):
@@ -228,3 +234,36 @@ def test_zombie_settle_missing_store_method_does_not_raise(tmp_path):
     res = _gate(st)
     assert res is not None and res.ok is False
     assert store.get("t1")["state"] == T.EXPECTED
+
+# ============================================ 失效判据也要落终态（T220-b）
+#
+# 部署之后当场发现的第二个漏：僵尸判据落了终态，但**失效判据排在它前面**。
+# 生产上那条最该收口的行（10 小时旧信号、失败 28 次）每 15 分钟在失效这里
+# 被软拒绝一次，永远停在 EXPECTED —— 压根走不到僵尸判据。
+# 两种判据、同一种错误形状：判据下了结论，那一句只约束这一轮。
+
+def test_stale_with_enough_failures_is_closed(tmp_path):
+    """持续失效（已失败挂单达阈值）→ 必须落 INVALIDATED。"""
+    st, store = _eng(tmp_path, stale="入场 48787.90 高于现价 47874.12")
+    _seed(store, "t1", E.STALE_KILL_AFTER_FAILURES)
+    res = _gate(st)
+    assert res is not None and res.ok is False
+    assert store.get("t1")["state"] == T.INVALIDATED
+    assert "pending_stale_entry" in st.db.kinds()
+
+
+def test_stale_alone_does_not_kill_the_plan(tmp_path):
+    """★ 一次失效**不许**杀计划：这里比的是当下标记价，
+    一根插针就能让它成立一次，而计划下一根可能就好了。"""
+    st, store = _eng(tmp_path, stale="入场 48787.90 高于现价 47874.12")
+    _seed(store, "t1", E.STALE_KILL_AFTER_FAILURES - 1)
+    res = _gate(st)
+    assert res is not None and res.ok is False
+    assert store.get("t1")["state"] == T.EXPECTED, \
+        "失效一次就写终态 = 一次插针杀掉一条好计划"
+
+
+def test_stale_uses_its_own_threshold_not_the_zombie_one(tmp_path):
+    """两道判据的阈值必须分开：失效 3 次、僵尸 12 次。
+    如果哪天有人把失效也接到 MAX_PLACE_ATTEMPTS 上，这条会红。"""
+    assert E.STALE_KILL_AFTER_FAILURES < E.MAX_PLACE_ATTEMPTS

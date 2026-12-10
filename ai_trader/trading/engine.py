@@ -690,6 +690,19 @@ def _system_target_cid(entry_ts) -> str:
 #:   所以这个上限只可能咬到真僵尸，不会误伤正常计划。
 MAX_PLACE_ATTEMPTS = 12
 
+#: 「持续失效」判定阈值：失效判据成立、且**已经失败挂单**这么多次 →
+#: 落 INVALIDATED。
+#:
+#: 为什么需要它（2026-12-10 部署后当场发现）：僵尸判据落了终态，但失效判据
+#: 排在它前面 —— 生产上那条最该收口的行（10 小时旧信号、失败 28 次）每 15
+#: 分钟在失效这里被软拒绝一次，永远停在 EXPECTED，压根走不到僵尸判据。
+#:
+#: 为什么是 3 而不是 1：失效比的是**当下标记价**，一根插针或一次旧价就能让它
+#: 成立一次，而计划下一根可能就好了。3 次是「持续性」的最低证据
+#: （每次失败才 +1，且失败会把状态退回 EXPECTED 重来）。生产那条 28 次、
+#: 横跨 11 小时 —— 真僵尸一定会攒够。
+STALE_KILL_AFTER_FAILURES = 3
+
 
 def pending_client_id(thesis_id) -> str:
     """挂单/撤单**共用**的 clientOrderId。两处必须调同一个函数。
@@ -11313,6 +11326,31 @@ class DecisionEngine:
             self._push("【作废】计划价位已过期",
                        "%s\n%s" % (tid, str(_stale)[:300]),
                        key="pending_stale_entry", min_gap_s=3600)
+            # ★★★ T220-b（2026-12-10，部署后当场发现）：失效判据也必须落终态。
+            #
+            #   为什么是部署之后才发现：僵尸判据我落终态了，但**失效判据排在
+            #   它前面**，于是生产上那条最该收口的行（10 小时旧信号，失败 28 次）
+            #   根本走不到僵尸判据 —— 每 15 分钟在失效这里被软拒绝一次，
+            #   永远停在 EXPECTED。两种判据、同一种错误形状：
+            #   **判据下了结论，那一句只约束这一轮，状态没跟上。**
+            #
+            #   ★ 但**不能**第一次失效就杀：这里比的是「当下标记价」，
+            #     一根插针 / 一次 5xx 后的旧价就能让判据成立一次，
+            #     而计划本身可能下一根就好了。
+            #   ★ 所以用「已经失败挂单 ≥ 3 次」当**持续性证据**：一次插针
+            #     走不到 3 次（每次失败才 +1，且失败会把状态退回 EXPECTED
+            #     重来），而真的挂不出去的计划必然越攒越多。
+            #   ★ 3 次是保守值：生产那条 28 次、横跨 11 小时。
+            _st_try_fn = getattr(self, "_place_attempts", None)
+            _st_tries = int(_st_try_fn(tid) or 0) if _st_try_fn else 0
+            if _st_tries >= STALE_KILL_AFTER_FAILURES:
+                _st_settle = getattr(self, "_settle_pending_thesis", None)
+                if _st_settle is not None:
+                    from . import thesis as _T
+                    _st_settle(tid, _T.INVALIDATED,
+                               "计划价位持续失效（已失败挂单 %d 次，阈值 %d）：%s"
+                               % (_st_tries, STALE_KILL_AFTER_FAILURES,
+                                  str(_stale)[:120]))
             return GateResult(gate=GATE_MARGIN, ok=False, detail=str(_stale))
 
         _tries_fn = getattr(self, "_place_attempts", None)

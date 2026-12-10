@@ -6086,6 +6086,135 @@ class DecisionEngine:
                 pass
         return n
 
+    # ------------------------------------------------ 人工终止（T218）
+    async def manual_stop(self, thesis_id: str, reason: str = "",
+                          operator: str = "") -> Dict[str, Any]:
+        """★ 人工终止一条计划。**只终止计划，不平仓**（用户 2026-12-10 决定）。
+
+        返回 {"ok": bool, "state": str, "detail": str, ...}，不抛异常 ——
+        入口是给人按的，失败必须能用一句话说清，而不是 500。
+
+        ## 为什么这个方法必须写在引擎里，而不是 web 层
+
+        撤单要用 pending_client_id() 的 client_id 口径、要知道"撤单返回 False
+        可能是已成交"、要按事实落终态。这些都是**交易所知识**，全仓只有这里
+        有一份。web 层再写一份，迟早和这里漂移 —— 而漂移的表现是
+        "界面上写着已终止、交易所还挂着单"。
+
+        ## 为什么不用动作队列（曾以为的最佳方案）
+
+        本来打算 put_action(kind="cancel") 让引擎下一轮执行。查了才发现
+        pending_actions()（读 applied=0 的唯一入口）**全仓没有生产调用点**：
+        _apply_pending_action 只吃状态机当轮算出的 res.actions。
+        投进去的动作永远不会被执行 —— 而库里会留下一条"看起来已撤"的记录。
+        这个坑 engine.py 6xxx 行那段注释已经踩过一次（"一条与事实相反的记录，
+        比没有记录更能把排查带偏"）。所以这里走**真撤**。
+
+        ## 三步，顺序不能换
+
+          ① 先落**意图**（set_manual_stop，粘性）：哪怕后面撤单失败，
+             "人按过终止"这件事也必须成立，且高于状态机 —— 否则下一轮
+             重算会把状态写回 EXPECTED，计划复活；
+          ② 再**真撤**交易所单：撤成功才落 CANCELLED（撤失败可能是已成交，
+             不能凭撤失败就写终态）；
+          ③ 最后**留痕**：risk 事件 + 日志，写明是人工终止及原因。
+        """
+        from . import thesis as _T          # 局部别名与本模块其他方法一致
+        tid = str(thesis_id or "").strip()
+        if not tid:
+            return {"ok": False, "detail": "thesis_id 不能为空"}
+        try:
+            row = self.pending.get(tid)
+        except Exception as e:
+            return {"ok": False, "detail": "读计划失败：%s" % str(e)[:120]}
+        if not row:
+            return {"ok": False, "detail": "没有这条计划：%s" % tid[:80]}
+
+        filled_ts = int(row.get("filled_ts") or 0)
+        exit_ts = int(row.get("exit_ts") or 0)
+        state = str(row.get("state") or "")
+        # ★ 已成交/已平仓：按用户决定**不平仓**，明确告知去走平仓流程。
+        #   绝不做"顺手帮你平掉"——那是另一笔真金白银的动作，不该藏在
+        #   「终止计划」这个按钮后面。
+        if filled_ts > 0 or exit_ts > 0:
+            return {"ok": False, "state": state, "need_close": True,
+                    "detail": "这条计划已成交（filled_ts=%d），终止不平仓 —— "
+                              "请先平仓，或另走平仓流程" % filled_ts}
+
+        now_ms = int(time.time() * 1000)
+        note = "人工终止：%s" % (str(reason or "").strip()[:200] or "未填原因")
+        try:
+            self.pending.set_manual_stop(tid, now_ms, note)
+        except Exception as e:
+            return {"ok": False, "detail": "记录人工终止失败：%s" % str(e)[:120]}
+
+        # 已经是终态（比如引擎自己刚判失效）：意图已留痕，没有单可撤。
+        if state in _T.TERMINAL_STATES:
+            self._log_manual_stop(tid, note, state, operator, "")
+            return {"ok": True, "state": state, "already_terminal": True,
+                    "detail": "计划已经在终态 %s，已记录人工终止" % state}
+
+        # ② 真撤：只在"可能挂过单"的状态上尝试。
+        cancel_tried = False
+        cancel_ok = False
+        if state in (_T.ARMED, _T.FILLED):
+            cancel_tried = True
+            fn = getattr(self.ex, "cancel_order", None)
+            if fn is None:
+                logger.error("[人工终止] %s：执行器不支持撤单", tid)
+            else:
+                try:
+                    cancel_ok = bool(await fn(client_id=pending_client_id(tid)))
+                except Exception as e:
+                    logger.error("[人工终止] %s 撤单异常：%s", tid, e)
+                    cancel_ok = False
+
+        if cancel_tried and not cancel_ok:
+            # ★ 撤不掉不能凭"撤失败"写终态：可能已经成交。复查一次事实。
+            try:
+                brief = self.pending.thesis_brief(tid) or {}
+            except Exception:
+                brief = {}
+            if int(brief.get("filled_ts") or 0) > 0:
+                self._log_manual_stop(tid, note, state, operator,
+                                      "撤单时发现已成交")
+                return {"ok": False, "state": state, "need_close": True,
+                        "detail": "撤单时发现这条计划**已经成交**，未平仓；"
+                                  "请走平仓流程（人工终止意图已记录）"}
+            self._log_manual_stop(tid, note, state, operator, "撤单未成功")
+            return {"ok": False, "state": state, "cancel_failed": True,
+                    "detail": "撤单未成功，计划保持 %s；人工终止意图已记录，"
+                              "下一轮会禁止它复活，请稍后重试或人工处理" % state}
+
+        # 撤成功（或本来就没挂过单）→ 落终态。必须落，否则状态机还会推进它。
+        try:
+            _row = self.pending.get(tid) or row
+            _row["state"] = _T.CANCELLED
+            _row["note"] = note
+            self.pending.upsert_thesis(_row)
+        except Exception as e:
+            logger.error("[人工终止] %s 落终态失败：%s", tid, e)
+            return {"ok": False, "state": state,
+                    "detail": "撤单已成功但落终态失败：%s" % str(e)[:120]}
+
+        self._log_manual_stop(tid, note, _T.CANCELLED, operator,
+                              "已撤单" if cancel_tried else "未挂过单")
+        return {"ok": True, "state": _T.CANCELLED, "cancelled_order": cancel_tried,
+                "detail": ("已撤回交易所挂单并终止计划" if cancel_tried
+                           else "计划未挂过单，已终止")}
+
+    def _log_manual_stop(self, tid: str, note: str, state: str,
+                         operator: str, how: str) -> None:
+        """留痕：人工终止必须能被事后查出来是谁、什么时候、为什么。"""
+        msg = "%s（%s%s）" % (note, state, "，" + how if how else "")
+        if operator:
+            msg += "｜操作人=%s" % str(operator)[:40]
+        try:
+            self.db.log_risk("manual_stop", "%s: %s" % (tid, msg))
+        except Exception:
+            logger.warning("[人工终止] 写 risk 事件失败 %s", tid)
+        logger.warning("[人工终止] %s %s", tid, msg)
+
     def _pending_harvest(self, b15, b5=None) -> None:
         """从计划源采集**当前这一根 K** 上新生的计划。
 

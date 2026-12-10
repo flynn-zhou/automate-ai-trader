@@ -607,6 +607,11 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
     app.config["GUARD"] = guard
     app.config["ACCOUNT"] = account
     app.config["MARKET_STORE"] = store or getattr(feed, "store", None)
+    # ★ T218：登录装饰器必须在**所有用到它的路由之前**绑定。
+    #   它原本只 import 在文件末尾（/decisions 那一块），而新加的人工终止
+    #   路由排在更前面 —— 于是 create_app() 执行到那条 @_login_required 时
+    #   会 NameError。py_compile 查不出这类运行时错，只有真跑一遍才暴露。
+    from .auth import login_required as _login_required
     # Flask 跑在 waitress 的线程池里，而执行器（aiohttp 会话）属于主线程的
     # 事件循环。跨线程调协程必须走 run_coroutine_threadsafe，否则
     # 要么 "no running event loop"，要么在错误的循环上创建任务。
@@ -1154,6 +1159,80 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
             _lk.release()
         return jsonify({"ok": True})
 
+    # ---------------------------------------------- 人工终止（T218）
+    @app.get("/api/pending/live")
+    @_login_required
+    def pending_live():
+        """还没进终态的计划 —— 看板按钮要知道能对哪几条动手。
+
+        ★ 只返回判定所需的少数几列。整行太大，而且一旦前端拿到全部字段，
+          就会有人在页面里自己算状态 —— 状态的判定权在状态机。
+        """
+        eng = current_app.config.get("ENGINE")
+        if eng is None or getattr(eng, "pending", None) is None:
+            return jsonify({"ok": False, "error": "引擎未运行"}), 503
+        try:
+            rows = eng.pending.live(limit=50)
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)[:160]}), 500
+        out = []
+        for r in rows or ():
+            filled = int(r.get("filled_ts") or 0) > 0
+            out.append({
+                "thesis_id": str(r.get("thesis_id") or ""),
+                "kind": str(r.get("kind") or ""),
+                "side": str(r.get("side") or ""),
+                "state": str(r.get("state") or ""),
+                "bar_ts": int(r.get("bar_ts") or 0),
+                "order_price": float(r.get("order_price") or 0),
+                "filled": filled,
+                # 已成交的不给终止按钮（按用户决定：只终止计划、不平仓），
+                # 但把事实显示出来，别让人以为按钮坏了。
+                "stoppable": not filled,
+                "manual_stop_ts": int(r.get("manual_stop_ts") or 0),
+            })
+        return jsonify({"ok": True, "rows": out})
+
+    @app.post("/api/pending/thesis/stop")
+    @_login_required
+    def pending_thesis_stop():
+        """★ 人工终止一条计划。只终止计划，**不平仓**（用户 2026-12-10 决定）。
+
+        为什么不在这里写撤单逻辑：撤单要 client_id 口径、要区分"撤失败可能是
+        已成交"、要按事实落终态 —— 那些交易所知识全仓只有 engine.manual_stop
+        有一份。这里只做：读参数、投递、把结果原样告诉人。
+
+        ★ 原因必填：留痕如果只有"人工终止"四个字，三个月后没人知道为什么。
+        """
+        eng = current_app.config.get("ENGINE")
+        lp = current_app.config.get("LOOP")
+        if eng is None or lp is None:
+            return jsonify({"ok": False, "error": "引擎未运行或事件循环不可用"}), 503
+        body = request.get_json(silent=True) or {}
+        tid = str(body.get("thesis_id") or "").strip()
+        reason = str(body.get("reason") or "").strip()
+        if not tid:
+            return jsonify({"ok": False, "error": "thesis_id 不能为空"}), 400
+        if not reason:
+            return jsonify({"ok": False, "error": "原因必填（会写进留痕）"}), 400
+        # 单飞：别让几个并发请求把 waitress 的工作线程全堵在同一个计划上。
+        import threading as _th
+        _lk = globals().setdefault("_MANUAL_STOP_LOCK", _th.Lock())
+        if not _lk.acquire(blocking=False):
+            return jsonify({"ok": False, "error": "上一次终止还在处理，请稍候"}), 429
+        try:
+            import asyncio as _aio
+            fut = _aio.run_coroutine_threadsafe(
+                eng.manual_stop(tid, reason, operator="看板"), lp)
+            res = fut.result(timeout=15)
+        except Exception as e:
+            logger.warning("人工终止失败: %s", str(e)[:160])
+            return jsonify({"ok": False, "error": str(e)[:160]}), 502
+        finally:
+            _lk.release()
+        code = 200 if res.get("ok") else 409
+        return jsonify(res), code
+
     @app.get("/api/guard")
     def guard_state():
         if guard is None:
@@ -1455,7 +1534,7 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
     # 页面里的令牌：该页与 /admin/* 一样需要登录，令牌只为它内部轮询
     # /api/* 用（before_request 对所有 /api/* 要令牌）。匿名可访问的 / 与
     # /static/* 不掺这个 —— 那边的红线是「令牌不能进公开页面 HTML」。
-    from .auth import login_required as _login_required
+    # （_login_required 已在工厂开头 import，见那里的注释）
 
     @app.get("/decisions")
     @_login_required

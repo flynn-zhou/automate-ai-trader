@@ -163,6 +163,19 @@ CREATE TABLE IF NOT EXISTS pending_theses (
     --     ① sum(qty) 必须等于开仓量；
     --     ② 单腿时加权价**逐字等于**那一腿的价格（不做任何算术）。
     exit_legs       TEXT NOT NULL DEFAULT '',
+    -- ★★ T218（2026-12-10）：**人工终止的粘性标记**。
+    --
+    --   0 = 没有人工终止过（老行、以及引擎自己判失效的行都走这条）。
+    --   >0 = 用户在某毫秒单方面终止过这一条，之后**永远不许再被重算复活**。
+    --
+    --   为什么必须单独一列，而不是只把 state 写成 CANCELLED：
+    --   state 是**状态机算出来的结果**，引擎每轮都会重算并 upsert。
+    --   撤单有可能失败（交易所拒、断线），失败时状态会退回 EXPECTED，
+    --   于是「人工终止」这件事在库里就消失了 —— 用户以为按过了，
+    --   下一轮系统又把单挂出去。这不是显示问题，是**把人的意志丢了**。
+    --   所以意图必须与执行结果分开存，且优先级高于状态机。
+    manual_stop_ts   INTEGER NOT NULL DEFAULT 0,
+    manual_stop_note TEXT NOT NULL DEFAULT '',
     -- 记账
     ambiguous       INTEGER NOT NULL DEFAULT 0,
     note            TEXT NOT NULL DEFAULT '',
@@ -475,6 +488,19 @@ class PendingThesisStore:
                 "ALTER TABLE pending_theses"
                 " ADD COLUMN exit_legs TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
+        # ★ T218（2026-12-10）：人工终止的粘性标记。与上面同款幂等 ALTER。
+        #   ★ 这里也**不回填**：历史行从来没有"人工终止"这回事，
+        #     回填 0 是事实（不是猜测），所以默认值本身就够，不必额外 UPDATE。
+        for _col, _ddl in (
+                ("manual_stop_ts",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "manual_stop_ts INTEGER NOT NULL DEFAULT 0"),
+                ("manual_stop_note",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "manual_stop_note TEXT NOT NULL DEFAULT ''")):
+            if _col not in have:
+                self._conn.execute(_ddl)
+                self._conn.commit()
         # ★ CURSOR-1（2026-12-02）：游标的绝对时间戳。
         #   与上面三列同款，SCHEMA 改了但老库不会自动长列。
         #
@@ -655,8 +681,9 @@ class PendingThesisStore:
         """
         try:
             cur = self._conn.execute(
-                "SELECT state, filled_ts, exit_ts FROM pending_theses"
-                " WHERE thesis_id=?", (str(thesis_id),)).fetchone()
+                "SELECT state, filled_ts, exit_ts, manual_stop_ts"
+                " FROM pending_theses WHERE thesis_id=?",
+                (str(thesis_id),)).fetchone()
         except Exception:                           # noqa: BLE001
             return want_state
         if cur is None:
@@ -665,14 +692,20 @@ class PendingThesisStore:
         try:
             filled_ts = int(cur[1] or 0)
             exit_ts = int(cur[2] or 0)
+            manual_stop_ts = int(cur[3] or 0)
         except (TypeError, ValueError):
-            filled_ts = exit_ts = 0
+            filled_ts = exit_ts = manual_stop_ts = 0
         want = str(want_state or "")
         if want not in self._NO_REWIND_TO:
             return want_state
         from .thesis import TERMINAL_STATES
         reason = ""
-        if filled_ts > 0:
+        # ★★ T218：人工终止优先于一切。哪怕撤单还没成功、哪怕状态是 EXPECTED，
+        #   被人工终止过的行也不许再被写成"活着"的状态 —— 否则用户按了终止、
+        #   系统下一轮又把它挂出去，人的意志就被状态机覆盖了。
+        if manual_stop_ts > 0:
+            reason = "manual_stop_ts=%d（人工终止）" % manual_stop_ts
+        elif filled_ts > 0:
             reason = "filled_ts=%d" % filled_ts
         elif exit_ts > 0:
             reason = "exit_ts=%d" % exit_ts
@@ -838,6 +871,56 @@ class PendingThesisStore:
                 (int(ts), float(price), float(net_r), 1 if priced else 0,
                  note, int(time.time() * 1000), thesis_id))
         self._conn.commit()
+
+
+    # ------------------------------------------------ 人工终止（T218）
+    def set_manual_stop(self, thesis_id: str, ts: int, note: str = "") -> bool:
+        """记录「人工终止」的意图。返回 True = 这一行存在且写入了。
+
+        ★ 只写**意图**，不撤单。撤单由引擎的动作队列执行
+          （_apply_pending_action -> _pending_cancel），因为撤单必须走交易所
+          接口，还要处理"撤的时候发现其实已成交"这种情形 —— 那是执行链路
+          的知识，不该在存储层重写一份。
+
+        ★ 为什么意图要单独存：见 SCHEMA 里 manual_stop_ts 那段。一句话，
+          执行可能失败、可能是慢的，但"人已经按过终止"这件事必须立刻、
+          永久地成立，并且优先级高于状态机。
+
+        ★ 幂等：重复调用只是刷新时间与原因，不会产生第二条撤单动作
+          （动作的幂等由 action_id 保证，见 put_action）。
+        """
+        cur = self._conn.execute(
+            "UPDATE pending_theses SET manual_stop_ts=?, manual_stop_note=?,"
+            " updated_ts=? WHERE thesis_id=?",
+            (int(ts), str(note or "")[:500], int(time.time() * 1000),
+             str(thesis_id)))
+        self._conn.commit()
+        return bool(cur.rowcount)
+
+    def thesis_brief(self, thesis_id: str) -> Optional[Dict[str, Any]]:
+        """读一条 thesis 的极小快照（人工终止入口用来判断能不能动手）。
+
+        只返回判断所需的列，**不返回整行**：整行太大，而且调用方一旦能
+        拿到全部字段就会忍不住在入口里自己算状态 —— 状态的判定权在状态机。
+        """
+        try:
+            r = self._conn.execute(
+                "SELECT state, filled_ts, exit_ts, manual_stop_ts,"
+                " manual_stop_note, order_price, stop_price"
+                " FROM pending_theses WHERE thesis_id=?",
+                (str(thesis_id),)).fetchone()
+        except Exception as e:                      # noqa: BLE001
+            # ★ 不许静默返回 None：None 在上层的意思是"没有这条计划"，
+            #   而这里其实是"读不出来"。两者混一起，会把库/迁移故障
+            #   伪装成"用户点了一条不存在的计划"，排查会朝错方向跑。
+            logger.error("[挂单] 读 thesis_brief 失败 %s：%s", thesis_id, e)
+            raise
+        if r is None:
+            return None
+        return {"state": str(r[0] or ""), "filled_ts": int(r[1] or 0),
+                "exit_ts": int(r[2] or 0), "manual_stop_ts": int(r[3] or 0),
+                "manual_stop_note": str(r[4] or ""),
+                "order_price": float(r[5] or 0), "stop_price": float(r[6] or 0)}
 
     def put_action(self, *, thesis_id: str, kind: str, state_after: str,
                    bar_ts: int, price: float = 0.0,

@@ -61,6 +61,31 @@
   </div>
 </div>
 
+<div class="card">
+  <div class="row" style="align-items:flex-end;gap:14px">
+    <div style="flex:1;min-width:220px">
+      <div class="k">人工终止 &nbsp;单方面终止一条计划</div>
+      <div class="dim" id="ms-hint">只终止计划，<b>不平仓</b>；原因必填——会写进留痕，三个月后要能看懂为什么。</div>
+    </div>
+    <div><button id="ms-reload" type="button">刷新列表</button></div>
+  </div>
+  <div class="tbl-wrap" style="max-height:32vh;margin-top:10px">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:150px">bar 时间</th>
+          <th>形态</th>
+          <th style="width:70px">方向</th>
+          <th style="width:110px">入场价</th>
+          <th style="width:120px">状态</th>
+          <th style="width:150px">操作</th>
+        </tr>
+      </thead>
+      <tbody id="ms-rows"><tr><td colspan="6" class="empty">读取中…</td></tr></tbody>
+    </table>
+  </div>
+</div>
+
 <div class="card" style="padding:0">
   <div class="tbl-wrap">
     <table>
@@ -301,6 +326,123 @@ window.onerror = function (msg, src, line) {
 
   load();
   setInterval(load, POLL_MS);
+})();
+</script>
+
+<script>
+// 人工终止面板（T218）。
+//
+// ★ 为什么前端只做"读列表 + 投一次 POST"：撤单要 client_id 口径、
+//   要区分"撤失败可能是已成交"、要按事实落终态 —— 那些交易所知识全仓
+//   只有 engine.manual_stop 一份。前端再写一遍就是给自己埋两份。
+//
+// ★ 这里不用模板字符串（反引号）：本仓库的编辑/生成链路对反引号
+//   有历史坑，改用字符串拼接更稳。
+(function () {
+  var rowsEl = document.getElementById("ms-rows");
+  var hintEl = document.getElementById("ms-hint");
+  if (!rowsEl) { return; }
+
+  // ★ /api/* 在设了 AI_WEB_TOKEN 之后**一律要令牌**（app.py 的 before_request）。
+  //   这里自己声明一份，不吃另一个 script 块的作用域 —— 块间共享靠的是
+  //   var/function 的全局性，那是隐式的，别人一改成 IIFE 就断。
+  var TOKEN = {{ token|tojson }};
+
+  function q(u) {
+    if (!TOKEN) { return u; }
+    return u + (u.indexOf("?") >= 0 ? "&" : "?") + "token=" + encodeURIComponent(TOKEN);
+  }
+
+  function esc(s) {
+    return String(s === null || s === undefined ? "" : s).replace(
+      /[&<>"]/g, function (c) {
+        return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[c];
+      });
+  }
+
+  function fmt(ms) {
+    if (!ms) { return "-"; }
+    var d = new Date(Number(ms));
+    return d.toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function render(rows) {
+    if (!rows || !rows.length) {
+      rowsEl.innerHTML = '<tr><td colspan="6" class="empty">当前没有活着的计划</td></tr>';
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var filled = !!r.filled;
+      var stopped = Number(r.manual_stop_ts || 0) > 0;
+      var btn;
+      if (filled) {
+        btn = '<span class="dim" title="已成交的计划不平仓：那是另一笔真金白银的动作">已成交，不平仓</span>';
+      } else if (stopped) {
+        btn = '<span class="dim">已人工终止</span>';
+      } else {
+        btn = '<button type="button" data-tid="' + esc(r.thesis_id) + '">终止</button>';
+      }
+      html += "<tr>"
+        + '<td class="dim">' + esc(fmt(r.bar_ts)) + "</td>"
+        + "<td>" + esc(r.kind) + "</td>"
+        + "<td>" + esc(r.side) + "</td>"
+        + "<td>" + esc(r.order_price) + "</td>"
+        + "<td>" + esc(r.state) + "</td>"
+        + "<td>" + btn + "</td>"
+        + "</tr>";
+    }
+    rowsEl.innerHTML = html;
+  }
+
+  function load() {
+    fetch(q("/api/pending/live"), { credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) {
+          rowsEl.innerHTML = '<tr><td colspan="6" class="empty">'
+            + esc(j.error || "读取失败") + "</td></tr>";
+          return;
+        }
+        render(j.rows);
+      })
+      .catch(function (e) {
+        rowsEl.innerHTML = '<tr><td colspan="6" class="empty">' + esc(e) + "</td></tr>";
+      });
+  }
+
+  rowsEl.addEventListener("click", function (ev) {
+    var b = ev.target.closest ? ev.target.closest("button[data-tid]") : null;
+    if (!b) { return; }
+    var tid = b.getAttribute("data-tid");
+    var reason = window.prompt("人工终止原因（必填，会写进留痕）：\n" + tid);
+    if (reason === null) { return; }
+    reason = String(reason).trim();
+    if (!reason) { hintEl.textContent = "原因必填——已放弃本次操作。"; return; }
+    if (!window.confirm("确认单方面终止？\n只终止计划，不平仓。\n\n" + tid + "\n原因：" + reason)) { return; }
+    b.disabled = true;
+    fetch(q("/api/pending/thesis/stop"), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thesis_id: tid, reason: reason })
+    })
+      .then(function (r) {
+        return r.json().then(function (j) { return { status: r.status, j: j }; });
+      })
+      .then(function (x) {
+        hintEl.textContent = (x.j && x.j.detail) ? x.j.detail : ("结果：" + x.status);
+        load();
+      })
+      .catch(function (e) {
+        hintEl.textContent = "请求失败：" + e;
+        b.disabled = false;
+      });
+  });
+
+  document.getElementById("ms-reload").addEventListener("click", load);
+  load();
 })();
 </script>
 {% endblock %}

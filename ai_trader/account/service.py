@@ -543,6 +543,12 @@ class AccountService:
             #     外来单/手单的成就不该让我们凭空建一条 SYSTEM 行 ——
             #     归属是「我记不记得自己发过」，不是「我见过它成交」。
             self._writeback_order_status(o, cid)
+            # ★★ T212（2026-12-10）：`working_orders`（看板/回溯读的那张表）
+            #    以前只在 5 分钟周期对账时刷新 → 用户撤单/改单后本地视图
+            #    最长 5 分钟还在说"这张单挂着"。推流里本来就带着最终状态，
+            #    只是没人回写。这里与上面的 ledger 回写并列：同样只改已存在
+            #    的行（外来单不入账），同样只做 UPDATE。
+            self._writeback_working_order(o, cid)
         elif etype == "ACCOUNT_CONFIG_UPDATE":
             ev = EV.from_config_update(d)
             if ev is not None:
@@ -557,6 +563,38 @@ class AccountService:
     @staticmethod
     def _stamp_origin(ev: EV.AccountEvent) -> None:
         return None
+
+    def _writeback_working_order(self, o: Dict[str, Any], cid: str) -> None:
+        """把推流里的订单状态回写 `working_orders`（只改已有行）。
+
+        ★ 与 `_writeback_order_status`（order_ledger）并列存在，不是重复：
+          两张表回答不同的问题 —— ledger 是「我打算/已经做了什么」，
+          working_orders 是「交易所上现在挂着什么」。用户撤单时两张都要变，
+          少改一张就有一处视图在骗人。
+
+        ★ 绝不抛：推流路径上任何异常都会影响成交回报与账户镜像，
+          而这一行只是让看板早点收敛，代价不对等。
+        """
+        fn = getattr(self.store, "apply_order_status_event", None)
+        if fn is None:
+            return
+        try:
+            _st = str((o or {}).get("X") or "").upper()
+            if not _st:
+                return
+            _filled = (o or {}).get("z")
+            _avg = (o or {}).get("ap")
+            _oid = str((o or {}).get("i") or "")
+            _ts = int((o or {}).get("T") or 0)
+            _hit = fn(str(cid or ""), _st,
+                      executed_qty=(float(_filled) if _filled not in (None, "") else None),
+                      avg_price=(float(_avg) if _avg not in (None, "") else None),
+                      exchange_order_id=_oid, now_ms=_ts,
+                      note="推流回写：交易所报 %s" % _st)
+            if _hit:
+                logger.debug("[账户] working_orders 已回写 %s → %s", cid[:24], _st)
+        except Exception:
+            logger.debug("[账户] working_orders 回写失败（忽略）", exc_info=True)
 
     def _writeback_order_status(self, o: Dict[str, Any], cid: str) -> None:
         """把推流里的订单状态回写到账本（只改状态，不动别的字段）。

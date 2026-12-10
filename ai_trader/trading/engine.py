@@ -1486,6 +1486,15 @@ def _trusted_fill_anchor(tid, anchor, booked_now, prog, pos) -> int:
 #    REST 查单，宁可多一次请求，也不要拿一份可能过期的"事实"去改状态机。
 ORDER_TRUTH_TTL_MS = 900_000        # 15 分钟
 
+#: 交易所里「这张单已经没了」的终态。**只认明确的终结**：
+#:   · CANCELED  用户/系统撤单
+#:   · EXPIRED   挂到过期（IOC/FOK 或有效期结束）
+#:   · REJECTED  被交易所拒单（根本没挂上）
+#: 故意不含 NEW / PARTIALLY_FILLED / 空串：
+#:   「还挂着」「还挂着且成交了一部分」「查不到」都不是「没了」，
+#:   把「不知道」当「没有」是这一类事故的共同形状。
+_ORDERS_TERMINAL_STATUS = frozenset({"CANCELED", "EXPIRED", "REJECTED"})
+
 
 async def pending_own_order_probe(ex, thesis_id, truth=None) -> Tuple[str, float]:
     """问交易所：**我这张单**现在是什么状态、成交了多少？
@@ -7593,6 +7602,103 @@ class DecisionEngine:
             "、".join("%s=%r" % (k, v) for k, v in patch.items()))
         return dataclasses.replace(th, **patch)
 
+    async def _close_pending_by_exchange_terminal(self, row) -> str:
+        """T212：交易所已确认这张挂单没了（撤单/过期/拒单）→ 本计划当场终结。
+
+        为什么必须有这条：
+          以前「这张单还在不在」只有一个来源 —— 5 分钟一次的周期对账
+          （`_sync_working_orders`）。用户撤单/改单之后，本地最长 5 分钟
+          仍按「它还挂着」决策：继续为它算成交、算超时、算跑偏撤销，
+          甚至用 K 线推断出一次并不存在的成交。用户的原话是
+          「经不起我随意改单」。
+
+        ★ 判据来自推流事实（`_order_truth_status`，T211 第二步建的缓存），
+          不是内存里的"我以为"。订单状态是交易所的终态，它在推流里
+          一次就给全了；我们只是以前把它扔掉了。
+
+        三条边界（每条都是「别把账做坏」）：
+
+          1. 只认**明确终结**的状态（CANCELED/EXPIRED/REJECTED）。
+             NEW / PARTIALLY_FILLED / 空串一律不碰 —— 「不知道」不是「没了」。
+          2. 已有**成交事实**（`filled_ts`/`exit_ts`，或部分成交量 > 0）
+             → 不作废：那笔成交要有人落账、出场要有人管，交给状态机。
+             这一条和 `_close_pending_by_adopted` 的边界 (2) 同一套道理。
+          3. 已经有终态 → 什么都不做（`live()` 本来就不给终态行）。
+
+        Returns
+        -------
+        str
+            **非空** = 本轮已终结，内容是留痕文案，调用方直接 `continue`。
+            **空串** = 不该终结 / 不能终结，调用方照常往下走。
+        """
+        from . import thesis as _T
+
+        _r = row or {}
+        tid = str(_r.get("thesis_id") or "")
+        if not tid:
+            return ""
+        # 只对「交易所有我们一张单」的状态做判断：EXPECTED 还没挂出去，
+        # 谈「它被撤了」没有意义（那是状态机自己的事）。
+        if str(_r.get("state") or "").upper() != str(_T.ARMED).upper():
+            return ""
+
+        def _int(v):
+            try:
+                return int(v or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        if _int(_r.get("filled_ts")) > 0 or _int(_r.get("exit_ts")) > 0:
+            return ""
+
+        _read = getattr(self, "_order_truth_status", None)
+        if _read is None:
+            return ""
+        cid = pending_client_id(tid)
+        try:
+            st, cum, age = _read(cid)
+        except Exception:                             # noqa: BLE001
+            return ""
+        if not st or age < 0 or age > ORDER_TRUTH_TTL_MS:
+            return ""                                 # 没有新鲜事实 → 不判断
+        if st not in _ORDERS_TERMINAL_STATUS:
+            return ""
+        if float(cum or 0.0) > 0:
+            # 部分成交后撤单：那部分成交是真钱，必须由状态机落账。
+            self._pending_warn_once(
+                "%s 交易所说 %s 但已有部分成交 %.6f → 不终结，交给状态机落账"
+                % (tid[:16], st, float(cum)))
+            return ""
+
+        # ★ 留痕写清「我们怎么知道的」：推流秒级 vs 周期对账 5 分钟，
+        #   回溯时这两者含义完全不同（后者意味着我们已经慢了一整个周期）。
+        _note = ("交易所确认挂单已终结（推流 %s，%d 秒前）→ 本计划终结；"
+                 "此前最长要等 5 分钟周期对账才知道" % (st, int(age / 1000)))
+        try:
+            _row = dict(_r)
+            _row["state"] = _T.CANCELLED
+            _row["note"] = _note
+            self.pending.upsert_thesis(_row)
+        except Exception as e:                        # noqa: BLE001
+            logger.error("[挂单] %s 因交易所确认终结而落库失败（不影响其它计划）：%s",
+                         tid, e, exc_info=True)
+            try:
+                self.db.log_risk("pending_close_by_exchange_failed",
+                                 "%s: %s" % (tid, str(e)[:200]))
+            except Exception:                         # noqa: BLE001
+                pass
+            return ""
+
+        logger.warning("[挂单] %s 交易所已确认终结（%s，%d 秒前）→ 计划结束，"
+                       "本轮起不再为它做任何决策", tid, st, int(age / 1000))
+        try:
+            self.db.log_risk("pending_closed_by_exchange_terminal",
+                             "%s: %s" % (tid, _note))
+        except Exception:                             # noqa: BLE001
+            pass
+        return _note
+
+
     async def _close_pending_by_adopted(self, row) -> str:
         """★ T210（2026-12-09 用户裁决）：有人工仓持有中 → 这条计划直接作废。
 
@@ -7957,6 +8063,27 @@ class DecisionEngine:
                         "%s 存在接管的人工仓（用户持有）→ 本计划作废，"
                         "不再挂单/倒计时/重试%s" % (tid[:12], _voided))
                     continue
+
+            # ★★ T212（2026-12-10）：交易所已确认这张单没了（撤单/过期/拒单）
+            #    → 本计划当场终结，本轮起不再为它做任何决策。
+            #
+            #    位置与 T210 完全一致、同样的理由：必须**无条件**判定，不能挂在
+            #    「本轮状态机刚好吐出了什么动作」的分支里 —— 那样只有恰好走到
+            #    那条分支的轮次才生效，其余轮次继续为一张已经不存在的单算成交、
+            #    算超时、算跑偏撤销（用户原话：「经不起我随意改单」）。
+            #
+            #    事实来源是推流（T211 第二步的 _order_truth 缓存），所以它出现在
+            #    **下一拍**，而不是下一个 5 分钟周期。
+            try:
+                _term = await self._close_pending_by_exchange_terminal(row)
+            except Exception as e:                   # noqa: BLE001
+                _term = ""
+                logger.error(
+                    "[挂单] %s 交易所终结判定失败（不影响其它计划）：%s",
+                    tid, e, exc_info=True)
+            if _term:
+                _briefs.append("%s %s" % (tid[:12], _term))
+                continue
             try:
                 th = _PTS.thesis_of(row)
                 prog = _PTS.progress_of(row)

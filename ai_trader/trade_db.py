@@ -1882,6 +1882,92 @@ class TradeDB:
                 return o
         return None
 
+    def find_working_order_by_cid(self, client_order_id: str) -> Optional[dict]:
+        """按 client_id 窄查一行（走 UNIQUE 索引，不扫全表）。
+
+        ★ 为什么不是复用 `find_working_order`：那个实现是
+          `working_orders(active_only=False)` 全量取回再线性找 ——
+          库里有上千行历史单时，推流每来一条报文就是一次全表扫。
+          T212 要在推流路径上按单回写，必须是索引查询。
+        """
+        cid = str(client_order_id or "")
+        if not cid:
+            return None
+        c = self._ro()
+        try:
+            row = c.execute(
+                "SELECT " + ", ".join(self.WORKING_ORDER_COLS)
+                + " FROM working_orders WHERE client_order_id = ?",
+                (cid,)).fetchone()
+        finally:
+            c.close()
+        if row is None:
+            return None
+        return dict(zip(self.WORKING_ORDER_COLS, row))
+
+    def apply_order_status_event(self, client_order_id: str, status: str,
+                                 executed_qty=None, avg_price=None,
+                                 exchange_order_id: str = "",
+                                 now_ms: int = 0, note: str = "") -> bool:
+        """把推流里的一条订单状态**回写到已存在的本地行**。
+
+        ★ T212（2026-12-10）：本地视图以前只有「5 分钟周期对账」一个来源，
+          于是用户撤单/改单之后，`working_orders` 里那张单最长 5 分钟
+          还显示成 NEW。看板与回溯工具都按这张表说话，于是它们都在撒谎。
+
+        ★ 只 UPDATE 已存在的行，**绝不 INSERT**（与 `_writeback_order_status`
+          对 `order_ledger` 的规则完全一致，理由也一样）：
+          归属是「我记不记得自己发过这张单」，不是「我见过它成交」。
+          凭空插入一条 SYSTEM 行等于把用户的单认成自己的。
+
+        ★ 为什么不直接 upsert 一个只带 status 的字典：
+          `_flush` 里的 UPSERT 会把 `executed_qty/avg_price/status/note`
+          整列覆盖成传入值 —— 只带 status 就会把成交量清成 0，
+          那比不更新更糟（账面上"没成交"）。所以读-合并-写。
+
+        Returns
+        -------
+        bool
+            True = 命中了本地行并已排队写回；False = 本地没有这张单（外来单）。
+        """
+        cid = str(client_order_id or "")
+        st = str(status or "").upper()
+        if not cid or not st:
+            return False
+        try:
+            cur = self.find_working_order_by_cid(cid)
+        except Exception:                             # noqa: BLE001
+            return False
+        if cur is None:
+            return False                              # 外来单：不入账，但也不报错
+        row = dict(cur)
+        _before = str(row.get("status") or "").upper()
+        row["status"] = st
+        if executed_qty is not None:
+            try:
+                row["executed_qty"] = abs(float(executed_qty))
+            except (TypeError, ValueError):
+                pass
+        if avg_price is not None:
+            try:
+                row["avg_price"] = float(avg_price)
+            except (TypeError, ValueError):
+                pass
+        if exchange_order_id:
+            row["exchange_order_id"] = str(exchange_order_id)
+        row["updated_ts"] = int(now_ms or (time.time() * 1000))
+        # 留痕：谁改的、怎么知道的。`synced_ts` 不动 —— 那是"和交易所对过账"
+        # 的证据，推流不是对账，混用会让「有没有对过账」这个问题失去答案。
+        if note:
+            row["note"] = str(note)[:240]
+        try:
+            self.upsert_working_orders([row])
+        except Exception as e:                        # noqa: BLE001
+            logging.getLogger("trade_db").warning(
+                "回写挂单状态失败 cid=%s %s→%s: %s", cid, _before, st, e)
+            return False
+        return True
+
     def apply_order_reconciliation(self, result: dict, now_ms: int = 0
                                    ) -> dict:
         """把 `reconcile_orders()` 的结果落到本地账上。

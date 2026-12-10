@@ -208,6 +208,86 @@
     '</article>';
   }
 
+  /* ★★ T224（2026-12-10）：「这张计划在交易所上对应哪张单」。
+
+     用户原话：「生产有一条 47870.8 的挂单，但是在执行链路看不到？
+               我想取消来着！」
+     那张单是 SELL STOP（条件单），价格只存在于交易所上：面板原来只显示
+     **计划的入场价**，于是看到 47870.8 的人无法确认它属于哪条计划，
+     也无法确认自己是条件单还是限价单 —— 更别说撤它。
+
+     ★ 这里**只画后端给的 `it.working`**，绝不自己推算价格：
+       价格只能来自交易所那张单，推算就是第二个事实源。
+     ★ `is_algo` 为 null 时显示「类型未知」，不许默认成普通单。 */
+  function workHtml(it) {
+    var w = it.working;
+    if (!w) {
+      return '<div class="xf-work" data-none="1">' +
+        '<span>交易所挂单</span>' +
+        '<b>无 —— 这张计划当前在交易所上没有对应的单</b></div>';
+    }
+    var isStop = String(w.type || "").toUpperCase() === "STOP";
+    var tag = w.is_algo === true ? "条件单"
+            : (w.is_algo === false ? "普通单" : "类型未知");
+    var pxTxt = (isStop && Number(w.stop_price || 0) > 0)
+      ? ("触发 " + px(Number(w.stop_price || 0)))
+      : px(Number(w.price || 0));
+    var dead = Number(it.manual_stop_ts || 0) > 0;
+    var btn = (it.stoppable && !dead)
+      ? '<button type="button" class="xf-stop" data-tid="' + esc(it.id) +
+        '">终止该计划</button>'
+      : (dead ? '<span class="dim">已人工终止</span>' : '');
+    return '<div class="xf-work">' +
+      '<span>交易所挂单</span>' +
+      '<b>' + esc(String(w.type || "?")) + ' ' + pxTxt +
+      ' × ' + esc(fmtQty(w.qty)) +
+      ' <em>' + esc(tag) + '</em></b>' + btn + '</div>';
+  }
+
+  /* 终止：复用 T218 的唯一入口 /api/pending/thesis/stop（不在这里写撤单逻辑）。
+     撤单要 client_id 口径、要判「撤失败可能是已成交」、要按事实落终态 ——
+     那些交易所知识全仓只有 engine.manual_stop 一份。 */
+  function onStop(ev) {
+    var btn = ev.target.closest ? ev.target.closest(".xf-stop") : null;
+    if (!btn) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    var tid = btn.getAttribute("data-tid");
+    if (!tid) return;
+    var reason = window.prompt("人工终止原因（必填，会写进留痕）：\n" + tid);
+    if (reason === null) return;
+    reason = String(reason).trim();
+    if (!reason) {
+      window.alert("原因必填 —— 三个月后要能看懂为什么终止。");
+      return;
+    }
+    if (!window.confirm("确认单方面终止？\n只终止计划，不平仓。\n\n" + tid)) return;
+    btn.disabled = true;
+    var tk = token();
+    var headers = { "Content-Type": "application/json",
+                    "Accept": "application/json" };
+    if (tk) headers["X-Auth-Token"] = tk;
+    fetch("/api/pending/thesis/stop", {
+      method: "POST",
+      headers: headers,
+      credentials: "same-origin",
+      body: JSON.stringify({ thesis_id: tid, reason: reason })
+    }).then(function (r) {
+      return r.json().then(function (d) { return { ok: r.ok, d: d }; });
+    }).then(function (x) {
+      btn.disabled = false;
+      var ok = x.ok && x.d && x.d.ok;
+      window.alert(ok
+        ? ("已终止：" + (x.d.detail || x.d.state || "ok"))
+        : ("终止失败：" + ((x.d && (x.d.error || x.d.detail)) || "未知")));
+      lastSig = "";
+      refresh();
+    }).catch(function (e) {
+      btn.disabled = false;
+      window.alert("终止请求失败：" + String((e && e.message) || e));
+    });
+  }
+
   /* 展开体单独一份，是为了**就地展开**（见 onToggle）：
      折叠卡点开时不必重绘整张列表，否则滚动条会跳。 */
   function bodyHtml(it, stepsHtml) {
@@ -223,6 +303,7 @@
         '<div><span>止损</span><b>' + px(it.stop_price) + '</b></div>' +
         '<div><span>目标</span><b>' + px(it.target_price) + '</b></div>' +
       '</div>' +
+      workHtml(it) +
       '<div class="xf-tl">' + stepsHtml + '</div>' +
       '<div class="xf-foot">' +
         '<span class="xf-tries" data-w="' + warn + '">' + esc(triesTxt) + '</span>' +
@@ -311,7 +392,15 @@
     return items.map(function (it) {
       return [it.id, it.state, it.verdict_code, it.attempts,
               (it.steps || []).length,
-              (it.steps || []).map(function (s) { return s.label; }).join("|")].join("~");
+              (it.steps || []).map(function (s) { return s.label; }).join("|"),
+              /* ★★ T224：**交易所上那张单**也是要画的事实。不纳入签名，
+                 单子被撤/被换之后签名不变 → 面板不重绘 → 用户又变成
+                 「看不到那张单」，而数据其实早就变了。 */
+              (it.working
+                ? [it.working.type, it.working.price, it.working.stop_price,
+                   it.working.qty, it.working.is_algo].join("/")
+                : "-"),
+              Number(it.manual_stop_ts || 0)].join("~");
     }).join("@@");
   }
 
@@ -498,6 +587,7 @@
     if (!elList) return;
 
     elList.addEventListener("click", onToggle);
+    elList.addEventListener("click", onStop);   // T224：交易所挂单的终止按钮
 
     refresh();
     timerPoll = setInterval(refresh, POLL_MS);

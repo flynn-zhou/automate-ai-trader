@@ -364,6 +364,63 @@ def _fmt_ms(ts) -> str:
     return time.strftime("%m-%d %H:%M:%S", time.localtime(ts / 1000.0))
 
 
+def _stoppable_of(row) -> bool:
+    """这条计划能不能被人按「终止」（T218 口径：只终止计划、不**平仓**）。
+
+    ★ 唯一判据：**有没有成交事实**（filled_ts）。已成交的不给按钮 ——
+      再往下就是平仓，那是另一笔真金白银的动作，不该藏在「终止计划」后面。
+    ★ 抽成函数是因为它有两个消费者（`/api/pending/live` 与执行链路）；
+      两处各写一份 `filled_ts > 0` 迟早漂，而漂的表现是
+      「一个页面给按钮、另一个页面不给」，用户只会以为按钮坏了。
+    """
+    return not (int((row or {}).get("filled_ts") or 0) > 0)
+
+
+def _working_order_of(tid, order_by_cid, pcd):
+    """★ T224（2026-12-10）：这张计划在**交易所上**那张单的精确事实。
+
+    用户原话：
+
+        「生产有一条 47870.8 的挂单，但是在执行链路看不到？我想取消来着！」
+
+    那张单是我们的 SELL **STOP**（条件单，clientAlgoId=AI-pend-…），
+    躺在交易所的 openAlgoOrders 里 —— 普通挂单列表查不到。而面板当时只显示
+    「计划的入场价」，于是看到 47870.8 的人既无法确认它属于哪条计划，
+    也无法确认它是条件单还是限价单，更没法撤。
+
+    ## 三条纪律
+
+      ① **只认 client_id 的精确匹配**（`pending_client_id(tid)`）：
+         绝不用前缀/模糊匹配，也绝不拿计划价冒充挂单价 ——
+         那两个「差不多」正是把排查拖成两轮的东西。
+      ② **查不到就明确说没有**（返回 None），不返回一个 0 价占位 ——
+         「0.00 挂着」和「没挂」是两件完全相反的事。
+      ③ **条件单/普通单的判定问下单那一层**（`is_algo_order_type`），
+         本函数不自己比字符串。
+
+    Returns:
+        dict（order_id/type/price/stop_price/qty/client_id/is_algo）或 None。
+        `is_algo` 为 None 表示**判不了**（不许默认成 False = 普通单）。
+    """
+    if pcd is None:
+        return None
+    try:
+        cid = str(pcd(tid))
+    except Exception:                        # noqa: BLE001
+        return None
+    rec = (order_by_cid or {}).get(cid) if cid else None
+    if not rec:
+        return None
+    out = dict(rec)
+    out["client_id"] = cid
+    try:
+        from ..exchange.live import is_algo_order_type
+        out["is_algo"] = bool(is_algo_order_type(rec.get("type")))
+    except Exception:                        # noqa: BLE001
+        out["is_algo"] = None
+    return out
+
+
 def _exec_flow_one(tid, row, acts, risks, now, max_attempts):
     """把一条计划的「信号 → 闸门 → 下单 → 状态 → 何时被撤」推导成时间线。"""
     row = row or {}
@@ -961,6 +1018,15 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         #   ① 还没成交 → 按 `AI-pend-<tid>` 的 client_id 找那张挂单；
         #   ② 已成交   → 按方向找持仓数量。
         _qty_by_cid, _qty_by_side = {}, {}
+        #: ★★ 2026-12-10（T224）：**交易所上那张单**本身，按 client_id 精确索引。
+        #:
+        #:   用户原话：「生产有一条 47870.8 的挂单，但是在执行链路看不到？
+        #:             我想取消来着！」
+        #:   那张单是 SELL STOP（条件单），价格只存在于交易所上 ——
+        #:   面板原来只显示「计划的入场价」（order_price），于是看到 47870.8
+        #:   的人无法确认它属于哪条计划，也无法确认它是条件单还是限价单。
+        #:   ★ 不自己推算价格：价格只能来自交易所那张单，推算就是第二个事实源。
+        _order_by_cid = {}
         # ★★ 2026-12-08（回归测试抓到的既有缺陷）：这里原来是
         #   "只在账户模块存在时才定义 _pcd"，而下面每条计划都要读它 ——
         #   于是**账户模块没起**（纸面模式/只采集）时，执行链路整条接口
@@ -981,6 +1047,13 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
                     _q = abs(float(_o.get("qty") or 0.0))
                     if _cid and _q > 0:
                         _qty_by_cid[_cid] = _q
+                        _order_by_cid[_cid] = {
+                            "order_id": str(_o.get("order_id") or ""),
+                            "type": str(_o.get("type") or ""),
+                            "price": float(_o.get("price") or 0.0),
+                            "stop_price": float(_o.get("stop_price") or 0.0),
+                            "qty": round(_q, 6),
+                        }
                 for _p in (_snap.get("positions") or []):
                     _sd = str(_p.get("side") or "").upper()
                     _q = abs(float(_p.get("qty") or 0.0))
@@ -1025,6 +1098,14 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
             #   就留 0，由前端显示「—」，那才是诚实的。
 
             it["qty"] = round(_q, 6)
+
+            # ★★ 2026-12-10（T224）：「这张计划在交易所上对应哪张单」。
+            #   判定抽成模块级 `_working_order_of()`，这样它可以在没有 Flask、
+            #   没有引擎、没有真钱的情况下被单独钉住（本文件已经有太多
+            #   「推导写在路由里 → 只能靠真跑才发现错」的教训）。
+            it["working"] = _working_order_of(tid, _order_by_cid, _pcd)
+            it["stoppable"] = _stoppable_of(r)
+            it["manual_stop_ts"] = int(r.get("manual_stop_ts") or 0)
             # 盈亏只对**终态**有意义：在途/被拦的计划还没有结果，
             # 给它一个 0 就是拿"还没发生"冒充"没赚没亏"。
             if not it.get("terminal"):
@@ -1188,7 +1269,7 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
                 "filled": filled,
                 # 已成交的不给终止按钮（按用户决定：只终止计划、不平仓），
                 # 但把事实显示出来，别让人以为按钮坏了。
-                "stoppable": not filled,
+                "stoppable": _stoppable_of(r),
                 "manual_stop_ts": int(r.get("manual_stop_ts") or 0),
             })
         return jsonify({"ok": True, "rows": out})

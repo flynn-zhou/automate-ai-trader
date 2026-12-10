@@ -460,6 +460,43 @@
 .xf-tries[data-w="1"] { background: rgba(255, 176, 32, .16); color: #ffc45c; }
 .xf-tries[data-w="2"] { background: rgba(255, 93, 108, .19); color: #ffb0b8; }
 
+/* ---------------- 交易所挂单（T224，2026-12-10） ----------------
+   用户原话：「生产有一条 47870.8 的挂单，但是在执行链路看不到？我想取消来着！」
+   条件单（STOP）只存在于交易所的 openAlgoOrders 里，面板必须把**那张单**
+   直接画出来 —— 只显示计划入场价，人无法确认 47870.8 是哪一张、能不能撤。 */
+.xf-work {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 6px 0 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(139, 160, 181, .12);
+  font-size: 12px;
+}
+.xf-work > span { opacity: .66; }
+.xf-work > b { font-weight: 600; }
+.xf-work em {
+  font-style: normal;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(139, 160, 181, .22);
+}
+.xf-work[data-none="1"] > b { font-weight: 400; opacity: .7; }
+.xf-work .xf-stop {
+  margin-left: auto;
+  padding: 2px 8px;
+  font-size: 12px;
+  cursor: pointer;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 93, 108, .6);
+  background: transparent;
+  color: #ffb0b8;
+}
+.xf-work .xf-stop:hover { background: rgba(255, 93, 108, .16); }
+.xf-work .xf-stop:disabled { opacity: .5; cursor: default; }
+
 .xf-eta {
   margin-left: auto;
   display: flex;

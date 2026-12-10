@@ -26,6 +26,25 @@ from .base import (CANCELED, FAILED, FILLED, GONE, CancelReport, Executor,
 
 logger = logging.getLogger(__name__)
 
+
+#: 会被下成**条件单（Algo Order）**的 order_type。
+#:
+#: ★★ 2026-12-10（T224）用户原话：
+#:     「生产有一条 47870.8 的挂单，但是在执行链路看不到？我想取消来着！」
+#:   查下去那张单是我们自己挂的 SELL STOP（clientAlgoId=AI-pend-…），
+#:   它躺在 /fapi/v1/openAlgoOrders 里，普通 openOrders 查不到 ——
+#:   于是执行链路显示不出「这张计划在交易所上对应哪张单」。
+#:
+#: ★ 判据只准从这里出：下单（`LiveExecutor._algo_needs_price`）与展示
+#:   （执行链路）必须问同一个函数。两处各写一份 `== "STOP"` 迟早漂，
+#:   而漂的表现正是「界面说普通单、交易所上是条件单」。
+ALGO_ORDER_TYPES = ("STOP",)
+
+
+def is_algo_order_type(order_type: str) -> bool:
+    """这个 order_type 会被下成条件单吗？（下单与展示共用的唯一判据）"""
+    return (order_type or "").strip().upper() in ALGO_ORDER_TYPES
+
 #: 认定成交归属时，往回找挂单的时间跨度。
 #:
 #: ★ 为什么是 7 天而不是「成交时间前 1 分钟」（2026-12-02 生产事故）：
@@ -1121,7 +1140,12 @@ class LiveExecutor(Executor):
 
     @classmethod
     def _algo_needs_price(cls, order_type: str) -> bool:
-        return (order_type or "").upper() in cls._ALGO_LIMIT_TYPES
+        # ★ 2026-12-10（T224）：判据收敛到模块级 `is_algo_order_type()`。
+        #   展示层（执行链路）要回答「这张单是普通单还是条件单」，
+        #   它必须问**下单那一层**同一个函数，而不是自己写 `== "STOP"`。
+        #   两处各写一份迟早漂，而漂的表现是「界面写普通单、交易所上是
+        #   条件单」—— 12-10 那天排查卡了两轮就是因为这个。
+        return is_algo_order_type(order_type)
 
     @staticmethod
     def _as_algo_pending(d: dict, fallback_client: str = "") -> PendingOrder:

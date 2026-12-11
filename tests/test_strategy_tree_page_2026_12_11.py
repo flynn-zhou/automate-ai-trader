@@ -33,17 +33,25 @@ def _all_strings(obj):
             yield from _all_strings(v)
 
 
-def test_three_strategies_with_unique_ids():
+def test_all_strategies_have_unique_ids_and_full_fields():
+    """★ 2026-12-11 从 3 条扩到 9 条（正文）；13 个决策点的完整性在
+    `test_strategy_tree_graph_2026_12_11.py` 里对着账户流场的塔位对账。
+    """
     ctx = S.build_context()
     sts = ctx["strategies"]
-    assert len(sts) == 3
+    assert len(sts) == 9, [s["id"] for s in sts]
     ids = [s["id"] for s in sts]
-    assert len(set(ids)) == 3, ids
+    assert len(set(ids)) == 9, ids
     for s in sts:
         for key in ("name", "short", "dir_text", "order_type", "clock",
                     "family", "src", "one_line", "sections", "gates",
-                    "stats", "caveat"):
+                    "caveat"):
             assert s.get(key), (s["id"], key)
+        #: ★ 2026-12-11：新加的 6 条里有的没有参与那次统一重测，
+        #:   stats 是空的 —— 但**必须**给 stats_note 说明为什么空。
+        #:   「没有数字」可以接受，「不解释为什么没有」不行。
+        assert s.get("stats") or s.get("stats_note"), (
+            s["id"], "既没有实测数字，也没说明为什么没有")
         assert s["sections"], s["id"]
 
 
@@ -110,7 +118,11 @@ def test_gate_matrix_lists_the_three_switches():
     names = " ".join(g["name"] for g in S.GATES)
     for must in ("间距", "窗口", "整点"):
         assert must in names, (must, names)
-    assert len(S.GATES) == 7
+    #: ★ 2026-12-11：从 7 道扩到 25 道 —— 另外四条执行链（反包K / 1h /
+    #: 反包延续 / 剥头皮）不走 detect_all，它们自己的闸门一道都不在 1~7 里。
+    #: 再补上 5 道**执行链路闸**（无人值守/保证金/权益/现价/跑偏撤销）。
+    assert len(S.GATES) >= 25, len(S.GATES)
+    assert len({g["alias"] for g in S.GATES}) == len(S.GATES)
 
 
 def _doc_text():

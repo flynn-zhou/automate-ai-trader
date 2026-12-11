@@ -1,0 +1,722 @@
+{
+ "strategies": [
+  {
+   "id": "engulf",
+   "alias": "S-ENGULF",
+   "tower": "15m反包K",
+   "short": "15m 反包K",
+   "name": "15m反包K（实体吞没，单档限价）",
+   "dir_text": "做多（阳线反包阴线）／ 做空（阴线反包阳线，镜像）—— <b>两向都在跑</b>",
+   "order_type": "LIMIT（单档）",
+   "clock": "15m 收盘声明（claim_on_entry=False）",
+   "family": "reversal（反转族：失效只看止损价）",
+   "src": "ai_trader/trading/engulf.py:526 detect_engulf",
+   "one_line": "阴线之后一根阳线把前一根实体整个吃掉，在实体 90% 的位置挂限价接回抽；<b>止盈基数是振幅，不是 R</b>。",
+   "sections": [
+    [
+     "背景",
+     "<p>纯价格形态：一根阴线之后，下一根阳线把前一根的<b>实体</b>吃掉（收盘越过前一根开盘），代表方向翻转。做多要求价格在 <code>ema50@15m</code> 上方，做空镜像要求在下风。</p><p class=\"note\">★ 它是本系统里<b>唯一没有「背景/窗口」前置条件</b>的形态 —— 它自带 G3 背景闸（ema50 距离）。这不是偷懒，见下面「为什么是追加」。</p>"
+    ],
+    [
+     "触发判据（G1 四码 → 振幅 → 收盘强度 → 背景 → 成本）",
+     "<ol><li><b>G1 吞没形态</b>（<code>ai_trader/trading/engulf.py:587</code>）：做多要求 <code>prev.c &lt; prev.o</code>（前阴）、<code>cur.c &gt; cur.o</code>（当阳）、<code>cur.c ≥ prev.o</code>（收盘吃穿前开）、<code>cur.o ≤ prev.c + 1 tick</code>（开盘缺口不超过一个 tick）。<span class=\"note\">★ 2026-12-04 把 <code>no_engulf</code> 拆成 4 个原因码。生产实测 20202 根 15m：前一根不是阴线 9932 根、当根不是阳线 10289 根、收盘没吃穿 2612 根、只因开盘高一档 626 根。<b>前两类合计 74.3%</b>，它们和真·形态失败混在同一个计数器里，那个数字永远解释不了。</span></li><li><b>G2 振幅下限</b>：当根振幅 ≥ <code>MIN_AMPLITUDE_PTS</code> = 180 点（<code>:606</code>）。</li><li><b>G4 收盘强度</b>：做多上影占振幅 ≤ 0.20，做空下影 ≤ 0.20（<code>:610 / :613</code>）。</li><li><b>G5 相对振幅</b>（<code>MAX_AMP_RATIO</code>）：<b>默认关闭</b>。数据支持 1.5（净 +0.246R），但会把 n 从 64 降到约 45。</li><li><b>G3 背景</b>：上一根收盘相对 <code>ema50@15m</code> 距离 ≥ 0.6%（<code>:619</code>）。<b>取不到线就拒单</b>（<code>regime_line_missing</code>），不静默放行 —— 这是本策略最大的单项收益。</li><li><b>成本闸</b>：1R ≥ 6 × 往返手续费（<code>:628</code>）。</li></ol>"
+    ],
+    [
+     "价位结构：止盈基数是振幅，不是 R",
+     "<p>做多（<code>ai_trader/trading/engulf.py:471 tranche_prices</code>）：</p><pre>振幅 = 最高 − 最低             ← 止盈的基数\n止损 = 最低点 − 1 tick\n挂单 = 开盘 + 0.90 × 实体        ← 实体 90% 位置的限价买单\n止盈 = 挂单 + 0.60 × 振幅</pre><p>做空<b>完全镜像</b>（<code>:478-483</code>，同一个振幅，不取反）：</p><pre>止损 = 最高点 + 1 tick\n挂单 = 开盘 − 0.90 × |实体|     ← 实体 90% 位置的限价卖单\n止盈 = 挂单 − 0.60 × 振幅</pre><p class=\"note\">★ 旧版用 <code>r1 = 收盘 − 最低</code>。两者中位差 <b>22%</b>，用错会让止盈一直定近，而且<b>不会报错</b>。现在 evidence 里同时记 <code>amp_points</code> 与 <code>target_amp_multiple</code>，事后可对。</p><p class=\"note\">★ <code>stop_distance</code> 必须进 evidence（<code>:672</code>）：<code>to_thesis()</code> 用它算挂单期的跑偏撤销距离。漏了它 → <code>stale_distance = 0</code> →「挂单期跑偏永不撤销」，计划一直挂着直到 horizon 过期，价格早就跑掉了还照价成交。</p>"
+    ],
+    [
+     "为什么是「追加」而不是塞进 detect_all",
+     "<p>两条硬理由（<code>ai_trader/trading/plan_source.py:514-527</code>）：</p><ol><li><b>窗口闸</b>：<code>detect_all</code> 强制过开仓窗口闸，而反包是無背景形态；放开窗口闸会让原有三条形态的计划数暴涨 —— 那是历史上踩过的坑。</li><li><b>止盈基准会被静默改掉</b>：<code>detect_all</code> 的循环里有 <code>apply_range_target(plan, ctx.book)</code>，它会把 target 覆盖成区间线价位。而反包的止盈基数是<b>振幅</b> —— 进了那个循环就会被静默改掉，不报错，只是基准换了。</li></ol><p class=\"note\">★ 单档是 2026-11-26 改的（原三档 0%/50%/30% 已废除）：实测毛值已经 −0.131/−0.234R，分档只是在放大亏损。</p>"
+    ]
+   ],
+   "gates": {
+    "间距闸": "无",
+    "窗口闸": "<b>关</b>（无背景形态，自带 G3）",
+    "整点闸": "关（已停用）",
+    "背景闸": "自带：ema50@15m ±0.6%"
+   },
+   "stats": [],
+   "stats_note": "这条不在那次 31.1 天 / 5m 结算的重测里（独立执行链，后上线）。模块 docstring 记录的回测净值 +0.311R（已按「止盈 maker / 止损 taker」分别计费），但那是<b>研究口径</b>，不是本页可复核的实测 —— 所以留空，<b>编一个数字比空着更坏</b>。",
+   "caveat": "做空（镜像）是 2026-11-28 <b>用户明确要求打开</b>的：原文档记录的毛值对称（+0.236R vs +0.232R）但净值≈0（+0.006R ± 0.119）、样本外换符号。所以实现<b>严格镜像做多口径、不另调参</b> —— 改参数会让「回测很差」这件事分不清是形态问题还是调参问题。"
+  },
+  {
+   "id": "break_support",
+   "alias": "S-BS",
+   "short": "1h 跌破/突破",
+   "name": "1h 跌破左侧支撑／突破左侧阻力 回撤挂单（双向两条通道）",
+   "dir_text": "做空（跌破左侧支撑）／ 做多（突破左侧阻力）—— <b>两个方向是两条独立通道</b>",
+   "order_type": "LIMIT（从突破K极值回撤一半挂单）",
+   "clock": "1h 突破根收盘声明（claim_ts = 突破根 +1h −15m）",
+   "family": "trend（趋势族：2026-12-08 登记进 FAMILIES，原来手写字符串会漏掉判断）",
+   "src": "ai_trader/trading/break_support.py:306 detect",
+   "one_line": "1h 大K 带量打穿一个<b>从没被测试过</b>的左侧摆动位，回抽到 ema20 又被压回去 —— 在突破K上回撤 50% 处挂限价，赌它延续。",
+   "sections": [
+    [
+     "背景",
+     "<p>用户 2026-12-08 原话：「我那个1h的策略也可以上线」。这套策略此前只在回测/诊断工具里被 import，<b>生产从未接线</b> —— 是唯一一条「写好了、测过、没上线」的策略。</p><p>叙事：左侧有一个<b>从未被测试过</b>的支撑（摆动低点，枢轴 3）。某根 1h K 振幅突然放大到前 24 根中位振幅的 2 倍，收盘真打穿那个支撑；随后价格回抽到 ema20 附近但没能站回去。此时在突破K的极值往回撤 50% 的位置挂限价卖单。</p><p class=\"note\">★ 参照价必须是<b>突破前一根的收盘</b>，不是突破根收盘（<code>ai_trader/trading/break_support.py:369</code>）：做空时被跌破的支撑在突破根收盘的<b>上方</b>（57831 &gt; 56795.80），拿突破根收盘当参照会把唯一正确的支撑筛掉 —— 第一版就是这么写的，金标准直接返回空表。</p>"
+    ],
+    [
+     "触发判据",
+     "<ol><li><b>1h 大K闸</b>：当根振幅 ≥ <code>2.0</code> × 前 <code>24</code> 根中位振幅（<code>ai_trader/trading/break_support.py:345</code>）。<span class=\"note\">用中位数不用均值：单根巨量会把均值抬起来，剩下的恰好就是本来会被大K条件选中的样本 —— 那是自我重复。</span></li><li><b>左侧未破摆动位</b>：在摆动序列里找<b>未被测试过</b>的最近支撑（做空）/阻力（做多），且<b>收盘必须真越过去</b>（影线破不算破）（<code>:370-381</code>）。</li><li><b>ema20 反抽不过</b>：突破后回抽到 ema20 却没能站回去，回看 24 根（<code>:382</code>）。</li><li><b>量能闸</b>：<code>vol_mult</code> 倍前 24 根中位量 —— <b>生产默认关闭</b>（=0），但量比总是算出来记进 evidence，因为「有量/无量的分桶分析」是判断量能到底有没有信息的唯一办法（<code>:348-362</code>）。</li><li><b>相邻两根口径</b>（2026-12-09 用户裁定）：允许「破位大K」与「反抽不过」落在<b>相邻两根</b>上，与单根口径<b>并存</b>（放宽）。回测 3018 根 1h：单根 n=74 净 +0.1047R；本口径 n=24 净 +0.1314R。两者 CI 都跨 0，属「不可确认」—— 它补的是形态盲区，不是可确认的边际。</li></ol>"
+    ],
+    [
+     "价位结构",
+     "<pre>做空：挂单 = 突破K最低 + 0.50 × 振幅      ← 回撤一半　　　止损 = 突破K最高　　　止盈 = 挂单 − 2.0 × 风险做多：完全镜像（挂单 = 最高 − 0.50 × 振幅，止损 = 最低）</pre><p><code>tol=0.20</code> 从 0.10 抬上来的理由是金标准那一单：严格 50% 不成交（14:00 最高 57611.40，需要 57765.75），「要成交至少 7.9% 容差」。<code>tol=0.10</code> 会让计划看起来正常但<b>永远填不上</b>。</p><p class=\"note\">★ <code>wait=3</code>（挂单在突破根之后 3 根 1h 内有效 = 3 小时）与引擎的 <code>horizon_min=90</code> 分钟是<b>两个口径</b>，在 <code>plan_source._break_support_plans</code> 里显式处理 —— 不要以为它会自动生效。</p>"
+    ],
+    [
+     "2026-12-08 修过的时钟洞（必读）",
+     "<p>原来 <code>claim_ts</code> 是 <code>None</code> + <code>claim_on_entry=True</code>，等于把声明时刻解析成<b>突破那根 1h 的开盘时刻</b>，而引擎去比 <code>cur5</code>。1h 桶在 <code>bar_ts + 1h</code> 之前根本不存在，两者相差 ≥45 分钟，<b>永不相等</b> → 全部落进 <code>clock_mismatch</code>，日志写作「历史计划」，看起来像全历史扫描的正常产物，实际是<b>一条也挂不出去</b>。生产实证：76 条 <code>pending_theses</code> 里本形态 <b>0 条</b>。</p><p>修法：声明时刻 = <code>bar_ts + 1h − 15m</code>（那根 1h 刚发布、15m 序列刚走到 <code>bar_ts+45m</code>，两个时钟严格重合），<code>claim_on_entry=False</code>。</p>"
+    ]
+   ],
+   "gates": {
+    "间距闸": "无",
+    "窗口闸": "<b>关</b>（自带判据，不进窗口闸）",
+    "整点闸": "关（已停用）",
+    "量能闸": "默认关（vol_mult=0）"
+   },
+   "stats": [],
+   "stats_note": "这条不在那次 31.1 天 / 5m 结算的重测里（工作在 1h 空间，2026-12-08 才接线）。回测口径在 <code>docs/REPORT-跌破支撑策略-第二轮.md</code>，本页不复述未经我复算的数字。",
+   "caveat": "它是唯一一条「写好了、测过、没上线」的策略 —— 2026-12-08 由用户要求上线。两条方向各占塔上一格（<code>bs_dn</code> / <code>bs_up</code>），原来一条都没有，做多那一半在生产上是<b>盲区</b>。"
+  },
+  {
+   "id": "fbk",
+   "alias": "S-FBK",
+   "short": "区间反包延续",
+   "name": "区间突破失败·反包延续（区间标签驱动，隔夜持仓）",
+   "dir_text": "方向由区间标签给（UP / DOWN），市价等价进场",
+   "order_type": "STOP（挂在现价外一个 tick，触发即成交 = 等价 taker 市价）",
+   "clock": "15m（查 cur15−1h 向下取整到整点那一行的区间标签）",
+   "family": "trend（延续型：失效判据走 ema 打脸）",
+   "src": "ai_trader/trading/fbk_continue.py:165 plans",
+   "one_line": "区间引擎（<code>range_evolution</code>）给某个整点打了「反包」标签 —— 说明那小时冲高/砸低失败，赌它沿着反方向延续。",
+   "sections": [
+    [
+     "背景",
+     "<p>它<b>不读 K 线形态</b>，读的是另一个子系统产出的<b>区间标签</b>：区间演化每小时写一行，tag = 「反包」表示那个 1h 冲出去又被打回来了。</p><p>关键否定结果（研究阶段）：<b>不依赖时间闸</b> —— 360/1440 分钟比 90 分钟更好，所以本模块<b>刻意不引入</b> <code>max_hold_bars</code>。出场只靠止损单/止盈单。这条是硬约束：本策略在有/无时间闸下都成立，所以没有理由去动那条已被用户裁决撤掉的规则。</p>"
+    ],
+    [
+     "触发判据",
+     "<ol><li><b>总开关</b> <code>is_enabled()</code>（<code>ai_trader/trading/fbk_continue.py:88</code>）：显式覆盖 or 环境变量 <code>AI_FBK_CONTINUE=1</code>。<b>默认关</b>。</li><li><b>品种白名单</b>：只允许 <code>BTCUSDT</code>（<code>:191</code>）。研究里只有 BTC/ETH/SOL 过四条腿检验；BNB 毛 R 0.218 ≈ 成本 0.200，明确排除。</li><li><b>标签闸</b>：查 <code>cur15 − 1h</code> 向下取整到整点那一行，tag 必须等于「反包」，方向必须明确（<code>:214-226</code>）。</li><li><b>时钟闸</b>：必须有这根 15m 的收盘价，取不到就<b>不出计划</b>，绝不拿别的价格顶数（<code>:228</code>）。</li></ol>"
+    ],
+    [
+     "价位结构",
+     "<pre>1R    = 入场价 × 0.50%          ← 固定百分比，不用 ATR挂单  = 现价 ± 1 tick（STOP）    ← 触发即成交，等价 taker 市价止损  = 挂单 ∓ 1R止盈  = 挂单 ± 2.0 × 1R</pre><p class=\"note\">★ 研究口径：1R = 入场 × 0.5%（BTC 上等于 1.80 × ATR；ATR 归一后 +0.245 → +0.242，几乎不变，所以固定百分比够了）。</p>"
+    ],
+    [
+     "2026-12-03 修的两个静默洞（必读）",
+     "<p><b>① 开关双判据</b>：日志用 <code>enabled_from(os.environ)</code>，而 <code>plans()</code> 判模块常量 <code>ENABLED=False</code>。于是<b>日志说在跑、代码从来没跑</b>，而 <code>plans()</code> 在 <code>if not ENABLED: return [], stats</code> 这一步直接返回空 stats —— 连一个拒绝原因都不留。结果：<code>AI_FBK_CONTINUE=1</code> 设了两天、<code>tag='反包'</code> 发生 48 次、<b>产出 0 条计划</b>，界面显示「空转」。</p><p><b>② 时钟精确匹配</b>：原来 <code>_tag_at(cur15 − 1h)</code> 精确相等匹配，而区间行的 ts 全是<b>整点</b>、<code>cur15</code> 是 15m 的 ts（:00/:15/:30/:45），<b>四次机会里只有一次</b>能命中；且区间行写入可能晚几十秒，撞不上就再无第二次机会。修成向下取整到整点 —— 不会重复下单，因为计划身份用的是 <code>canonical_ts = tag_ts + 1h</code>，同一行区间产出的 <code>thesis_id</code> 完全一样，引擎按 id 去重。</p>"
+    ]
+   ],
+   "gates": {
+    "间距闸": "无",
+    "窗口闸": "无（不看形态）",
+    "整点闸": "关",
+    "标签闸": "tag 必须 = 反包"
+   },
+   "stats": [],
+   "stats_note": "这条目前<b>没有实盘样本</b>（默认关闭）。研究结论在模块 docstring：BTC 5 存活 × 3 止盈 = 15 格全正、SOL 14/15 正；跨品种 3 过 1 不过。本页不复述未经我复算的数字。",
+   "caveat": "它的统计键前缀不是形态名而是 <code>反包tag:*</code>（<code>account_flow.js</code> 里 <code>scan:\"反包tag\"</code> 就是为了这个）—— 用同一个串匹配决策流会两边都匹配不上，这正是账户流场修过的一处缺陷。"
+  },
+  {
+   "id": "trend",
+   "alias": "S-TREND",
+   "short": "4h SMA 趋势",
+   "name": "4h SMA200 趋势跟随（只做多）",
+   "dir_text": "只做多",
+   "order_type": "市价（开/平都是）",
+   "clock": "4h 收盘（最后一根已收盘 4h）",
+   "family": "trend（通道族；与 1h 唐奇安共用同一条执行链 <code>_step_trend</code>）",
+   "src": "ai_trader/trading/trend.py:56 TrendStrategy",
+   "one_line": "收盘上穿 4h SMA200 就开多，下穿就平多；中间不管波动。滞回带 ±0.2% 防止在均线附近反复进出。",
+   "sections": [
+    [
+     "背景",
+     "<p>6 年数据：只做多 + 4h SMA200 过滤，总收益 +666%，最大回撤 30-47%。</p><p class=\"note\">★ 滞回带：<code>enter_above = 收盘 &gt; SMA×(1+h)</code>、<code>exit_above = 收盘 &gt; SMA×(1−h)</code>，<code>h = trend_hysteresis_pct = 0.2%</code>。没有它，价格贴着均线时会一天来回进出好几次。</p><p class=\"note\">★ SMA <b>不含被判定的那根</b>，用它的收盘价去比（<code>trend.py:248</code>）—— 含进去就是自己跟自己比。</p>"
+    ],
+    [
+     "出场与熔断",
+     "<p>正常出场：最后一根已收盘 4h <b>在 SMA 下方</b>（带滞回）就平多。</p><p>熔断：<code>trend_stop_pct = 25%</code>，<b>只有极端情况才用</b>。正常靠 SMA 交叉平仓，不是靠止损。</p><p class=\"note\">★ 启动对账：已经站在 SMA 上方却没持仓，就直接补进（用<b>进场</b>谓词而不是出场谓词）—— 否则进程刚起来时 SMA200 需要 33 天数据，策略会一直空转。</p>"
+    ]
+   ],
+   "gates": {
+    "账户闸": "走 <code>_step_trend</code>（与挂单链不同一条）",
+    "窗口闸": "无",
+    "间距闸": "无"
+   },
+   "stats": [],
+   "stats_note": "这条不在那次 31.1 天 / 5m 结算的重测里（它是另一条执行链，且按 4h 结算）。模块 docstring 记录的 6 年结果见上，那是<b>历史回测口径</b>。",
+   "caveat": "它与 1h 唐奇安共用 <code>_is_chan()</code> 与 <code>_step_trend</code>：两者的执行语义完全一样（空仓判入场、持仓判出场、不做 T+0 止损、不套连亏冷却）。分成两处判断迟早会漏掉一处。"
+  },
+  {
+   "id": "donchian",
+   "alias": "S-DONCHIAN",
+   "short": "1h 唐奇安",
+   "name": "唐奇安通道趋势跟随（1h，150/75，只做多）",
+   "dir_text": "只做多",
+   "order_type": "市价",
+   "clock": "1h 收盘（最后一根已收盘 1h）",
+   "family": "trend（通道族；与 4h SMA 共用 <code>_step_trend</code>）",
+   "src": "ai_trader/trading/donchian.py:66 DonchianStrategy",
+   "one_line": "收盘创 150 根新高就开多，跌破 75 根新低就平多；中间不管波动 —— 这就是它能在 32% 回撤下活下来的原因。",
+   "sections": [
+    [
+     "背景：7.15 年、五道关",
+     "<p>2026-11-02 在 7.15 年币安永续 1h（62,679 根）上把 18 个策略族 × 4 个周期扫了一遍：<b>5m 和 15m 全军覆没</b>（扣成本后负期望），1h 上唐奇安是唯一同时通过全部五道关的东西：</p><pre>第1关 逐年拆：8 年里 6 年为正（2019 只有 4 笔、2022 熊市 -12.6%）第2关 滚动 2 年窗：7/7 全正第3关 样本外：前 70% +2.89%/笔，后 30% +1.09%/笔，两段同号第4关 参数邻域：(100~200)/(50~100) 七档全部为正，是高原不是针尖第5关 100U 真实账户：1x 最终 614.45U（+514%），最大回撤 32.4%，17.9 笔/年</pre>"
+    ],
+    [
+     "口径（必须和回测逐字一致）",
+     "<pre>上轨(N) = max(high[i-N : i])    不含第 i 根自己下轨(M) = min(low[i-M : M])     不含第 i 根自己进场 = close[i] &gt; 上轨(150) 且空仓出场 = close[i] &lt; 下轨(75)  且持多</pre><p class=\"note\">★ 回测里信号在 i 根收盘产生、i+1 根开盘成交；线上靠「只用已收盘 K」实现同一时序。</p><p class=\"note\">★ <code>exit_m &lt; entry_n</code> 是硬约束：否则会出现「刚进场就被同一根判出场」的自相矛盾状态。代码里有守卫，违反会退回默认 75/150。</p>"
+    ],
+    [
+     "三条被数据否决的做法（写进代码防止重犯）",
+     "<ol><li><b>不做空</b>：双向版 35.5 笔/年、每笔 +1.07%、复利 +404%、<b>回撤 51.4%</b>；只做多 17.9 笔/年、每笔 +2.42%、复利 +978%、回撤 28.4%。加做空等于用一半的边际换几乎两倍的回撤。</li><li><b>不加硬停损</b>：加 2.0×ATR 停损，笔数 128→189、每笔 +2.42%→+1.39%、复利 +978%→+680%。它本来就靠通道出场止损。</li><li><b>不做持仓时间上限</b>：240 小时上限，每笔 +2.42%→+1.68%。时间止损对趋势系统有害，因为它恰好在趋势最慢的那段把人赶下车。</li></ol>"
+    ]
+   ],
+   "gates": {
+    "账户闸": "走 <code>_step_trend</code>",
+    "窗口闸": "无",
+    "间距闸": "无"
+   },
+   "stats": [],
+   "stats_note": "这条不在那次 31.1 天 / 5m 结算的重测里（1h 通道族，另一条执行链）。上面的五道关是模块 docstring 记录的<b>历史回测</b>。",
+   "caveat": "跨品种同一套参数（(150/75) 1h，1x，100U）：BTC +514% / ETH +176% / XRP +135% / BNB +469% / PAXG +33%。<b>SOL 和 DOGE 不用</b> —— 全期更猛但后 30% 段翻负，这条边界写在这里防止以后被「单品种收益更高」诱惑。"
+  },
+  {
+   "id": "scalp",
+   "alias": "S-SCALP",
+   "short": "剥头皮",
+   "name": "剥头皮（3m 突破跟随 / 3s 微型动量）—— 默认回退分支",
+   "dir_text": "做多 / 做空（两个信号各自判方向）",
+   "order_type": "市价",
+   "clock": "3s（每根 3s K 收盘驱动 `_step`）",
+   "family": "scalp（不是 pending、不是 trend/donchian 时**落到这里**）",
+   "src": "ai_trader/trading/signals.py:18 detect",
+   "one_line": "两条独立信号：① 3m 收盘突破前 20 根极值且量能 z≥1.0；② 6 根 3s 内位移 ≥3σ 且放量、价格站上/跌破 3s 结构。",
+   "sections": [
+    [
+     "背景：这是回退分支，不是「默认策略」",
+     "<p><code>_step</code> 的分派顺序是：<code>_is_chan()</code>（trend/donchian）→ <code>_is_pending()</code> → <b>剩下的都落进剥头皮</b>。</p><p class=\"note\">★ 2026-11-17 之前 <code>strategy</code> 白名单里已有 <code>pending</code> 但 <code>_step</code> 里没有对应分支，于是配了 pending 的环境<b>直接落进这一段</b>：3s 动量 + 可达性门，那是一个已被回测证伪的负期望策略。不报错、不告警，日志里能看到策略是 pending，实际跑的是 scalp（<code>ai_trader/trading/engine.py:5213-5225</code>）。</p>"
+    ],
+    [
+     "两条信号的真实判据",
+     "<p><b>S1 突破跟随</b>（<code>ai_trader/trading/signals.py:32</code>）：</p><pre>price &gt; 前20根3m高   且  vol_z_3m ≥ breakout_vol_z(1.0)  → 做多price &lt; 前20根3m低   且  vol_z_3m ≥ breakout_vol_z(1.0)  → 做空</pre><p><b>S3 3s 微型动量</b>（<code>:62</code>）：</p><pre>|6根3s位移| ≥ micro_sigma(3.0)σ   且 量能 ≥ micro_vol_x(0.9)x并且 价格站上 swing_high_3s（做多）/ 跌破 swing_low_3s（做空）</pre><p>止损：</p><pre>做多 stop = min(swing_low_3s × (1 − stop_buffer_pct%),                price × (1 − σ × stop_mult%))stop_mult = max(stop_sigma_mult(4.0), min_stop_pct(0.40)/σ)   ← σ 越大要求越宽</pre><p class=\"note\">★ 尺度自适应：噪声大时要求更大的位移，噪声小时自然更容易触发 —— 用<b>自身 σ</b> 作单位，不是写死百分比。</p>"
+    ]
+   ],
+   "gates": {
+    "无人值守闸": "进 <code>_open</code>（在信号之后）",
+    "风控状态闸": "<code>check_risk_state</code>",
+    "可达性门": "有（剥头皮特有）"
+   },
+   "stats": [],
+   "stats_note": "这条不在那次重测里 —— 它在回测里就是<b>被证伪</b>的那一个（5m/15m 扣成本后负期望）。留在这里是为了让「配置写错了会静默掉进哪条链」这件事可见。",
+   "caveat": "生产上 <code>AI_STRATEGY</code> 必须是 <code>pending</code> / <code>trend</code> / <code>donchian</code> 之一。配了别的值（含拼写错误）就会<b>静默</b>跑这条已证伪的链 —— 这是本项目「配置说 A、执行链不知道 A」的典型。"
+  }
+ ],
+ "leaves": [
+  {
+   "alias": "S-TRI-DN",
+   "name": "下跌三引线",
+   "tower": "tri_dn",
+   "parent": "S-WICKS",
+   "detail": "wicks",
+   "dir": "做多",
+   "note": "1h 向下 + ema20&lt;ema50"
+  },
+  {
+   "alias": "S-TRI-UP",
+   "name": "上涨三引线",
+   "tower": "tri_up",
+   "parent": "S-WICKS",
+   "detail": "wicks",
+   "dir": "做空",
+   "mirror": true,
+   "note": "1h 向上 + ema20&gt;ema50"
+  },
+  {
+   "alias": "S-V-DN",
+   "name": "下跌逆向倒V",
+   "tower": "v_dn",
+   "parent": "S-V",
+   "detail": "inverse_v",
+   "dir": "做多",
+   "note": "5m 内部倒V"
+  },
+  {
+   "alias": "S-V-UP",
+   "name": "上涨逆向倒V",
+   "tower": "v_up",
+   "parent": "S-V",
+   "detail": "inverse_v",
+   "dir": "做空",
+   "mirror": true,
+   "note": "镜像"
+  },
+  {
+   "alias": "S-EMA-DN",
+   "name": "下跌中继EMA",
+   "tower": "ema_dn",
+   "parent": "S-EMA",
+   "detail": "ema_reject",
+   "dir": "做空",
+   "note": "ema20 多次拒绝"
+  },
+  {
+   "alias": "S-EMA-UP",
+   "name": "上涨中继EMA",
+   "tower": "ema_up",
+   "parent": "S-EMA",
+   "detail": "ema_reject",
+   "dir": "做多",
+   "mirror": true,
+   "note": "镜像"
+  },
+  {
+   "alias": "S-ENGULF",
+   "name": "15m反包K",
+   "tower": "engulf",
+   "parent": "S-ENGULF",
+   "detail": "engulf",
+   "dir": "双向",
+   "note": "无背景形态，自带 ema50 闸"
+  },
+  {
+   "alias": "S-FBK",
+   "name": "区间反包延续",
+   "tower": "fbk",
+   "parent": "S-FBK",
+   "detail": "fbk",
+   "dir": "看标签",
+   "note": "读 range_evolution 的 tag"
+  },
+  {
+   "alias": "S-BS-DN",
+   "name": "跌破左侧支撑",
+   "tower": "bs_dn",
+   "parent": "S-BS",
+   "detail": "break_support",
+   "dir": "做空",
+   "note": "1h 破位 + ema20 反抽不过"
+  },
+  {
+   "alias": "S-BS-UP",
+   "name": "突破左侧阻力",
+   "tower": "bs_up",
+   "parent": "S-BS",
+   "detail": "break_support",
+   "dir": "做多",
+   "mirror": true,
+   "note": "镜像"
+  },
+  {
+   "alias": "S-TREND",
+   "name": "4h SMA 趋势",
+   "tower": "—",
+   "parent": "S-TREND",
+   "detail": "trend",
+   "dir": "只做多",
+   "note": "通道族"
+  },
+  {
+   "alias": "S-DONCHIAN",
+   "name": "1h 唐奇安",
+   "tower": "—",
+   "parent": "S-DONCHIAN",
+   "detail": "donchian",
+   "dir": "只做多",
+   "note": "通道族"
+  },
+  {
+   "alias": "S-SCALP",
+   "name": "剥头皮",
+   "tower": "—",
+   "parent": "S-SCALP",
+   "detail": "scalp",
+   "dir": "双向",
+   "note": "回退分支"
+  }
+ ],
+ "backgrounds": [
+  {
+   "alias": "B-DOWNTREND",
+   "name": "下跌背景",
+   "desc": "1h 向下 + ema20 在 ema50 下方"
+  },
+  {
+   "alias": "B-UPTREND",
+   "name": "上涨背景",
+   "desc": "1h 向上 + ema20 在 ema50 上方"
+  },
+  {
+   "alias": "B-GAP",
+   "name": "1h 间距",
+   "desc": "ema20 与 ema50 的价差 / 收盘价"
+  },
+  {
+   "alias": "B-EMA50-15M",
+   "name": "ema50@15m 位置",
+   "desc": "反包K 自带的背景闸"
+  },
+  {
+   "alias": "B-RANGE-TAG",
+   "name": "区间演化标签",
+   "desc": "range_evolution 每小时一行，tag=反包"
+  },
+  {
+   "alias": "B-SMA200-4H",
+   "name": "4h SMA200",
+   "desc": "6 年验证的趋势过滤器"
+  },
+  {
+   "alias": "B-DONCHIAN-CH",
+   "name": "1h 唐奇安通道",
+   "desc": "150 / 75 根，不含当根"
+  },
+  {
+   "alias": "B-3S-MICRO",
+   "name": "3s / 3m 微观结构",
+   "desc": "swing 高低点 + 量能 z"
+  }
+ ],
+ "signals": [
+  {
+   "alias": "SIG-LIMIT-BUY",
+   "name": "BUY LIMIT",
+   "desc": "挂在下影口袋上方 / 实体 90% 处"
+  },
+  {
+   "alias": "SIG-LIMIT-SELL",
+   "name": "SELL LIMIT",
+   "desc": "镜像"
+  },
+  {
+   "alias": "SIG-STOP-BUY",
+   "name": "BUY STOP",
+   "desc": "突破触发即成交"
+  },
+  {
+   "alias": "SIG-STOP-SELL",
+   "name": "SELL STOP",
+   "desc": "跌破触发即成交"
+  },
+  {
+   "alias": "SIG-MKT-OPEN",
+   "name": "市价开仓",
+   "desc": "通道族 / 剥头皮"
+  },
+  {
+   "alias": "PX-STOP",
+   "name": "止损价",
+   "desc": "结构位 / 极值外一个 tick"
+  },
+  {
+   "alias": "PX-TARGET",
+   "name": "止盈价",
+   "desc": "R 倍数或结构位"
+  },
+  {
+   "alias": "PX-R",
+   "name": "1R = 入场 − 止损",
+   "desc": "所有「R」都指这个距离"
+  }
+ ],
+ "param_alias": {
+  "止损 k_stop": "P-KSTOP",
+  "止盈 k_target": "P-KTARGET",
+  "盈亏比地板 min_rr": "P-MINRR",
+  "影线门槛 min_wick_ratio": "P-WICKRATIO",
+  "扫新低回看 sweep_lookback_bars": "P-SWEEPLB",
+  "口袋容差 wick_proximity_pts": "P-POCKET",
+  "下单容忍 entry_tolerance_pts": "P-ENTRYTOL",
+  "挂单存活 horizon_min": "P-HORIZON",
+  "吃单费 fee_taker": "P-FEE-TAKER",
+  "挂单费 fee_maker": "P-FEE-MAKER",
+  "滑点 slippage_ticks": "P-SLIPPAGE",
+  "止损振幅口径 stop_frac": "P-STOPFRAC",
+  "倒V 影线门槛 v_min_wick_pct": "P-VWICK",
+  "倒V 回看 v_lookback": "P-VLOOK",
+  "拒绝根影线门槛 wick_min_pct": "P-WICKMIN",
+  "拒绝次数 reject_min_bars": "P-REJECTN",
+  "拒绝窗口 reject_window": "P-REJECTWIN",
+  "结构回看 struct_lookback": "P-STRUCTLB",
+  "反包入场位置 body_ratio": "P-ENG-ENTRY",
+  "反包止盈倍数 target_amp": "P-ENG-TARGET",
+  "反包振幅下限 min_amp_pts": "P-ENG-AMP",
+  "反包收盘强度 max_up_shadow": "P-ENG-SHADOW",
+  "反包背景阈值 regime_pct": "P-ENG-REGIME",
+  "反包成本闸 min_r_cost_mult": "P-ENG-COST",
+  "1h 摆动枢轴 pivot": "P-BS-PIVOT",
+  "1h 回撤比例 retr": "P-BS-RETR",
+  "1h 回撤容差 tol": "P-BS-TOL",
+  "1h 止盈倍数 target_r": "P-BS-TARGETR",
+  "1h 挂单有效期 wait": "P-BS-WAIT",
+  "1h 大K倍数 big_mult": "P-BS-BIGK",
+  "1h ema 反抽线 ema_n": "P-BS-EMA",
+  "反包延续 1R 比例 risk_frac": "P-FBK-RISK",
+  "反包延续盈亏比 RR": "P-FBK-RR",
+  "趋势 SMA 周期 sma_lookback": "P-SMA",
+  "趋势 滞回带 trend_hysteresis_pct": "P-HYST",
+  "趋势 熔断止损 trend_stop_pct": "P-TREND-STOP",
+  "唐奇安 进场通道 donchian_entry": "P-DON-ENTRY",
+  "唐奇安 出场通道 donchian_exit": "P-DON-EXIT",
+  "剥头皮 突破量能 z breakout_vol_z": "P-SC-VOLZ",
+  "剥头皮 3s 动量倍数 micro_vol_x": "P-SC-VOLX",
+  "剥头皮 动量阈值 micro_sigma": "P-SC-SIGMA",
+  "最小止损 min_stop_pct": "P-MINSTOP"
+ },
+ "links": {
+  "S-WICKS": {
+   "gates": [
+    "G-GAP-1H",
+    "G-TREND",
+    "G-GUARD",
+    "G-EXIT",
+    "G-DEDUPE",
+    "G-CHAIN-UNATTENDED",
+    "G-CHAIN-MARGIN",
+    "G-CHAIN-EQUITY",
+    "G-CHAIN-PRICE",
+    "G-CHAIN-STALE"
+   ],
+   "params": [
+    "P-KSTOP",
+    "P-KTARGET",
+    "P-MINRR",
+    "P-WICKRATIO",
+    "P-SWEEPLB",
+    "P-POCKET",
+    "P-ENTRYTOL",
+    "P-HORIZON",
+    "P-STOPFRAC"
+   ],
+   "backgrounds": [
+    "B-DOWNTREND",
+    "B-UPTREND",
+    "B-GAP"
+   ],
+   "signals": [
+    "SIG-LIMIT-BUY",
+    "SIG-LIMIT-SELL",
+    "PX-STOP",
+    "PX-TARGET",
+    "PX-R"
+   ]
+  },
+  "S-V": {
+   "gates": [
+    "G-WINDOW",
+    "G-TREND",
+    "G-GUARD",
+    "G-EXIT",
+    "G-CHAIN-UNATTENDED",
+    "G-CHAIN-MARGIN",
+    "G-CHAIN-EQUITY",
+    "G-CHAIN-PRICE",
+    "G-CHAIN-STALE"
+   ],
+   "params": [
+    "P-VWICK",
+    "P-VLOOK",
+    "P-KSTOP",
+    "P-KTARGET",
+    "P-HORIZON"
+   ],
+   "backgrounds": [
+    "B-DOWNTREND",
+    "B-UPTREND"
+   ],
+   "signals": [
+    "SIG-STOP-BUY",
+    "SIG-STOP-SELL",
+    "PX-STOP",
+    "PX-TARGET",
+    "PX-R"
+   ]
+  },
+  "S-EMA": {
+   "gates": [
+    "G-GAP-1H",
+    "G-TREND",
+    "G-GUARD",
+    "G-EXIT",
+    "G-CHAIN-UNATTENDED",
+    "G-CHAIN-MARGIN",
+    "G-CHAIN-EQUITY",
+    "G-CHAIN-PRICE",
+    "G-CHAIN-STALE"
+   ],
+   "params": [
+    "P-WICKMIN",
+    "P-REJECTN",
+    "P-REJECTWIN",
+    "P-STRUCTLB",
+    "P-KSTOP",
+    "P-KTARGET"
+   ],
+   "backgrounds": [
+    "B-DOWNTREND",
+    "B-UPTREND",
+    "B-GAP"
+   ],
+   "signals": [
+    "SIG-STOP-SELL",
+    "SIG-STOP-BUY",
+    "PX-STOP",
+    "PX-TARGET",
+    "PX-R"
+   ]
+  },
+  "S-ENGULF": {
+   "gates": [
+    "G-ENG-FORM",
+    "G-ENG-AMP",
+    "G-ENG-SHADOW",
+    "G-ENG-REGIME",
+    "G-ENG-COST",
+    "G-CHAIN-UNATTENDED",
+    "G-CHAIN-MARGIN",
+    "G-CHAIN-EQUITY",
+    "G-CHAIN-PRICE",
+    "G-CHAIN-STALE"
+   ],
+   "params": [
+    "P-ENG-ENTRY",
+    "P-ENG-TARGET",
+    "P-ENG-AMP",
+    "P-ENG-SHADOW",
+    "P-ENG-REGIME",
+    "P-ENG-COST"
+   ],
+   "backgrounds": [
+    "B-EMA50-15M"
+   ],
+   "signals": [
+    "SIG-LIMIT-BUY",
+    "SIG-LIMIT-SELL",
+    "PX-STOP",
+    "PX-TARGET",
+    "PX-R"
+   ]
+  },
+  "S-BS": {
+   "gates": [
+    "G-BS-BIGK",
+    "G-BS-UNTESTED",
+    "G-BS-EMAREJ",
+    "G-BS-VOL",
+    "G-CHAIN-UNATTENDED",
+    "G-CHAIN-MARGIN",
+    "G-CHAIN-EQUITY",
+    "G-CHAIN-PRICE",
+    "G-CHAIN-STALE"
+   ],
+   "params": [
+    "P-BS-PIVOT",
+    "P-BS-RETR",
+    "P-BS-TOL",
+    "P-BS-TARGETR",
+    "P-BS-WAIT",
+    "P-BS-BIGK",
+    "P-BS-EMA"
+   ],
+   "backgrounds": [
+    "B-DOWNTREND",
+    "B-UPTREND"
+   ],
+   "signals": [
+    "SIG-LIMIT-BUY",
+    "SIG-LIMIT-SELL",
+    "PX-STOP",
+    "PX-TARGET",
+    "PX-R"
+   ]
+  },
+  "S-FBK": {
+   "gates": [
+    "G-FBK-ENABLED",
+    "G-FBK-SYMBOL",
+    "G-FBK-TAG",
+    "G-CHAIN-UNATTENDED",
+    "G-CHAIN-MARGIN",
+    "G-CHAIN-EQUITY",
+    "G-CHAIN-PRICE",
+    "G-CHAIN-STALE"
+   ],
+   "params": [
+    "P-FBK-RISK",
+    "P-FBK-RR"
+   ],
+   "backgrounds": [
+    "B-RANGE-TAG"
+   ],
+   "signals": [
+    "SIG-STOP-BUY",
+    "SIG-STOP-SELL",
+    "PX-STOP",
+    "PX-TARGET",
+    "PX-R"
+   ]
+  },
+  "S-TREND": {
+   "gates": [
+    "G-CHAIN-UNATTENDED",
+    "G-CHAIN-EQUITY",
+    "G-CHAIN-PRICE"
+   ],
+   "params": [
+    "P-SMA",
+    "P-HYST",
+    "P-TREND-STOP"
+   ],
+   "backgrounds": [
+    "B-SMA200-4H"
+   ],
+   "signals": [
+    "SIG-MKT-OPEN",
+    "PX-STOP",
+    "PX-R"
+   ]
+  },
+  "S-DONCHIAN": {
+   "gates": [
+    "G-CHAIN-UNATTENDED",
+    "G-CHAIN-EQUITY",
+    "G-CHAIN-PRICE"
+   ],
+   "params": [
+    "P-DON-ENTRY",
+    "P-DON-EXIT"
+   ],
+   "backgrounds": [
+    "B-DONCHIAN-CH"
+   ],
+   "signals": [
+    "SIG-MKT-OPEN",
+    "PX-STOP",
+    "PX-R"
+   ]
+  },
+  "S-SCALP": {
+   "gates": [
+    "G-SC-SIG",
+    "G-CHAIN-UNATTENDED",
+    "G-CHAIN-EQUITY",
+    "G-CHAIN-PRICE"
+   ],
+   "params": [
+    "P-SC-VOLZ",
+    "P-SC-VOLX",
+    "P-SC-SIGMA",
+    "P-MINSTOP"
+   ],
+   "backgrounds": [
+    "B-3S-MICRO"
+   ],
+   "signals": [
+    "SIG-MKT-OPEN",
+    "PX-STOP",
+    "PX-R"
+   ]
+  }
+ }
+}

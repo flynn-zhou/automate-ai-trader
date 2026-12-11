@@ -45,6 +45,47 @@
   .badge2{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;
           border:1px solid var(--line);color:var(--dim);margin-right:6px}
   .src{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#6f7a8a}
+
+  /* ===== 策略树图谱（2026-12-11）：点击点亮关联 ===== */
+  .sg{display:grid;grid-template-columns:230px 1fr;gap:18px;margin:14px 0 6px;
+      align-items:start}
+  .sg-side{border:1px solid var(--line);border-radius:10px;background:#0f1218;
+           padding:10px;max-height:none}
+  .sg-side .grp{font-size:11px;letter-spacing:.08em;color:#5d6675;
+                text-transform:uppercase;margin:8px 2px 5px}
+  .sg-main{border:1px solid var(--line);border-radius:10px;background:#0f1218;
+           padding:10px 12px}
+  .sg-layer{margin:8px 0 12px}
+  .sg-layer .lbl{font-size:11.5px;color:#6f7a8a;margin:0 0 6px;
+                 display:flex;align-items:center;gap:8px}
+  .sg-layer .lbl .cnt{font-size:10.5px;color:#4d5664}
+  .nx{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;
+      margin:0 5px 5px 0;border-radius:999px;border:1px solid #232936;
+      background:#141821;color:#9aa5b5;font-size:12px;cursor:pointer;
+      transition:color .18s,background .18s,border-color .18s,
+                 box-shadow .28s,opacity .22s,transform .18s;
+      user-select:none;white-space:nowrap}
+  .nx .al{font-family:ui-monospace,Consolas,monospace;font-size:10px;
+          color:#586373;transition:color .18s}
+  .nx:hover{border-color:#3a4557;color:#dbe3ee}
+  .nx.lit{color:#eaf3ff;border-color:#3f7fd0;background:#16243a;
+          box-shadow:0 0 0 1px #2f6bb5,0 0 14px -2px #3f8fe6}
+  .nx.lit .al{color:#7fb2ee}
+  .nx.mirror{border-style:dashed}
+  .nx.dim{opacity:.16;filter:grayscale(1)}
+  .nx.pulse{animation:nx-pulse 1.05s ease-out}
+  @keyframes nx-pulse{
+    0%{box-shadow:0 0 0 0 rgba(79,143,230,.55),0 0 0 0 rgba(79,143,230,.0)}
+    55%{box-shadow:0 0 0 6px rgba(79,143,230,0),0 0 18px 2px rgba(79,143,230,.45)}
+    100%{box-shadow:0 0 0 1px #2f6bb5,0 0 14px -2px #3f8fe6}
+  }
+  .sg-now{font-size:12.5px;color:#8b96a6;margin:12px 0 0;min-height:19px}
+  .sg-now b{color:#8fd3ff}
+  .sg-now .chain{color:#c3cad6}
+  @media (prefers-reduced-motion: reduce){
+    .nx{transition:none}.nx.pulse{animation:none}
+  }
+  @media (max-width:820px){.sg{grid-template-columns:1fr}}
 </style>
 {% endblock %}
 
@@ -54,8 +95,10 @@
   <aside class="st-side">
     <div class="grp">核对</div>
     <a href="#sync">同步标记</a>
+    <div class="grp">图谱</div>
+    <a href="#tree">策略树（13 点·点击点亮）</a>
     <div class="grp">闸门</div>
-    <a href="#gates">闸门矩阵（7 道）</a>
+    <a href="#gates">闸门矩阵（25 道）</a>
     <div class="grp">策略</div>
     {% for s in strategies %}
     <a href="#{{ s.id }}">{{ s.short }}</a>
@@ -72,6 +115,62 @@
     <p class="lede">三条 pending 策略的完整逻辑，全部从真实代码抽出，逐条标注
       <span class="src">文件:行号</span>。这一页是唯一口径来源 ——
       后续的可探索图谱（点击节点高亮整条路径）会用同一份节点定义，不允许分叉。</p>
+
+    <h3 id="tree">策略树（13 个决策点 · 点击点亮关联）</h3>
+    <p class="lede">左边是<b>账户流场策略塔里的 10 格</b>（名字与 <code>account_flow.js</code> 的
+      <code>CHANNELS</code> 逐字对应），加上不进塔的 3 条执行链，共 <b>13 个决策点</b>。
+      点任意一个 → 它依赖的<b>闸门 / 参数 / 背景 / 信号</b>依次点亮，无关项淡出；
+      点闸门或参数 → 反查<b>哪些策略在用它</b>（反向索引是算出来的，不是第二份手写数据）。</p>
+    <p class="lede">虚线框 = <b>镜像方向</b>（判据逐条镜像，仅方向相反）。
+      每个节点都有稳定别名（<code>S-</code> 策略 / <code>G-</code> 闸门 / <code>P-</code> 参数 /
+      <code>B-</code> 背景 / <code>SIG-</code>·<code>PX-</code> 信号价位），
+      测试会检查别名不重复、关联不悬空、反向索引与正向一致。</p>
+
+    <div class="sg" id="sg">
+      <div class="sg-side">
+        <div class="grp">策略塔 10 格</div>
+        {% for leaf in leaves if leaf.tower != "—" %}
+        <div class="nx{% if leaf.mirror %} mirror{% endif %}" data-alias="{{ leaf.alias }}"
+             title="{{ leaf.alias }} · 塔位 {{ leaf.tower }}{% if leaf.note %} · {{ leaf.note }}{% endif %}">
+          <span>{{ leaf.name }}</span><span class="al">{{ leaf.alias }}</span></div>
+        {% endfor %}
+        <div class="grp">其它执行链</div>
+        {% for leaf in leaves if leaf.tower == "—" %}
+        <div class="nx" data-alias="{{ leaf.alias }}" title="{{ leaf.alias }}{% if leaf.note %} · {{ leaf.note }}{% endif %}">
+          <span>{{ leaf.name }}</span><span class="al">{{ leaf.alias }}</span></div>
+        {% endfor %}
+      </div>
+      <div class="sg-main">
+        {% for kind, label in graph.layers if kind != "strategy" %}
+        <div class="sg-layer" data-layer="{{ kind }}">
+          <div class="lbl"><span>{{ label }}</span>
+            <span class="cnt">{{ graph.nodes.values()|selectattr("kind","equalto",kind)|list|length }} 个</span></div>
+          {% for a, n in graph.nodes.items() if n.kind == kind %}
+          <div class="nx" data-alias="{{ a }}" data-kind="{{ n.kind }}"
+               title="{{ a }}{% if n.where %} · {{ n.where }}{% endif %}{% if n.desc %} · {{ n.desc }}{% endif %}">
+            <span>{{ n.name }}</span><span class="al">{{ a }}</span></div>
+          {% endfor %}
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="sg-now" id="sg-now">点一个策略或一个闸门试试。</div>
+
+    <h4>塔位 ↔ 策略树 对照（漏一条这里就会空一行）</h4>
+    <table class="st">
+      <thead><tr><th>塔位 key</th><th>账户流场里的名字</th><th>策略树别名</th>
+                 <th>方向</th><th>说明</th><th>详细判据</th></tr></thead>
+      <tbody>
+      {% for leaf in leaves %}
+      <tr><td class="src">{{ leaf.tower }}</td>
+          <td><b>{{ leaf.name }}</b>{% if leaf.mirror %} <span class="badge2">镜像</span>{% endif %}</td>
+          <td class="src">{{ leaf.alias }}</td>
+          <td>{{ leaf.dir }}</td>
+          <td class="src">{{ leaf.note }}</td>
+          <td><a href="#{{ leaf.detail }}">看判据</a></td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
 
     <h3 id="sync">同步标记</h3>
     <div class="st-card">
@@ -101,10 +200,12 @@
     <p class="lede">一个形态要变成一张挂单，必须连过这几道。任何一道跳过都会记进
       <code>stats</code> —— 本项目纪律：<b>禁止静默过滤</b>。</p>
     <table class="st">
-      <thead><tr><th>#</th><th>闸门</th><th>判什么</th><th>位置</th><th>关键点</th></tr></thead>
+      <thead><tr><th>#</th><th>别名</th><th>闸门</th><th>判什么</th><th>位置</th><th>关键点</th></tr></thead>
       <tbody>
       {% for g in gates %}
-      <tr><td class="num">{{ g.key }}</td><td><b>{{ g.name }}</b></td>
+      <tr><td class="num">{{ g.key }}</td>
+          <td class="src" title="点图谱里的同名节点可反查使用它的策略">{{ g.alias }}</td>
+          <td><b>{{ g.name }}</b></td>
           <td>{{ g.what }}</td><td class="src">{{ g.where }}</td>
           <td class="src">{{ g.line }}</td></tr>
       {% endfor %}
@@ -114,7 +215,7 @@
     {% for s in strategies %}
     <h3 id="{{ s.id }}">{{ loop.index }}. {{ s.short }}</h3>
     <div class="st-card">
-      <div><b>{{ s.name }}</b></div>
+      <div><b>{{ s.name }}</b> <span class="badge2 src">{{ s.alias }}</span></div>
       <div class="st-one">{{ s.one_line }}</div>
       <div class="st-meta">
         <div><span>方向</span>{{ s.dir_text }}</div>
@@ -135,6 +236,7 @@
     {{ body|safe }}
     {% endfor %}
 
+    {% if s.stats %}
     <h4>实测（31.1 天 / -37.0% / 5m 结算口径）</h4>
     <table class="st">
       <thead><tr><th>口径</th><th>n</th><th>均R净</th><th>t</th><th>胜率</th></tr></thead>
@@ -148,6 +250,10 @@
       {% endfor %}
       </tbody>
     </table>
+    {% else %}
+    <h4>实测</h4>
+    <p class="note">{{ s.stats_note|default("这条不在那次统一重测口径里，所以不填数字。")|safe }}</p>
+    {% endif %}
     <div class="warnbox">⚠ {{ s.caveat|safe }}</div>
     {% endfor %}
 
@@ -205,4 +311,129 @@
       所以不在上表里给死值。</p>
   </div>
 </div>
+
+<script>
+(function () {
+  "use strict";
+  var G = {{ graph_json|safe }};
+  var nodes = G.nodes, links = G.links, usedBy = G.used_by;
+  var box = document.getElementById("sg");
+  var now = document.getElementById("sg-now");
+  if (!box || !now) return;
+  var chips = Array.prototype.slice.call(box.querySelectorAll(".nx"));
+  var byAlias = {};
+  chips.forEach(function (c) { byAlias[c.getAttribute("data-alias")] = c; });
+
+  // 叶子 → 家族：镜像方向共用同一套判据，所以点亮时要回到家族节点。
+  var leafParent = {};
+  Object.keys(nodes).forEach(function (a) {
+    var n = nodes[a];
+    if (n.parent) leafParent[a] = n.parent;
+  });
+  function familyOf(a) { return leafParent[a] || a; }
+
+  var ORDER = ["background", "gate", "param", "signal"];
+
+  function clear() {
+    chips.forEach(function (c) {
+      c.classList.remove("lit", "dim", "pulse");
+    });
+    now.innerHTML = "点一个策略或一个闸门试试。";
+  }
+
+  function light(alias) {
+    var fam = familyOf(alias);
+    var deps = links[fam] || {};
+    var related = {};
+    related[fam] = true;
+    // 同一个家族的所有叶子一起亮（镜像方向 + 基准方向）。
+    Object.keys(leafParent).forEach(function (leaf) {
+      if (leafParent[leaf] === fam) related[leaf] = true;
+    });
+    ["gates", "params", "backgrounds", "signals"].forEach(function (k) {
+      (deps[k] || []).forEach(function (d) { related[d] = true; });
+    });
+
+    chips.forEach(function (c) {
+      var a = c.getAttribute("data-alias");
+      if (related[a]) {
+        c.classList.remove("dim");
+        c.classList.add("lit");
+      } else {
+        c.classList.remove("lit", "pulse");
+        c.classList.add("dim");
+      }
+    });
+
+    // 顺着执行顺序错开脉冲：背景 → 闸门 → 参数 → 信号。
+    // 这就是"路径反馈"—— 眼睛能看出先后，而不只是"一起亮"。
+    ORDER.forEach(function (kind, li) {
+      var i = 0;
+      chips.forEach(function (c) {
+        var a = c.getAttribute("data-alias");
+        if (!related[a] || nodes[a].kind !== kind) return;
+        c.classList.remove("pulse");
+        void c.offsetWidth;
+        c.style.animationDelay = (li * 90 + Math.min(i, 12) * 26) + "ms";
+        c.classList.add("pulse");
+        i++;
+      });
+    });
+
+    var nm = (nodes[alias] && nodes[alias].name) || alias;
+    var parts = [];
+    [["background", "背景"], ["gate", "闸门"], ["param", "参数"],
+     ["signal", "信号"]].forEach(function (kv) {
+      var n = 0;
+      Object.keys(related).forEach(function (a) {
+        if (nodes[a] && nodes[a].kind === kv[0]) n++;
+      });
+      if (n) parts.push(kv[1] + " " + n);
+    });
+    now.innerHTML = "<b>" + nm + "</b> <span class=\"src\">" + alias +
+      "</span> —— 关联：" + parts.join(" · ") +
+      "　<span style=\"color:#5d6675\">（再点一次清除）</span>";
+  }
+
+  function lightReverse(alias) {
+    var users = usedBy[alias] || [];
+    var related = {};
+    related[alias] = true;
+    users.forEach(function (s) {
+      related[s] = true;
+      Object.keys(leafParent).forEach(function (leaf) {
+        if (leafParent[leaf] === s) related[leaf] = true;
+      });
+    });
+    chips.forEach(function (c) {
+      var a = c.getAttribute("data-alias");
+      if (related[a]) { c.classList.remove("dim"); c.classList.add("lit"); }
+      else { c.classList.remove("lit", "pulse"); c.classList.add("dim"); }
+    });
+    var nm = (nodes[alias] && nodes[alias].name) || alias;
+    var names = users.map(function (u) {
+      return (nodes[u] && nodes[u].name) || u;
+    });
+    now.innerHTML = "<b>" + nm + "</b> <span class=\"src\">" + alias +
+      "</span> —— 被 " + users.length + " 条策略使用：" +
+      (names.length ? names.join("、") : "<i>（没有任何策略用它 —— 死闸门？）</i>") +
+      "　<span style=\"color:#5d6675\">（再点一次清除）</span>";
+  }
+
+  var current = null;
+  box.addEventListener("click", function (ev) {
+    var el = ev.target.closest ? ev.target.closest(".nx") : null;
+    if (!el || !box.contains(el)) return;
+    var alias = el.getAttribute("data-alias");
+    if (current === alias) { current = null; clear(); return; }
+    current = alias;
+    var n = nodes[alias] || {};
+    if (n.kind === "strategy" || n.kind === "leaf" || leafParent[alias]) {
+      light(alias);
+    } else {
+      lightReverse(alias);
+    }
+  });
+})();
+</script>
 {% endblock %}

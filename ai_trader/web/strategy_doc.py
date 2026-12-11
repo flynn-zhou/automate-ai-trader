@@ -1,5 +1,15 @@
 # -*- coding: utf-8 -*-
-"""「策略树」页面的内容源：把三条 pending 策略的逻辑从真实代码抽出来。
+"""「策略树」页面的内容源：把系统里**全部 13 条策略**的逻辑从真实代码抽出来。
+
+★ 2026-12-11 第二次扩充（用户要求）：「我发现你文字版的也少了很多策略，
+  1h突破、反包K等，我要的是所有的策略树」—— 当时页面只有 3 条（三引线/
+  倒V/EMA拒绝），漏了 15m反包K、区间反包延续、1h跌破支撑、1h突破阻力，
+  以及非挂单链的 4h SMA、1h 唐奇安、剥头皮。现在 13 条全在。
+
+★ 权威清单来源不是我的记忆，是 `web/static/account_flow.js` 的 `CHANNELS`
+  —— 那是**账户流场**（生产观测面）认的 10 个挂单通道，运维每天在看。
+  页面与它必须一一对应，否则「塔上有一格、策略树里没有」这件事本身
+  就说明有一条策略没被翻译过来。`SYNC_ITEMS` 里钉了这条。
 
 ★ 2026-12-11 修订：第一版是照 docstring 写的，错了三处 ——
   docstring 会过期，而实现不会。本版每一句都对着函数体逐行核过，
@@ -15,10 +25,22 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+import io
+import json
+import os
+from typing import Any, Dict, List, Optional
 
 PP = "ai_trader/trading/pending_plan.py"
 ENG = "ai_trader/trading/engine.py"
+#: ★ 2026-12-11 新增：另外四条策略的文件（各自一条独立的执行链）。
+ENGULF = "ai_trader/trading/engulf.py"
+BS = "ai_trader/trading/break_support.py"
+FBK = "ai_trader/trading/fbk_continue.py"
+PSRC = "ai_trader/trading/plan_source.py"
+TREND = "ai_trader/trading/trend.py"
+DON = "ai_trader/trading/donchian.py"
+SIG = "ai_trader/trading/signals.py"
+CFG = "ai_trader/config.py"
 
 #: 生产 PendingParams 现值（与 tools/bt_params.prod_pending_params() 同源）。
 #: ⚠ max_stop_pct 由杠杆倒推（83x → 0.2819%），这一项在本地读不到设置库，
@@ -48,38 +70,153 @@ PARAMS: List[Dict[str, Any]] = [
     ("吃单费 fee_taker", "0.05%", PP + ":1962"),
     ("挂单费 fee_maker", "0.02%", PP + ":1962"),
     ("滑点 slippage_ticks", "10 tick（× tick_size 0.1 = 1.0 点）", PP + ":1962"),
+    # ---------------- 15m 反包K（engulf，独立执行链）----------------
+    ("反包入场位置 body_ratio", "0.90 × 实体（从开盘往收盘方向走）", ENGULF + ":130"),
+    ("反包止盈倍数 target_amp", "0.60 × 振幅（**不是** R，是振幅）", ENGULF + ":133"),
+    ("反包振幅下限 min_amp_pts", "180 点", ENGULF + ":143"),
+    ("反包收盘强度 max_up_shadow", "0.20（同侧影线占振幅上限）", ENGULF + ":146"),
+    ("反包背景阈值 regime_pct", "0.6%（收盘相对 ema50@15m 的最小距离）", ENGULF + ":158"),
+    ("反包成本闸 min_r_cost_mult", "6.0 × 往返手续费", ENGULF + ":161"),
+    ("反包止损外扩 stop_ticks", "1.0 tick", ENGULF + ":178"),
+    # ---------------- 1h 跌破/突破（break_support）----------------
+    ("1h 摆动枢轴 pivot", "3 根（左右各 3 根确认）", BS + ":66"),
+    ("1h 回撤比例 retr", "0.50（从突破K极值往回撤一半）", BS + ":66"),
+    ("1h 回撤容差 tol", "0.20（= 20% 振幅，抬自 0.10）", BS + ":66"),
+    ("1h 止盈倍数 target_r", "2.0 R", BS + ":66"),
+    ("1h 挂单有效期 wait", "3 根 1h（= 3 小时，**不是** horizon_min 90 分）", BS + ":66"),
+    ("1h 大K倍数 big_mult", "2.0 × 前 24 根中位振幅", BS + ":66"),
+    ("1h ema 反抽线 ema_n", "ema20 / 回看 24 根", BS + ":66"),
+    ("1h 相邻根反抽上限 adj_bounce_cap", "0.50（两根实体之和的一半）", BS + ":66"),
+    ("1h 相邻根振幅上限 adj_amp_ceiling", "4.0 × 中位振幅", BS + ":66"),
+    # ---------------- 区间反包延续（fbk_continue）----------------
+    ("反包延续 1R 比例 risk_frac", "入场价 × 0.50%", FBK + ":102"),
+    ("反包延续盈亏比 RR", "2.0 R", FBK + ":105"),
+    ("反包延续 品种白名单", "BTCUSDT（研究里只有它过四条腿）", FBK + ":98"),
+    # ---------------- 4h SMA 趋势 / 1h 唐奇安 / 剥头皮 ----------------
+    ("趋势 SMA 周期 sma_lookback", "200 根 4h", CFG + ":208"),
+    ("趋势 滞回带 trend_hysteresis_pct", "0.2%（进场/出场各偏 0.2%）", CFG + ":247"),
+    ("趋势 熔断止损 trend_stop_pct", "25%（极端情况才用，正常靠 SMA 交叉）", CFG + ":212"),
+    ("唐奇安 进场通道 donchian_entry", "150 根 1h（不含当根）", CFG + ":218"),
+    ("唐奇安 出场通道 donchian_exit", "75 根 1h（不含当根）", CFG + ":219"),
+    ("唐奇安 主周期 donchian_interval_ms", "1h（3600000）", CFG + ":222"),
+    ("剥头皮 突破量能 z breakout_vol_z", "1.0（3m 突破前 20 根极值）", CFG + ":297"),
+    ("剥头皮 3s 动量倍数 micro_vol_x", "0.9", CFG + ":299"),
+    ("剥头皮 动量阈值 micro_sigma", "3.0 σ（自身波动为单位）", CFG + ":300"),
+    ("剥头皮 止损 σ 倍数 stop_sigma_mult", "4.0", CFG + ":301"),
+    ("最小止损 min_stop_pct", "0.40%", CFG + ":108"),
 ]
 
+#: ★ 2026-12-11：每道闸必须有**稳定别名**（`alias`）。
+#:
+#:   用户要求：「给所有的决策：闸门、策略、信号等都取一个别名，这样，
+#:   点击某个策略的时候，关联的哪些闸门、背景啥的以及关联的阈值等点亮动画」。
+#:
+#:   别名不是装饰：它是页面联动动画的**连接键**，也是「策略树」与代码之间
+#:   可被测试断言的锚（`tests/test_strategy_tree_2026_12_11.py` 会检查
+#:   每个 strategy.links 里出现的别名都真实存在、且反向 used_by 一致）。
+#:   命名规则：G- 闸门 / B- 背景 / P- 参数 / S- 策略 / SIG- 信号 / PX- 价位。
 GATES: List[Dict[str, Any]] = [
-    {"key": "1", "name": "1h 间距双闸", "where": PP + ":2901",
+    {"key": "1", "alias": "G-GAP-1H", "name": "1h 间距双闸", "where": PP + ":2901",
      "what": "1h 的 ema20 与 ema50 的价差除以收盘价。方向必须与 1h 趋势同向"
              "（做空要求 ema20 < ema50），且间距落在给定区间内。",
      "line": "1h 线只取已收盘那根（bisect_right(_h1_ts, close_ms − 1h) − 1）—— 用未收盘那根就是前视"},
-    {"key": "2", "name": "开仓窗口闸", "where": PP + ":2736",
+    {"key": "2", "alias": "G-WINDOW", "name": "开仓窗口闸", "where": PP + ":2736",
      "what": "按 1h 区间标签（突破/反转）划出的开仓窗口，要求形态落在窗口内。",
      "line": "由 build_open_windows 产出，带量能闸 WINDOW_VOL_MULT=2.2"},
-    {"key": "3", "name": "整点收盘闸", "where": PP + ":2845",
+    {"key": "3", "alias": "G-HOURCLOSE", "name": "整点收盘闸", "where": PP + ":2845",
      "what": "只做每小时最后一根收盘的形态。2026-12-11 已整体停用"
              "（HOUR_CLOSE_GATE = {}），机制代码保留。",
      "line": "停用原因：与间距闸串联后三引线降到 1 单/月量级，而它的证据只有 t=+0.40"},
-    {"key": "4", "name": "去重 / 一窗一单", "where": PP + ":3471 detect_all",
+    {"key": "4", "alias": "G-DEDUPE", "name": "去重 / 一窗一单", "where": PP + ":3471 detect_all",
      "what": "同一窗口内只返回第一条；dedupe=False 可关（仅用于对比测量）。",
      "line": "窗口键在判定窗口处记录，不事后用 bar_ts 反推"},
-    {"key": "5", "name": "趋势背景闸 TREND_GATE", "where": PP + ":3258",
+    {"key": "5", "alias": "G-TREND", "name": "趋势背景闸 TREND_GATE", "where": PP + ":3258",
      "what": "位置决定开不开单：顺势才做。取不到线 = 判不了，也拒。",
      "line": "TREND_WRONG_SIDE / TREND_FLAT / no_trend_line 三种拒法"},
-    {"key": "6", "name": "守卫前条件 guard_preconditions", "where": PP + ":1962 附近",
+    {"key": "6", "alias": "G-GUARD", "name": "守卫前条件 guard_preconditions", "where": PP + ":1962 附近",
      "what": "价格必须在守卫线 ema20@15m 的正确一侧（极性按族定，不按方向）。",
      "line": "GLINE-1：守卫线是常量 GUARD_LINE_KEY，不是任意均线"},
-    {"key": "7", "name": "出口校验 _build", "where": PP + ":3180",
+    {"key": "7", "alias": "G-EXIT", "name": "出口校验 _build", "where": PP + ":3180",
      "what": "no_bar / no_amp / no_h1_amp / already_triggered —— 禁止静默过滤，"
              "每一种跳过都要进 stats。",
      "line": "倒V 的 already_triggered 已在新时钟下结构上不可能出现（见该策略）"},
+
+    # ============ 以下 2026-12-11 新增：另外四条执行链自己的闸门 ============
+    #: 为什么要单列：这四条**不走** `detect_all`，所以上面 1~7 号闸门对它们
+    #: 一个都不生效。把它们混在一张表里写，会让人以为反包K也受开仓窗口约束
+    #: —— 而它恰恰是「无背景形态」，塞进窗口闸会让计划数暴涨（plan_source:514）。
+    {"key": "8", "alias": "G-ENG-FORM", "name": "反包形态闸 G1（4 个原因码）",
+     "where": ENGULF + ":587",
+     "what": "前一根阴、当根阳、收盘吃穿前开、开盘缺口 ≤ 1 tick —— 四条全过才是吞没。",
+     "line": "2026-12-04 把 no_engulf 拆成 4 个码：生产 20202 根里有 74.3% 是『本来就不是吞没K』这种基率，"
+              "混在一个计数器里永远解释不了"},
+    {"key": "9", "alias": "G-ENG-AMP", "name": "反包振幅下限 G2", "where": ENGULF + ":606",
+     "what": "当根振幅 ≥ 180 点。",
+     "line": "同时保证止损中位 0.364% 高于最小止损 0.200% 的可行性下界"},
+    {"key": "10", "alias": "G-ENG-SHADOW", "name": "反包收盘强度 G4", "where": ENGULF + ":610",
+     "what": "做多看上影、做空看下影，占比 ≤ 0.20 —— 收在实体那一端才叫有力量。",
+     "line": "做空是镜像：down_shadow_ratio ≤ 0.20（engulf.py:613）"},
+    {"key": "11", "alias": "G-ENG-REGIME", "name": "反包背景闸 G3", "where": ENGULF + ":619",
+     "what": "上一根收盘必须在 ema50@15m 上方 ≥0.6%（做空镜像：下方 ≤−0.6%）。",
+     "line": "取不到线 → fail-closed 拒单并写 regime_line_missing，不静默放行"},
+    {"key": "12", "alias": "G-ENG-COST", "name": "反包成本闸", "where": ENGULF + ":628",
+     "what": "1R ≥ 6 × 往返手续费。",
+     "line": "MIN_R_COST_MULT=6.0；按止盈 maker / 止损 taker 分别计费"},
+    {"key": "13", "alias": "G-BS-BIGK", "name": "1h 大K闸", "where": BS + ":345",
+     "what": "当根 1h 振幅 ≥ 2.0 × 前 24 根中位振幅。",
+     "line": "用中位数不用均值：单根巨量会抬高均值，剩下的恰好就是本来会被选中的样本（自我重复）"},
+    {"key": "14", "alias": "G-BS-UNTESTED", "name": "左侧未破摆动位", "where": BS + ":370",
+     "what": "取突破前**未被测试过**的最近摆动支撑（做空）/阻力（做多），且收盘必须真越过去。",
+     "line": "参照价用**突破前一根收盘**，不是突破根收盘 —— 用后者会把唯一正确的支撑筛掉"},
+    {"key": "15", "alias": "G-BS-EMAREJ", "name": "ema20 反抽不过", "where": BS + ":382",
+     "what": "突破后回抽到 ema20 但没能站回去（回看 24 根）。",
+     "line": "相邻两根口径 2026-12-09 用户裁定：破位大K 与 反抽不过 可落在相邻两根（与单根口径并存）"},
+    {"key": "16", "alias": "G-BS-VOL", "name": "1h 量能闸", "where": BS + ":358",
+     "what": "突破根量能 ≥ 前 24 根中位量的 vol_mult 倍。**生产默认关闭**（vol_mult=0）。",
+     "line": "量比总是算出来并记进证据，只在 vol_mult>0 时才用来过滤"},
+    {"key": "17", "alias": "G-FBK-ENABLED", "name": "反包延续总开关", "where": FBK + ":88",
+     "what": "is_enabled()：显式覆盖 or 环境变量 AI_FBK_CONTINUE=1。默认关。",
+     "line": "2026-12-03 修：原来判据有两个来源（日志用环境变量、plans() 用模块常量），"
+              "于是日志说在跑、代码从来没跑，48 次 tag 零产出且不留一条拒绝原因"},
+    {"key": "18", "alias": "G-FBK-SYMBOL", "name": "反包延续品种白名单", "where": FBK + ":191",
+     "what": "只允许 BTCUSDT。",
+     "line": "研究里只有 BTC/ETH/SOL 过四条腿检验；BNB 毛 R 0.218 ≈ 成本 0.200，明确排除"},
+    {"key": "19", "alias": "G-FBK-TAG", "name": "区间标签闸", "where": FBK + ":214",
+     "what": "查 `cur15−1h` 向下取整到整点那一行的 tag，必须等于「反包」且方向明确。",
+     "line": "2026-12-03 修：原来精确相等匹配，15m 的 ts 只有 :00 才撞得上整点，"
+              "四次机会里只有一次；且区间行写入晚几十秒就再无机会"},
+    {"key": "20", "alias": "G-SC-SIG", "name": "剥头皮信号闸", "where": SIG + ":32",
+     "what": "S1：3m 收盘突破前 20 根极值且量能 z ≥ 1.0；S3：6 根 3s 位移 ≥ 3σ 且量能 ≥ 0.9x 且站上/跌破 3s 结构。",
+     "line": "两个信号谁先命中就用谁；止损放 4σ 之外，且不小于 min_stop_pct=0.40%"},
+
+    # ============ 执行链路闸：与形态无关，挂在「能不能下单」那一层 ============
+    #: ★ 这五道是 2026-12-11 审计（A1–A4）的对象。它们**不影响信号生成**，
+    #:   只影响最终能不能挂出去 —— 正是用户要求的那个分层：
+    #:   「系统决策不能停，该出什么信号出什么挂单照常，不能挂要在账户流场的
+    #:     执行链路出原因即可」。
+    {"key": "L1", "alias": "G-CHAIN-UNATTENDED", "name": "无人值守闸 can_open()",
+     "where": ENG + ":10923",
+     "what": "硬停 / 临时阻断 / 引擎卡死。挂单链在 `_gate_pending_unattended`，scalp 在 `_open`，都在信号产出**之后**。",
+     "line": "2026-12-09 用户裁决：闸只拦最终下单，链路照常跑完并落决策（engine.py:5259-5276）"},
+    {"key": "L2", "alias": "G-CHAIN-MARGIN", "name": "保证金/仓位闸", "where": ENG + ":11358",
+     "what": "取不到可用保证金、或规模为 0 → 不挂单，并写明原因。",
+     "line": "zombie 计划会转 INVALIDATED 而不是永远挂着（pending_zombie_plan）"},
+    {"key": "L3", "alias": "G-CHAIN-EQUITY", "name": "权益过期闸", "where": ENG + ":4893",
+     "what": "权益查询失败 → **禁入不禁出**（卖多少是已知的，不需要权益）。",
+     "line": "2026-12-11 审计 A3：原来 `equity is None` 是死代码（初值 0.0），"
+              "0.0 会进 guard 把回撤算成 100%；现在用 _equity_ever_ok 判，信号照常生成"},
+    {"key": "L4", "alias": "G-CHAIN-PRICE", "name": "现价闸", "where": ENG + ":4923",
+     "what": "取不到 3s 现价 → 本轮不决策（价格是止损/成交判定的输入）。",
+     "line": "2026-12-11 审计 A4：原来一行日志都没有，『没在决策』与『没形态』同形；现在 ERROR + engine_no_price 节流 60s"},
+    {"key": "L5", "alias": "G-CHAIN-STALE", "name": "挂单跑偏撤销", "where": ENG + ":8199 _step_pending",
+     "what": "挂单期价格跑偏超过 stale_distance（= 止损距离 × stale_stop_mult）就撤单。",
+     "line": "2026-12-11 审计 A2：5m 游标原来在采集**之前**推进，采集抛异常会连持仓的成交/出场判定一起跳过一根"},
 ]
 
 STRATEGIES: List[Dict[str, Any]] = [
     {
         "id": "wicks",
+        "alias": "S-WICKS",
         "short": "三引线",
         "name": "下跌三引线假突破限价单",
         "dir_text": "做多（基准）／ 做空（镜像）",
@@ -153,6 +290,7 @@ STRATEGIES: List[Dict[str, Any]] = [
     },
     {
         "id": "inverse_v",
+        "alias": "S-V",
         "short": "倒V反包",
         "name": "下跌逆向倒V反包突破限价单",
         "dir_text": "做多（基准）／ 做空（镜像）",
@@ -216,6 +354,7 @@ STRATEGIES: List[Dict[str, Any]] = [
     },
     {
         "id": "ema_reject",
+        "alias": "S-EMA",
         "short": "EMA 多次拒绝",
         "name": "下跌中继EMA多次拒绝上引线突破限价单",
         "dir_text": "做空（基准）／ 做多（镜像）",
@@ -277,6 +416,54 @@ STRATEGIES: List[Dict[str, Any]] = [
                   "价位结构已核对自洽（stop &lt; order &lt; target），不是倒挂 bug。",
     },
 ]
+
+
+# ====================================================================== #
+# 2026-12-11 扩充：另外 6 条策略的正文放在 strategy_doc_more.json。
+#
+# 为什么是 JSON 而不是继续写 Python 字面量：那 6 条的正文里有大量 <pre>、
+# 反引号、中文引号，写进 Python 字符串要一层层转义，转义错一个字符就会
+# 变成「页面少一段」这种只有人眼能发现的问题。JSON 由 json.load 解析，
+# 结构错了当场抛异常 —— 把「静默丢内容」换成「响亮地失败」。
+# 行号引用仍然写在正文里，测试照样会校验每一处引用都指向真实行。
+# ====================================================================== #
+_MORE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "strategy_doc_more.json")
+
+
+def _load_more() -> Dict[str, Any]:
+    """读扩充资源。缓存一次：这个文件随包里发布，运行时不改。"""
+    global _MORE_CACHE
+    if _MORE_CACHE is None:
+        with io.open(_MORE_PATH, encoding="utf-8") as fh:
+            _MORE_CACHE = json.load(fh)
+    return _MORE_CACHE
+
+
+_MORE_CACHE: Optional[Dict[str, Any]] = None
+
+_MORE = _load_more()
+
+#: 把 6 条扩充策略接在原有 3 条后面 —— 页面上的顺序 = 执行链的归属顺序。
+STRATEGIES.extend(_MORE["strategies"])
+
+#: 策略塔里的 10 格 + 3 条其它执行链（共 13 个可点击叶）。
+#: ★ `tower` 必须与 `web/static/account_flow.js` 的 `CHANNELS[].key` 一一对应，
+#:   否则「塔上有一格、策略树里没有」—— 那正是用户这次发现的漏策略。
+LEAVES: List[Dict[str, Any]] = _MORE["leaves"]
+
+#: 背景节点（B-*）。
+BACKGROUNDS: List[Dict[str, Any]] = _MORE["backgrounds"]
+
+#: 信号 / 价位节点（SIG-* / PX-*）。
+SIGNALS: List[Dict[str, Any]] = _MORE["signals"]
+
+#: 参数别名（参数表里的显示名 → 别名）。
+PARAM_ALIAS: Dict[str, str] = _MORE["param_alias"]
+
+#: 关联边：策略别名 → 它依赖的闸门/参数/背景/信号。**单向声明，反向索引自动算**。
+LINKS: Dict[str, Dict[str, List[str]]] = _MORE["links"]
+
 
 DEFECTS: List[Dict[str, Any]] = [
     {"id": "why", "sev": "中", "status": "已修",
@@ -396,8 +583,37 @@ SYNC_ITEMS: List[Dict[str, Any]] = [
      "doc": "触发判据 第二步", "status": "已同步"},
     {"item": "EMA 候选线由近到远 + 最后一根必须是拒绝根", "code": PP + ":2646-2666",
      "doc": "触发判据 第一步", "status": "已同步"},
-    {"item": "闸门 7 道及顺序", "code": PP + ":2901 / :2736 / :2845",
+    {"item": "闸门 25 道（1~7 形态 / 8~20 各执行链自有 / L1~L5 链路闸）",
+     "code": PP + ":2901 / " + ENGULF + ":587 / " + BS + ":345 / " + FBK + ":214 / " + SIG + ":32",
      "doc": "闸门矩阵", "status": "已同步"},
+    # ============ 2026-12-11 扩充后新增的核对条目 ============
+    {"item": "13 个决策点与账户流场塔位逐一对齐（10 格 + 3 条非塔链）",
+     "code": "web/static/account_flow.js CHANNELS",
+     "doc": "策略树图谱 / 塔位↔策略树对照表", "status": "已同步"},
+    {"item": "别名唯一、关联不悬空、反向索引与正向对称",
+     "code": "strategy_doc.build_graph()",
+     "doc": "策略树图谱（点击点亮）", "status": "已同步"},
+    {"item": "反包K：止盈基数是振幅而非 R、实体 90%、单档",
+     "code": ENGULF + ":130 / :133 / :471",
+     "doc": "15m 反包K · 价位结构", "status": "已同步"},
+    {"item": "反包K：G1 拆 4 个原因码、G2 180 点、G4 影线 0.20、G3 ±0.6% fail-closed",
+     "code": ENGULF + ":587 / :606 / :610 / :619",
+     "doc": "15m 反包K · 触发判据", "status": "已同步"},
+    {"item": "1h 策略：声明时刻 = bar_ts+1h−15m（原来的 None 永不相等）",
+     "code": BS + ":443-462",
+     "doc": "1h 跌破/突破 · 时钟洞", "status": "已同步"},
+    {"item": "1h 策略：参照价用突破前一根收盘；retr .50 / tol .20 / wait 3 根1h",
+     "code": BS + ":369 / :66",
+     "doc": "1h 跌破/突破 · 触发判据", "status": "已同步"},
+    {"item": "反包延续：开关单一判据 + 标签向下取整到整点",
+     "code": FBK + ":88 / :214",
+     "doc": "区间反包延续 · 修过的两个静默洞", "status": "已同步"},
+    {"item": "唐奇安 150/75 且 exit_m < entry_n 有守卫",
+     "code": DON + ":87-94",
+     "doc": "1h 唐奇安 · 口径", "status": "已同步"},
+    {"item": "剥头皮是回退分支（不是默认策略），两条信号阈值",
+     "code": ENG + ":5213 / " + SIG + ":32 / :62",
+     "doc": "剥头皮 · 背景", "status": "已同步"},
     {"item": "净 R = (平仓价−入场价)×方向 / 1R", "code": ENG + ":2828",
      "doc": "R 是怎么算的", "status": "已同步"},
     # ★ 不写具体条数：写死数字会和参数表一起漂，写「全部」永远不会过期。
@@ -465,8 +681,94 @@ EXAMPLE: List[Dict[str, Any]] = [
 ]
 
 
+def _node_index() -> Dict[str, Dict[str, Any]]:
+    """全部节点按别名索引。**别名重复必须当场报错**。
+
+    为什么重名要炸而不是覆盖：别名的唯一用途就是当连接键。重复的键会让
+    「点击策略点亮闸门」这条链悄悄连到另一个节点上 —— 页面看起来正常，
+    点下去亮错的那一个。这种错没法靠肉眼发现，只能靠断言。
+    """
+    idx: Dict[str, Dict[str, Any]] = {}
+
+    def _put(alias: str, kind: str, name: str, **extra: Any) -> None:
+        if alias in idx:
+            raise ValueError("别名重复：%r（%s 与 %s）"
+                             % (alias, idx[alias]["kind"], kind))
+        node = {"alias": alias, "kind": kind, "name": name}
+        node.update(extra)
+        idx[alias] = node
+
+    for s in STRATEGIES:
+        _put(s["alias"], "strategy", s["short"], anchor=s["id"],
+             detail=s["name"])
+    for leaf in LEAVES:
+        #: 叶子的别名可能与家族的别名相同（单方向策略的一个格子对一条链）。
+        #: 那种情况下不再新建节点 —— 它们本来就是同一个决策点。
+        if leaf["alias"] in idx:
+            idx[leaf["alias"]].setdefault("leaves", []).append(leaf)
+            continue
+        _put(leaf["alias"], "leaf", leaf["name"], parent=leaf["parent"],
+             tower=leaf.get("tower", ""), anchor=leaf["detail"],
+             mirror=bool(leaf.get("mirror")), live_dir=leaf.get("dir", ""),
+             note=leaf.get("note", ""))
+    for g in GATES:
+        _put(g["alias"], "gate", g["name"], where=g["where"],
+             what=g.get("what", ""), line=g.get("line", ""))
+    for b in BACKGROUNDS:
+        _put(b["alias"], "background", b["name"], desc=b.get("desc", ""))
+    for sg in SIGNALS:
+        _put(sg["alias"], "signal", sg["name"], desc=sg.get("desc", ""))
+    for name, val, where in PARAMS:
+        alias = PARAM_ALIAS.get(name)
+        if not alias:
+            continue
+        _put(alias, "param", name, value=val, where=where)
+    return idx
+
+
+def build_graph() -> Dict[str, Any]:
+    """策略 ↔ 闸门/参数/背景/信号 的关联图（含反向索引）。
+
+    ★ 反向索引是**算出来的**，不是手写的第二份数据。
+      手写两份一定会分叉：改了 `LINKS` 忘了改 `used_by`，页面就只在某个方向
+      点亮 —— 而「点策略亮闸门」和「点闸门亮策略」看起来都像页面 bug，
+      没人会想到是数据不一致。
+    """
+    idx = _node_index()
+    used_by: Dict[str, List[str]] = {k: [] for k in idx}
+    missing: List[str] = []
+    for s_alias, deps in LINKS.items():
+        if s_alias not in idx:
+            missing.append(s_alias)
+            continue
+        for group in ("gates", "params", "backgrounds", "signals"):
+            for dep in deps.get(group, []):
+                if dep not in idx:
+                    missing.append("%s → %s" % (s_alias, dep))
+                    continue
+                if s_alias not in used_by[dep]:
+                    used_by[dep].append(s_alias)
+    if missing:
+        #: 悬空别名 = 页面上点不到任何东西。必须响亮地失败。
+        raise ValueError("关联图里有悬空别名：%r" % (missing,))
+    return {"nodes": idx, "links": LINKS, "used_by": used_by,
+            "leaves": LEAVES,
+            "layers": [("strategy", "策略"), ("gate", "闸门"),
+                       ("param", "参数"), ("background", "背景"),
+                       ("signal", "信号 / 价位")]}
+
+
 def build_context() -> Dict[str, Any]:
     """模板只需要这一个入口 —— 免得模板里散落 data 拼装。"""
+    g = build_graph()
+    #: 前端只吃这一份 JSON（节点/边/反向索引）。
+    #: ★ `ensure_ascii=False`：别名和名字里全中文，转义成 \uXXXX 会让
+    #:   「石头放进 tojson 再看页面源码」这件事彻底没法排查。
+    graph_json = json.dumps({"nodes": g["nodes"], "links": g["links"],
+                             "used_by": g["used_by"]}, ensure_ascii=False)
     return {"strategies": STRATEGIES, "gates": GATES, "params": PARAMS,
             "rdoc": RDOC, "example": EXAMPLE, "defects": DEFECTS,
+            "leaves": LEAVES, "backgrounds": BACKGROUNDS, "signals": SIGNALS,
+            "param_alias": PARAM_ALIAS, "graph": g,
+            "graph_json": graph_json,
             "sync": build_sync()}

@@ -2015,6 +2015,19 @@ class DecisionEngine:
         self.last_error_ts = 0
         self.trend = None            # 趋势策略实例（首次进入趋势分支时才初始化）
         self._last_equity = 0.0      # 最近一次权益，供同步接口兜底（WS 断开时看板仍能显示）
+        #: ★★ T238（2026-12-11 审计 A3）：**「有没有真的取到过权益」的唯一判据**。
+        #:
+        #: 为什么不能像原来那样用 `_last_equity is None` 来判：它上面一行就
+        #: 初始化成 0.0，那个判据恒为假 —— 「从未取到权益就跳过」的分支
+        #: 一次都没执行过（实测确认：guard.update 真的收到了 0.0）。
+        #: 0.0 是「看板兜底显示值」，不是「真实权益」；两者必须分开记，
+        #: 否则一个显示用的默认值会被当成事实喂进回撤计算。
+        self._equity_ever_ok = False
+        #: 「从未取到权益」告警的节流时刻（10 分钟一条；每 3 秒一条等于没告警，
+        #: 只喊一次又活不过日志窗口 —— 两个极端都不可观测）。
+        self._equity_never_warn_ts = 0
+        #: 取不到现价的告警节流时刻（T239）。
+        self._no_price_warn_ts = 0
         self._seed_retry_ts = 0      # 补数重试节流
         self._order_fail_count = 0   # 连续下单失败次数（指数退避用）
         self._order_retry_ts = 0     # 早于此刻不再尝试下单
@@ -4627,6 +4640,37 @@ class DecisionEngine:
                 logger.error("决策步骤异常", exc_info=True)
                 self.db.log_risk("engine_error", str(e)[:300])
 
+    def _warn_no_price_once(self) -> None:
+        """取不到现价时**必须留痕**（T239，2026-12-11 审计 A4）。
+
+        ★ 为什么这算缺陷而不算"少打一行日志"：
+          `_step` 在拿不到 3s 现价时直接 `return`，原实现连一行日志都没有。
+          于是「行情断了，引擎根本没在决策」与「这几天没形态，所以没信号」
+          在日志和看板上**完全同形** —— 而这正是本仓库反复吃亏的那类静默
+          （1h 未对账、区间反包静默两天、挂单源没接线…都是同一个形状）。
+
+        ★ 为什么抽成方法：内联时没有任何测试能证明那段真的跑到了
+          （`_seed_liq_cache_from_equity` 就是这么被发现「改成 if False 测试
+          依然全绿」的）。抽出来之后可以被直接调用、直接断言。
+
+        ★ 节流 60 秒：`_step` 每 3 秒一拍，不节流一天能写出 28800 条，
+          把 risk_events 里真正的故障淹掉（`_stop_fail_once` 的教训：
+          1 小时 1725 条让「最近出过什么事」彻底失效）。
+        """
+        now_s = int(time.time())
+        last = int(getattr(self, "_no_price_warn_ts", 0) or 0)
+        if last and now_s - last < 60:
+            return
+        self._no_price_warn_ts = now_s
+        src = str(getattr(getattr(self, "feed", None), "src", "?") or "?")
+        logger.error("[决策] 取不到 3s 现价（feed.src=%s）：本轮**不做任何决策**，"
+                     "也不会生成信号。注意：这不等于「策略没信号」。", src)
+        try:
+            self.db.log_risk("engine_no_price",
+                             "3s 聚合器无当前桶，feed.src=%s，本轮不决策" % src)
+        except Exception:
+            logger.debug("[决策] 无现价告警落库失败", exc_info=True)
+
     def _watch_executor_halt(self) -> None:
         """执行器熔断的状态跳变 -> 走 Guard 的告警通道。
 
@@ -4801,11 +4845,15 @@ class DecisionEngine:
         #   权益过期 -> 照常出场（卖多少是已知的，不需要权益）
         #   权益过期 -> 拒绝入场（不知道有多少钱，就不能下注）
         eq = None
+        #: ★ T238：本轮权益是否「压根没拿到过」（不是过期，是从没成功过）。
+        #:   它决定要不要把 equity 喂进 guard 的回撤计算。
+        _equity_unknown = False
         try:
             eq = await self.ex.equity()
             equity = float(eq["equity"])
             self._last_equity = equity
             self._equity_stale = False
+            self._equity_ever_ok = True
         except Exception as e:
             equity = getattr(self, "_last_equity", None)
             was_stale = getattr(self, "_equity_stale", False)
@@ -4815,13 +4863,63 @@ class DecisionEngine:
                              "出场照常执行，入场暂停。原因：%s",
                              equity if equity is not None else -1.0, e)
                 self.db.log_risk("equity_stale", str(e)[:300])
-            if equity is None:
-                # 从启动到现在从没成功拿到过权益：没有任何可信的仓位基础
-                logger.error("从未成功获取权益，本轮跳过（%s）", e)
-                return
 
-        price = float(self.feed.agg.current(3000).close) if self.feed.agg.current(3000) else 0.0
+            # ★★ T238（2026-12-11 审计 A3）：这里原来写的是
+            #
+            #       if equity is None:
+            #           logger.error("从未成功获取权益，本轮跳过（%s）", e)
+            #           return
+            #
+            #   **这是一个从未执行过的死分支**：`_last_equity` 在 `__init__` 里
+            #   被初始化成 `0.0`（:2017），所以 `getattr(self, "_last_equity", None)`
+            #   永远拿到 0.0 而不是 None —— 那个 `return` 一次都没生效。
+            #
+            #   真实行为（已实测确认）是：**带着 equity = 0.0 继续跑**。于是
+            #   `guard.update(0.0, ...)` 把 last_equity 写成 0，而峰值从库里
+            #   恢复过（guard.py:220-227），回撤就按 (peak-0)/peak 算成 **100%**：
+            #   看板显示权益归零，risk_events 里每 5 分钟一条假的「回撤 100%」。
+            #   生产已把回撤停机降级为只告警（main.py:529），所以它不会真的
+            #   停机，但它会持续制造假的灾情 —— 这比停机更难排查。
+            #
+            #   现在用独立标志判「从没成功取到过权益」，而且**故意不 return**：
+            #   用户 2026-12-11 的硬要求是「系统决策不能停，该出什么信号出什么
+            #   信号」。信号生成根本不需要权益 —— 所以这里只做两件事：
+            #     ① 把「权益未知」标出来，让下游（_open 的入场闸）拦住下单；
+            #     ② **不许把 0.0 喂进 guard 的回撤计算**（见下面 guard.update 处）。
+            if not getattr(self, "_equity_ever_ok", False):
+                _equity_unknown = True
+                # ★ 节流 10 分钟，而不是「只喊一次」。
+                #   只喊一次的问题是：这条状态会持续几十分钟甚至几小时，
+                #   而人是在几小时后才回头看日志的 —— 那时候唯一那条告警
+                #   早就滚出窗口了，于是"系统一直在算但一直没权益"这件事
+                #   又变成不可见的。持续但克制，才是可观测。
+                #   ★ 用墙钟而不是 `now_ms`：`now_ms` 在这一段**之后**才算出来
+                #     （:4826），在这里引用就是 UnboundLocalError —— 而这行
+                #     恰好在 except 里，会让"权益查询失败"变成"引擎抛异常"。
+                _now_s = int(time.time() * 1000)
+                if _now_s - int(getattr(self, "_equity_never_warn_ts", 0) or 0) >= 600000:
+                    self._equity_never_warn_ts = _now_s
+                    logger.error(
+                        "从未成功获取权益（%s）。**信号照常生成、决策照常落库**，"
+                        "但入场会被拦、且本轮不参与任何权益类风控计算 —— 绝不拿 0 "
+                        "当权益去算回撤（那会得出回撤 100%% 的假灾情）。", e)
+                    try:
+                        self.db.log_risk(
+                            "equity_never_available",
+                            "从未成功获取权益，信号照常生成但入场暂停：%s" % str(e)[:200])
+                    except Exception:
+                        pass
+
+        _cur3 = self.feed.agg.current(3000)
+        price = float(_cur3.close) if _cur3 else 0.0
         if not price:
+            # ★★ T239（2026-12-11 审计 A4）：这里原来是一句光秃秃的 `return`，
+            #   **一行日志都没有**。后果不是"少了一根"，而是事后完全无法区分
+            #   「这几天没形态」和「引擎根本没在决策」—— 两者在看板上同形。
+            #   本仓库反复写的那句话：沉默的失效比报错危险得多。
+            #   节流 60 秒：本函数每 3 秒一拍，不节流会把日志和 risk_events
+            #   一起刷爆，反而淹掉真正的故障（`_stop_fail_once` 踩过这个坑）。
+            self._warn_no_price_once()
             return
         now_ms = int(time.time() * 1000)
         roll_day(self.risk, now_ms)
@@ -4839,11 +4937,15 @@ class DecisionEngine:
         #   改成 `if False:` 测试依然全绿）。抽出来之后可以被直接断言。
         self._seed_liq_cache_from_equity(eq, now_ms)
 
-        if self.guard is not None:
+        if self.guard is not None and not _equity_unknown:
             # 心跳由 update() 自己维护。
             # 原来这里先手工盖一次心跳、再 update(..., now_ms)，
             # 判定用的是同一个 now_ms，第 3 条闸（引擎卡住）恒不成立——
             # 一条结构上永远不会触发的刹车。tests/test_guard_stall_is_real.py 钉住。
+            # ★★ T238（A3）：`not _equity_unknown` 是必须的。
+            #   从没取到过权益时 `equity` 是 0.0，喂进去会让 guard 把
+            #   last_equity 记成 0、回撤算成 100%（假灾情）。精神上这是
+            #   「拿不承载该信息的数去判事」——本项目最贵的那类错误。
             self.guard.update(equity, self.feed.src, now_ms)
 
         if eq is not None:
@@ -6466,14 +6568,32 @@ class DecisionEngine:
         cur = cur5 or cur15
         if not cur or cur == self._pending_harvest_ts:
             return
-        self._pending_harvest_ts = cur
+
+        # ★★ T236（2026-12-11 审计 A1）：游标必须在**采集成功之后**才推进。
+        #
+        #   原来这一行 `self._pending_harvest_ts = cur` 就在上面 return 的下一句，
+        #   也就是**先记账、后干活**。计划源只要抛一次异常（读库抖动、参数解析
+        #   失败、SQLite busy…），这个 5m 窗口的 `cur` 就已经等于游标了 —— 后面
+        #   每一个 tick 都在上面那行 return 掉，**这一根的信号永久丢失**：
+        #   不重试、没有终态、账户流场里连一行都看不到，事后和「没形态」同形。
+        #
+        #   现在改成真正的事后记账：只有计划源真的返回了才推进游标。
+        #   失败时保持旧值，下一个 tick 自然重试（计划源是幂等的，
+        #   `plan_key` 保证重复采集不会插出两条）。
+        #
+        #   ★ 用户 2026-12-11 的硬要求：「系统决策不能停，该出什么信号出什么
+        #     挂单照常，不能挂要在账户流场的执行链路出原因即可」。
+        #     信号采集这一层不许因为任何与形态无关的原因静默丢根。
 
         # ★ 参数**只生成一次**，计划发现和建预期共用同一份。
         #   分两次调 `_pending_params()` 就等于两个来源：一旦其中一次拿到
         #   None（`_sizing_params()` 失败时的兜底），计划按 A 组参数算、
         #   预期按 B 组参数落库，止损/超时/衰减会各说各话。
-        params = self._pending_params()
+        #   ★ 2026-12-11（A2）：`_pending_params()` 从 try **之外**挪进来了 ——
+        #     它在外面时，一次参数解析异常会一路冒到 `_step_pending`，
+        #     把整根 5m 的状态机（含已有持仓的成交/出场判定）一起带走。
         try:
+            params = self._pending_params()
             # ★ 用 getattr 兜底：这个属性只有 `__init__` 才写，而它只决定
             #   「要不要多传一个 cur15」。任何伪造引擎状态（测试、离线回放、
             #   局部构造）都不该因为缺这个属性把整条采集链路打断 —— 上一版
@@ -6484,12 +6604,29 @@ class DecisionEngine:
             else:
                 plans, stats = self.pending_source(params)
         except Exception as e:
-            logger.error("[挂单] 计划源出错，本根不采集：%s", e, exc_info=True)
+            # ★ T236：**不推进游标** —— 下一个 tick 会重试同一个 5m 窗口。
+            #   日志里必须写明这一点，否则运维会以为这一根已经放弃了。
+            logger.error("[挂单] 计划源出错，本根不采集（游标未推进，下一 tick 重试）：%s",
+                         e, exc_info=True)
             try:
                 self.db.log_risk("pending_source_error", str(e)[:200])
             except Exception:
                 pass
             return
+
+        #: ★★ T236（A1）：**采集成功才记账**。
+        #:   失败时保持旧值，下一个 tick 用同一个 `cur` 再试一次。
+        #:   这是本次审计里唯一能让「信号永久丢失」的那条路径。
+        #:
+        #:   ★ 重试是**有界**的，这是刻意的：`_step_pending` 的 5m 游标
+        #:     在 `_pending_harvest` **返回之后**才推进（T237），而本函数
+        #:     捕获异常后会正常返回 —— 所以一个 5m 窗口最多重试一次（约 3 秒后），
+        #:     而不是「一直重试到成功」。选有界而不是无限，是因为无限重试
+        #:     在计划源持续坏掉时会变成每 3 秒一条 ERROR + 一条 risk 事件，
+        #:     一天 28800 条，把 risk_events 里真正的故障彻底淹掉 ——
+        #:     本仓库已经吃过一次这个亏（`_stop_fail_once`：1 小时 1725 条）。
+        #:     一次重试已经能覆盖 SQLite busy / 网络抖动这类瞬时故障。
+        self._pending_harvest_ts = cur
 
         from . import pending_plan as _P
         from . import pending_thesis_store as _PTS
@@ -8222,7 +8359,20 @@ class DecisionEngine:
         ts = int(getattr(raw5[-1], "open_time", 0) or 0)
         if ts <= self._pending_5m_ts:
             return                      # 还没有新的 5m 收盘
-        self._pending_5m_ts = ts
+        # ★★ T237（2026-12-11 审计 A2）：游标**不在这里**推进。
+        #
+        #   原来这一行就在上面，紧接着才去 `_pending_harvest`。而 `_pending_harvest`
+        #   里的 `_pending_params()` 当时在 try 之外，一旦它抛异常，异常会一路
+        #   冒到 `_on_bar` 的 except（只留一条 engine_error）—— 而 `_pending_5m_ts`
+        #   **已经推进了**，于是这一整根 5m 的 `_step_pending` 以后都不会再跑：
+        #   不只是「这根没出信号」，而是**已有持仓的成交判定、出场判定、
+        #   抬价重挂全部跳过一根**。持仓的止损/止盈判断被跳过，是这个系统里
+        #   最不能接受的一种「静默」。
+        #
+        #   现在改成真正的事后记账：等 `_pending_harvest` 真的返回了才推进。
+        #   中途任何一步抛异常 → 游标保持旧值 → 下一个 tick 重跑这一根。
+        #   重跑是安全的：`_apply_pending_action` 靠 `put_action` 幂等
+        #   （已有 `if not fresh: return False`），成交/出场动作不会执行两次。
 
         # ★★ 接管来的仓：挂单链**不挂新单**，但**要正确管它的出场**
         #    （2026-11-24 生产事故 + 用户 2026-11-24 明确要求）。
@@ -8302,6 +8452,10 @@ class DecisionEngine:
         #   采集出来的新计划应该在**同一根 K** 被推进一步，
         #   而它们恰恰就是刚生效的那一根。
         self._pending_harvest(b15, b5)
+
+        #: ★★ T237（A2）：采集真的跑完了，这一根 5m 才算「已处理」。
+        #:   放在 `_pending_harvest` 之后而不是之前 —— 见上面的长注释。
+        self._pending_5m_ts = ts
 
         # ★ 链路自检单：只有请求文件存在时才触发一次（见 trading/selfcheck.py）。
         #   必须放在这里而不是启动时：它要「当前这根 15m」的游标和现价，

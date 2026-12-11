@@ -73,3 +73,5 @@ deploy/Caddyfile.20*
 # 用来在断网时也能查（T195/T192 都被断网卡过）。它是**可重建**的，
 # 不进仓库；只有拉取工具与清单格式进仓库。
 data/prod_mirror/
+# commit-message scratch (accidentally committed twice on 2026-12-11)
+_cmsg_*.txt

@@ -297,6 +297,21 @@ DEFECTS: List[Dict[str, Any]] = [
      "fix": "把两段 docstring 改成与实现一致的表述，并在末尾注明"
             "「本 docstring 只描述结构，判据以函数体为准」。"
             "长期办法是让判据常量只有一处来源，文档从常量生成。"},
+    {"id": "param_alias", "sev": "中",
+     "title": "三引线把 wick_tolerance_bars 同时当成「inside bar 容忍根数」和「扫新低的回看根数」",
+     "where": PP + ":2257 / :2305 / :2339",
+     "what": "<code>tol_bars = wick_tolerance_bars</code>（生产值 2）在两处被复用："
+             "① <code>for k in range(0, tol_bars + 1)</code> —— A 与 B 之间允许夹几根 "
+             "inside bar；② <code>series[max(0, j - tol_bars):j]</code> —— 判断 "
+             "「A 是不是扫出来的新低」时往前比较几根。",
+     "impact": "两个语义毫不相干的量共用同一个参数。谁把 <code>wick_tolerance_bars</code> "
+               "从 2 调到 3（很自然的调参动作），<b>扫新低的窗口会同时从 2 根变成 3 根</b>，"
+               "「假突破」的定义被静默改写，而且<b>不会报错、日志里也看不出来</b> —— "
+               "只是形态数量变了。这正是本仓库反复出问题的那一类「一个参数两个含义」。",
+     "fix": "拆成两个参数：<code>wick_tolerance_bars</code>（inside bar 容忍）与"
+            " <code>sweep_lookback_bars</code>（扫新低回看，当前等价于 2）。"
+            "拆的时候必须<b>保持默认值不变</b>，否则同一次改动里既改结构又改行为，"
+            "测不出是哪一个变了。"},
     {"id": "minmax", "sev": "低",
      "title": "三引线/倒V 定价里的 min()/max() 是死分支",
      "where": PP + ":2420 / :2423 / :2523 / :2531",

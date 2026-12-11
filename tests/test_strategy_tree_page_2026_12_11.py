@@ -163,6 +163,7 @@ def test_known_defects_are_listed():
     assert "why" in ids          # why 被覆盖 → 报最远候选的原因
     assert "docstring" in ids    # docstring 与实现矛盾（本页出错之源）
     assert "minmax" in ids       # 三引线定价 min() 死分支
+    assert "param_alias" in ids  # wick_tolerance_bars 一参两义
     for d in S.DEFECTS:
         for k in ("title", "where", "what", "impact", "fix"):
             assert d.get(k), (d["id"], k)

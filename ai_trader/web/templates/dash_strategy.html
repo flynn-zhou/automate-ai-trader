@@ -59,6 +59,7 @@
     <a href="#{{ s.id }}">{{ s.short }}</a>
     {% endfor %}
     <div class="grp">计价</div>
+    <a href="#defects">已知代码缺陷</a>
     <a href="#r">R 是怎么算的</a>
     <a href="#example">真实算例</a>
     <a href="#params">参数表</a>
@@ -122,6 +123,20 @@
       </tbody>
     </table>
     <div class="warnbox">⚠ {{ s.caveat|safe }}</div>
+    {% endfor %}
+
+    <h3 id="defects">已知代码缺陷（读代码发现，均未修）</h3>
+    <p class="lede">这一节是<b>读实现</b>读出来的，不是从 docstring 抄的。
+      前两条正是本页第一版写错的原因 —— 照 docstring 抄就会写出与代码相反的描述。</p>
+    {% for d in defects %}
+    <div class="st-card">
+      <div><b>{{ d.title }}</b>
+        <span class="badge2">严重度 {{ d.sev }}</span>
+        <span class="src">{{ d.where }}</span></div>
+      <h4>是什么</h4>{{ d.what|safe }}
+      <h4>为什么算缺陷</h4>{{ d.impact|safe }}
+      <h4>建议修法</h4>{{ d.fix|safe }}
+    </div>
     {% endfor %}
 
     <h3 id="r">R 是怎么算的</h3>

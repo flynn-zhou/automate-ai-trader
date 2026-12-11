@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """「策略树」页面的内容源：把三条 pending 策略的逻辑从真实代码抽出来。
 
+★ 2026-12-11 修订：第一版是照 docstring 写的，错了三处 ——
+  docstring 会过期，而实现不会。本版每一句都对着函数体逐行核过，
+  并在下方 DEFECTS 里把「文档与代码矛盾」这件事本身记成缺陷。
+
 为什么内容放 Python 而不是直接写模板
 ------------------------------------
 1. 每一条都要能追溯到 文件:行号。写成数据结构后，改动代码的人被迫
    同时改这里，比写在 HTML 里靠人记得更不容易漂。
 2. 后续要接 archify 可探索图谱（点击节点 → 高亮整条路径）。那个图谱的
    节点定义就是这里的 id，两边必须同一份来源，否则图和数据一定会分叉。
-
-★ 本文件里没有一处是凭印象写的：所有判据、参数值、公式都标注了出处。
-  参数值取自 PendingParams 的生产实际值（杠杆相关项除外，见下文）。
 """
 
 from __future__ import annotations
@@ -32,7 +33,15 @@ PARAMS: List[Dict[str, Any]] = [
     ("结构位枢轴 structure_pivot", "3", PP + ":3290"),
     ("止损振幅口径 stop_frac", "1h 振幅 × 0.25", PP + ":751"),
     ("止损振幅下限 stop_floor_mult", "入场 5m 振幅 × 1.0", PP + ":753"),
-    ("下单容忍 entry_tolerance_pts", "10 点", PP + ":1962"),
+    ("影线门槛 min_wick_ratio", "0.10（对 A、B 两根都生效）", PP + ":2299 / :2324"),
+    ("倒V 影线门槛 v_min_wick_pct", "0.50", PP + ":2510"),
+    ("倒V 回看 v_lookback", "3 根", PP + ":2513"),
+    ("拒绝根影线门槛 wick_min_pct", "0.35", PP + ":2593"),
+    ("拒绝次数 reject_min_bars", "2 次", PP + ":2649"),
+    ("拒绝窗口 reject_window", "10 根", PP + ":2631"),
+    ("结构回看 struct_lookback", "0（= 拒绝根本身，非 10 根）", PP + ":2690"),
+    ("口袋容差 wick_proximity_pts", "20 点（下界严格、上界含）", PP + ":2382"),
+    ("下单容忍 entry_tolerance_pts", "10 点", PP + ":2418"),
     ("挂单存活 horizon_min", "90 分钟", PP + ":1962"),
     ("吃单费 fee_taker", "0.05%", PP + ":1962"),
     ("挂单费 fee_maker", "0.02%", PP + ":1962"),
@@ -63,7 +72,7 @@ GATES: List[Dict[str, Any]] = [
     {"key": "7", "name": "出口校验 _build", "where": PP + ":3180",
      "what": "no_bar / no_amp / no_h1_amp / already_triggered —— 禁止静默过滤，"
              "每一种跳过都要进 stats。",
-     "line": "倒V 的机会已过去时必须记 already_triggered，而不是挂成市价追单"},
+     "line": "倒V 的 already_triggered 已在新时钟下结构上不可能出现（见该策略）"},
 ]
 
 STRATEGIES: List[Dict[str, Any]] = [
@@ -73,34 +82,56 @@ STRATEGIES: List[Dict[str, Any]] = [
         "name": "下跌三引线假突破限价单",
         "dir_text": "做多（基准）／ 做空（镜像）",
         "order_type": "LIMIT",
-        "clock": "5m 判定 → 15m 推进",
+        "clock": "5m 判定，5m 声明（on_entry 追价）",
         "family": "reversal（反转族：失效只看止损价）",
         "src": PP + ":2215 detect_wicks_false_break",
         "one_line": "前低被跌破后又被拉回，说明那是流动性陷阱 —— 在陷阱底部挂限价接回来。",
         "sections": [
             ("背景", "下跌行情里，价格砸出一个低点（参考引线 A）后没有继续跌，"
-                     "而是横了几根 inside bar，再出现一根下影（确认引线 B）把极值拉回 A 附近。"
+                     "而是横了几根 inside bar，再出现一根下影（确认引线 B）把极值守住 A 附近。"
                      "这说明 A 那个低点是<b>假突破</b> —— 卖压被吸走了。<br>"
                      "镜像版是上涨行情里的同一形态：上方的假突破被拉回，改为摸顶做空。"),
-            ("触发判据（三段式）",
-             "<ol><li><b>参考引线 A</b>：这一段的最低点，且有下影。</li>"
-             "<li><b>容忍区</b>：A 之后 0~<code>wick_tolerance_bars</code>(=2) 根 "
-             "<b>inside bar</b>（区间完全落在 A 之内）。</li>"
-             "<li><b>确认引线 B</b>：有下影，且极值回到 A 附近（"
-             "<code>wick_proximity_pts</code>=20 点内）→ 在 <b>B 的收盘</b>出计划。</li></ol>"
-             "<p class='note'>★ 这里<b>不</b>用「影线／整根振幅 ≥ 0.35」那种百分比判据。"
-             "那个比值随振幅缩小而失真：2026-11-20 实测 09:50 长下影占比 0.335、"
-             "10:05 下影 0.199、中间 inside bar 只有 0.24~0.25 —— 三根<b>全部</b>"
-             "被判 <code>wick_too_short</code>，形态被自己的量具排除，这是"
-             "生产 107 天 0 单的直接原因之一。而 <b>inside bar 天生影线短</b>，"
-             "要求每根都长影等于要求形态里不许出现 inside bar —— 与定义矛盾。"
-             "现在换成纯位置关系，没有可调百分比。</p>"),
+            ("触发判据（五道，缺一不可）",
+             "<ol>"
+             "<li><b>确认引线 B</b>（当前根）：振幅 &gt; 0；同侧影线 &gt; 0，"
+             "且影线占振幅 <b>≥ <code>min_wick_ratio</code> = 0.10</b>"
+             "（<code>" + PP + ":2299</code>）。</li>"
+             "<li><b>参考引线 A</b>：振幅 &gt; 0；同侧影线 &gt; 0，且同样 "
+             "<b>≥ 0.10</b>（<code>:2324</code>）。"
+             "<span class='note'>★ 这一条是 2026-12-04 加的。它存在的原因："
+             "2026-12-04 17:40 那张 50831.70 的计划，参照根下影只占振幅 4.7%"
+             "（5.00/106.90），肉眼根本不是引线，却照样成了「三引线」。"
+             "0.10 不是手感值 —— 上界 0.199（11-20 那根真确认根的占比，门槛必须"
+             "严格低于它）与下界 0.047（这张反例）取对数中点 = 0.0967。"
+             "实测 7943 对里保留 5017 对（63.2%）。</span></li>"
+             "<li><b>中间容忍区</b>：A 与 B 之间 0~<code>wick_tolerance_bars</code>(=2) 根，"
+             "<b>每一根都必须是 A 的 inside bar</b>（<code>m.h ≤ A.h</code> 且 "
+             "<code>m.l ≥ A.l</code>）。中间根<b>不看影线</b> —— inside bar 天生影线短。</li>"
+             "<li><b>A 必须是扫出来的新低</b>：<code>A.low &lt; 前 2 根 low 的最小值</code>"
+             "（<code>:2346</code> <code>ref_not_a_sweep</code>；做空镜像为新高）。"
+             "<span class='note'>★ 没有这条时，两根连续的平淡 K（低点相同、都有一点点下影）"
+             "会互相配成三引线 —— 实测<b> 40 根横盘 K 出 36 条</b>，而且会自我复制成连续挂单。</span></li>"
+             "<li><b>A 是中间段最低，且 B 守住 A 的口袋</b>："
+             "<code>A.low &lt; B.low ≤ A.low + wick_proximity_pts(20)</code>"
+             "（<code>:2384</code>）。"
+             "<span class='note'>★ <b>左边是严格大于，这是重点</b>：B 一旦再破 A 的新低，"
+             "A 就不是这段的极值了，参考根该换人。写成对称的「B 在 A 附近 20 点内」"
+             "会放过破新低的确认根。右边 20 点是<b>未验证初值</b>，标定依据是 "
+             "11-20 实测 16.6（该出的那根）与 147 / 405（不该出的那两根）之间的空档。</span></li>"
+             "</ol>"),
             ("价位结构",
              "<p>挂 <b>BUY LIMIT</b> @ <code>min(A.low, B.low) + entry_tolerance_pts</code>"
-             "（+10 点）。追价规则（T189）：挂单未成交时每根 5m 上抬 <b>+10 点</b>、"
-             "封顶 <b>+70 点</b>；基准价取真正挂出去那一价。</p>"
-             "<p class='note'>★ 定价<b>不</b>含 inside bar：它们的低点必然高于 A 的低点"
-             "（inside bar 的定义），包含进来不改变 min，只会让证据变乱。</p>"),
+             "（+10 点，<code>:2419-2421</code>）。</p>"
+             "<p class='note'>★ 由第 ⑤ 道保证 <code>B.low &gt; A.low</code>，"
+             "所以这个 <code>min()</code> <b>恒等于 A.low</b> —— 公式是历史写法，"
+             "实际只有 A 的极值起作用。不是 bug，但读代码时容易以为它在两根之间挑。</p>"
+             "<p>追价规则（T189，仅 5m 路径）：挂单未成交时每 <b>1 根 5m 上抬 10 点</b>、"
+             "<b>封顶 70 点</b>（<code>WICK_CHASE_STEP_PTS / MAX_PTS</code>，"
+             "<code>:2208-2212</code>）；基准价取真正挂出去那一价。</p>"
+             "<p class='note'>★ 关键线（<code>level_key</code>）<b>只进证据，不做前置条件</b>"
+             "（<code>:2427-2435</code>）。老实现把它当硬条件，于是 09:50 那根"
+             "（收在线下方 61474.1 &lt; 61512.5）直接被判 <code>no_false_break</code> —— "
+             "形态被一条用户从没要求过的线杀掉。</p>"),
         ],
         "gates": {"间距闸": "[1.00%, 1.60%)", "窗口闸": "关", "整点闸": "关（已停用）",
                   "趋势背景闸": "开"},
@@ -119,29 +150,52 @@ STRATEGIES: List[Dict[str, Any]] = [
         "name": "下跌逆向倒V反包突破限价单",
         "dir_text": "做多（基准）／ 做空（镜像）",
         "order_type": "STOP",
-        "clock": "5m 判定 → 映射到下一根 15m 推进",
+        "clock": "5m 判定，**信号那根 5m 自己的收盘**声明（双节奏）",
         "family": "reversal（反转族：失效只看止损价）",
         "src": PP + ":2486 detect_inverse_v",
-        "one_line": "5m 内部冲高被打回（长上影、收在低处），下一根再冲并且收盘反包它 —— 追这个反包。",
+        "one_line": "5m 内部冲高被打回（长上影、收在低处），下一根再冲并且收盘回到它开盘之上 —— 追这个反包。",
         "sections": [
             ("背景", "倒 V 根 = 冲高后立刻被打回，留长上影、收在低位 —— 上面有卖压。"
-                     "但如果下一根不但再冲、而且<b>收盘价反包</b>了倒 V 根，说明那点卖压"
+                     "但如果下一根不但再冲、而且<b>收盘回到倒V根开盘价之上</b>，说明那点卖压"
                      "被吃掉了，价格要往上走。用户原话：「倒V是发生在 5m K 线内部」。"),
-            ("触发判据",
-             "<p>① 倒 V 根：冲高立刻被打回（长上影、收在低处）。<br>"
-             "② 下一根再冲，且<b>收盘反包</b>倒 V 根 → 出计划。</p>"
-             "<p class='note'>★ 在 <b>5m</b> 序列上判，但 <code>Plan.bar_index / bar_ts</code> "
-             "记的是<b>15m</b>：状态机统一在 15m 收盘推进（失效判据定义在 15m 收盘），"
-             "所以把 5m 信号映射到「信号确认之后的第一根 15m」。"
-             "这样不会在 15m 内偷用未收盘信息。这个时钟现在显式记在 "
-             "<code>Plan.bar_space</code> 里，以前是隐含的、会静默取错序列。</p>"),
+            ("触发判据（四道）",
+             "<ol>"
+             "<li><b>倒V根 v</b>（当前根的前一根）：同侧影线占振幅 "
+             "<b>≥ <code>v_min_wick_pct</code> = 0.50</b>"
+             "（<code>:2510</code> <code>v_wick_too_short</code>）。</li>"
+             "<li><b>v 必须是最近 <code>v_lookback</code>(=3) 根里的极值</b>"
+             "（<code>:2517</code> <code>v_not_the_top</code>）—— 是「顶」而不是普通波动。</li>"
+             "<li><b>当前根必须与基准方向同向</b>：做多要阳线 "
+             "<code>c &gt; o</code>（<code>:2519</code> <code>bar_not_up</code>）。</li>"
+             "<li><b>收盘要回到 v 的开盘价之上</b>：<code>c ≥ v.o</code>"
+             "（<code>:2521</code> <code>not_engulfing</code>）。"
+             "<span class='note'>★ 注意是 <code>v.o</code>（倒V根的<b>开盘价</b>），不是 "
+             "<code>v.h</code>。所以严格讲这不叫「反包整根」，是「收回到倒V根开盘之上」。"
+             "把它写成「反包」会让人以为要吃掉整根 K 的区间。</span></li>"
+             "</ol>"),
+            ("时钟：5m 声明，不是等到下一根 15m",
+             "<p><b>声明时刻 = 信号那根 5m 自己的收盘</b>"
+             "（<code>:2536-2558</code>，<code>decision_ts = cur.ts + 5m</code>，"
+             "<code>claim_ts = cur.ts</code>，<code>claim_on_entry=True</code>）。"
+             "<code>thesis.run(entry_bars=..., claim_on_entry=True)</code> 会在这一桶的"
+             "每根 5m 上问一次 claim，命中就在<b>那根 5m 的收盘</b>挂单。</p>"
+             "<p class='note'>★ 旧实现把声明推到「信号确认之后的第一根 15m」，"
+             "等于硬等 10~25 分钟。真实数据上 <b>343/1053</b> 条倒V 就这样被判成 "
+             "<code>already_triggered</code>（等到那根 15m 收盘，价格早已涨过触发价，"
+             "再挂 BUY STOP 就是市价追单）。<b>已修。</b></p>"
+             "<p class='note'>★ 修完之后 <code>already_triggered</code> "
+             "<b>结构上不可能</b>出现：触发价 = <code>max(倒V高, 当前高) + 1 tick</code> "
+             "&gt; 当前高 ≥ 当前收盘，也就是挂单价必然高于决策时刻的现价。</p>"
+             "<p class='note'>★ <code>Plan.bar_index / bar_ts</code> 仍记 <b>15m</b>"
+             "（<code>i15</code> 由 bisect 定位，<code>bar_space=&quot;15m&quot;</code>）："
+             "状态机统一在 15m 收盘推进，失效判据也定义在 15m 收盘。"
+             "所以是「5m 决策/声明 + 15m 状态推进」的双节奏，不是纯 5m。</p>"),
             ("价位结构",
              "<p>在 <code>max(倒V高, 当前高)</code> 上方 <b>1 个 tick</b> 挂 "
-             "<b>BUY STOP</b>。</p>"
-             "<p class='note'>★ <code>ref_price</code> 必须传信号那根 <b>5m 的收盘</b>："
-             "用 15m 收盘会系统性偏高（晚 10 分钟），把还成立的机会判成 "
-             "<code>already_triggered</code>。反过来，如果等到 15m 收盘时价格早已"
-             "涨过触发价，正确行为是<b>跳过并记账</b>，而不是挂成立刻成交的市价追单。</p>"),
+             "<b>BUY STOP</b>（<code>:2523 / :2534</code>）。"
+             "镜像版对称：<code>min(倒V低, 当前低)</code> 下方 1 tick 挂 SELL STOP。</p>"
+             "<p><code>ref_price</code> 传的是信号那根 <b>5m 的收盘</b>"
+             "（<code>:2557</code>），不是 15m 收盘 —— 用 15m 会系统性偏高 10 分钟。</p>"),
         ],
         "gates": {"间距闸": "无", "窗口闸": "开", "整点闸": "关（已停用）",
                   "趋势背景闸": "开"},
@@ -162,22 +216,47 @@ STRATEGIES: List[Dict[str, Any]] = [
         "clock": "15m",
         "family": "trend（趋势族：ema 打脸即失效）",
         "src": PP + ":2601 detect_ema_reject",
-        "one_line": "反弹被均线反复压回，跌破前一个结构低点才进场 —— 扳机是结构低点 a，不是均线。",
+        "one_line": "反弹被均线反复压回，跌破拒绝根自己的低点才进场 —— 扳机是那个低点，不是均线。",
         "sections": [
             ("背景", "用户口述的完整叙事：<i>「价格失效地站上 ema20 → 几根上引线（反弹被压）"
                      "→ 跌破 ema20 往下砸 → 砸出低点 a → 反弹 → 这次可能只碰一下 ema20 "
                      "或压根没碰到就被拒 → <b>价格再次突破 a 才进场</b>。」</i>"),
-            ("触发判据",
-             "<p>① 被拒绝的线可以是 <code>ema20@15m</code> / <code>ema50@15m</code> / "
-             "<code>ema144@15m</code> 任一条（<code>REJECT_LINE_KEYS</code>），"
-             "在 <code>reject_window</code>=10 根内至少被拒 "
-             "<code>reject_min_bars</code>=2 次；<b>不要求</b>「先被 ema20 拒过」的先后。<br>"
-             "② 扳机 = 「最后一根拒绝 K 之前」的结构位低点 <code>a</code>"
-             "（往前找 <code>struct_lookback</code> 根）。</p>"
-             "<p class='note'>★ <b>扳机是 a，不是 ema20。</b> ema20 只负责证明「这是下跌中继里的反弹」。"
-             "把扳机写成 ema20 就会在价格还没跌破结构时就进场。</p>"),
+            ("触发判据：先找拒绝线，再定扳机",
+             "<p><b>第一步 · 选拒绝线</b>。候选线按<b>由近到远</b>逐条试："
+             "<code>ema20@15m → ema50@15m → ema144@15m</code>"
+             "（<code>params.REJECT_LINE_KEYS</code>，<code>:2646</code>），"
+             "取<b>第一条</b>同时满足下面两条的线：</p>"
+             "<ul>"
+             "<li>窗口内（<code>reject_window</code>=10 根）至少有 "
+             "<code>reject_min_bars</code>(=2) 次拒绝。一次「拒绝」的判据是："
+             "该根同侧影线 <b>≥ <code>wick_min_pct</code> = 0.35</b>，"
+             "<b>并且</b> 刺穿该线之后收盘回到线的另一侧"
+             "（<code>_pierced_and_closed</code>，<code>:2593 / :2161</code>）。</li>"
+             "<li><b>该线最后一次拒绝必须就是当前这根</b>（<code>:2653</code> "
+             "<code>last_bar_not_a_rejection</code>）。</li>"
+             "</ul>"
+             "<p class='note'>★ <b>不合并计数</b>：ema20 的 1 次 + ema50 的 1 次 "
+             "≠ 2 次。用户要的是「在<b>同一条</b>线上被多次拒绝」（<code>:2627-2629</code>）。"
+             "合并会把两条线各自只有 1 次的弱信号也算成立。</p>"
+             "<p><b>第二步 · 定扳机 a</b>。"
+             "<code>struct_lookback = 0</code>（生产现值）→ "
+             "<b>a = 最后一根拒绝 K 自己的低点</b>"
+             "（<code>:2690-2704</code>，<code>start=i, window=[bar]</code>）。</p>"
+             "<p class='note'>★★ 「往前找 10 根的最低点」是 <b>2026-11-17 改掉的老口径</b>，"
+             "参数 <code>struct_lookback</code> 还在，设成 10 就能回退。"
+             "改的理由是实测：全序列 488 个候选，往后走 200 根看先发生哪个 ——</p>"
+             "<pre>lookback   成交   先死   同根   成交率&#10;"
+             "  10       200    280     8    41.7%   &lt;- 改前&#10;"
+             "   1       282    153    53    64.8%&#10;"
+             " self     300    134    54    69.1%   &lt;- 现在</pre>"
+             "<p class='note'>把触发定在 10 根之外，本身扔掉了约 27 个百分点的进场机会。"
+             "先死的那些一分钱没亏，但也没进市场 —— 账面看起来像「没机会」。"
+             "代价必须记账：同根歧义 8 → 54 条（那根 15m 里既触及挂单价又收盘穿过均线，"
+             "5m 的 OHLC 没有 bar 内顺序，判不了先后），由 thesis 打 "
+             "<code>ambiguous_same_bar</code> 单列，不静默按「先成交」算。</p>"),
             ("价位结构",
-             "<p>在 <code>a</code> 下方 <b>1 个 tick</b> 挂 <b>SELL STOP</b>。</p>"),
+             "<p>在 <code>a</code> 下方 <b>1 个 tick</b> 挂 <b>SELL STOP</b>"
+             "（<code>:2706-2707</code>）。镜像版在 <code>a</code> 上方 1 tick 挂 BUY STOP。</p>"),
         ],
         "gates": {"间距闸": "(>1.00%, 无上界)", "窗口闸": "关", "整点闸": "关（已停用）",
                   "趋势背景闸": "开"},
@@ -190,6 +269,46 @@ STRATEGIES: List[Dict[str, Any]] = [
                   "做空侧天然占优；做多镜像 22 单全负是因为样本里没有上涨段，"
                   "价位结构已核对自洽（stop &lt; order &lt; target），不是倒挂 bug。",
     },
+]
+
+DEFECTS: List[Dict[str, Any]] = [
+    {"id": "why", "sev": "中",
+     "title": "三引线的失败原因记错候选（已知未修）",
+     "where": PP + ":2394-2406",
+     "what": "找不到 A 时，<code>why</code> 在 for 循环里每轮被覆盖，"
+             "所以返回的是<b>最远那个候选</b>（k 最大）的拒绝原因，不是最近的。",
+     "impact": "实盘例：2026-12-04 17:40 的三引线，k=0 的 A 是「影线只有 4.7%」"
+               "（<code>ref_wick_too_short</code>），k=2 的 A 是「中间根不在 A 之内」"
+               "（<code>not_inside_bar</code>）—— 最终报出来的是后者。"
+               "于是一个<b>影线问题在日志里看起来像 inside bar 问题</b>，"
+               "排查方向直接错。",
+     "fix": "保留<b>最近</b>候选的原因（k 越小越相关），其余候选记进 evidence。"
+            "代码注释说先不改是因为 <code>why</code> 被多处测试当断言，"
+            "改优先级会牵动那些断言的语义，属于单独一批改动。"},
+    {"id": "docstring", "sev": "高",
+     "title": "两个探测器的 docstring 与实现矛盾（本页第一版因此出错）",
+     "where": PP + ":2238-2246 ／ :2488-2498",
+     "what": "三引线 docstring 写「换成纯位置关系，<b>没有可调百分比</b>」，"
+             "但实现里有 <code>min_wick_ratio=0.10</code> 且对 A、B 两根都生效；"
+             "倒V docstring 写「把 5m 信号映射到信号确认之后的<b>第一根 15m</b>」，"
+             "但实现已改成 5m 双节奏、且那个行为正是被修掉的 bug。",
+     "impact": "这是本页第一版三处错误里的两处 —— 照 docstring 抄就会写出与代码相反的描述。"
+               "<b>docstring 过期比没有 docstring 更危险</b>：它读起来完全可信。",
+     "fix": "把两段 docstring 改成与实现一致的表述，并在末尾注明"
+            "「本 docstring 只描述结构，判据以函数体为准」。"
+            "长期办法是让判据常量只有一处来源，文档从常量生成。"},
+    {"id": "minmax", "sev": "低",
+     "title": "三引线/倒V 定价里的 min()/max() 是死分支",
+     "where": PP + ":2420 / :2423 / :2523 / :2531",
+     "what": "口袋判据保证 <code>B.low &gt; A.low</code>（倒V：<code>cur</code> 与 "
+             "<code>v</code> 无此约束，但 <code>max(v.h, cur.h)</code> 两支都可达 —— "
+             "仅三引线是死分支），因此 <code>min(A.low, B.low)</code> 恒等于 "
+             "<code>A.low</code>，另一支永远取不到。",
+     "impact": "不是 bug，不会算错价。但读代码时会以为「在两根引线的极值里挑更深的那个」，"
+               "而实际只有 A 起作用 —— 一旦哪天放宽口袋判据，这行会<b>静默改变定价</b>"
+               "且不报错。",
+     "fix": "写成 <code>base = float(a.l)</code> 并注明「口袋判据已保证 A 是最深的」，"
+            "或者保留 min() 但加一行断言。二者选一，别让它继续看起来像在挑两根。"},
 ]
 
 RDOC: List[Dict[str, Any]] = [
@@ -245,4 +364,4 @@ EXAMPLE: List[Dict[str, Any]] = [
 def build_context() -> Dict[str, Any]:
     """模板只需要这一个入口 —— 免得模板里散落 data 拼装。"""
     return {"strategies": STRATEGIES, "gates": GATES, "params": PARAMS,
-            "rdoc": RDOC, "example": EXAMPLE}
+            "rdoc": RDOC, "example": EXAMPLE, "defects": DEFECTS}

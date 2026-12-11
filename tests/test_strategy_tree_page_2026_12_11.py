@@ -81,6 +81,15 @@ def test_param_table_matches_the_real_dataclass():
         "吃单费 fee_taker": (0.0005, pr.fee_taker),
         "挂单费 fee_maker": (0.0002, pr.fee_maker),
         "滑点 slippage_ticks": (10.0, pr.slippage_ticks),
+        # ★ 2026-12-11 修订新增：第一版漏了这批，因为照 docstring 抄。
+        "影线门槛 min_wick_ratio": (0.10, pr.min_wick_ratio),
+        "倒V 影线门槛 v_min_wick_pct": (0.50, pr.v_min_wick_pct),
+        "倒V 回看 v_lookback": (3.0, float(pr.v_lookback)),
+        "拒绝根影线门槛 wick_min_pct": (0.35, pr.wick_min_pct),
+        "拒绝次数 reject_min_bars": (2.0, float(pr.reject_min_bars)),
+        "拒绝窗口 reject_window": (10.0, float(pr.reject_window)),
+        "结构回看 struct_lookback": (0.0, float(pr.struct_lookback)),
+        "口袋容差 wick_proximity_pts": (20.0, pr.wick_proximity_pts),
     }
     table = {row[0]: row[1] for row in S.PARAMS}
     for name, (expect, actual) in want.items():
@@ -101,6 +110,62 @@ def test_gate_matrix_lists_the_three_switches():
     for must in ("间距", "窗口", "整点"):
         assert must in names, (must, names)
     assert len(S.GATES) == 7
+
+
+def _doc_text():
+    return "\n".join(_all_strings(S.build_context()))
+
+
+def test_wicks_wick_ratio_is_documented_not_denied():
+    """★ 第一版的假话：写「没有可调百分比」。
+
+    真实代码 :2299 / :2324 对 A、B 两根都查 min_wick_ratio=0.10。
+    这里同时钉两头：文档必须提到这道门槛，且**不许**再出现「没有可调百分比」。
+    """
+    import ai_trader.trading.pending_plan as PP
+    assert PP.PendingParams().min_wick_ratio == 0.10
+    txt = _doc_text()
+    assert "min_wick_ratio" in txt
+    assert "0.10" in txt
+    # ★ 只查「策略描述」本身，不查缺陷节 —— 缺陷节里要**引用**那句过期 docstring
+    #   才说得清错在哪，把它也一并禁掉等于禁止记录错误本身。
+    st_txt = "\n".join(_all_strings(S.STRATEGIES))
+    assert "没有可调百分比" not in st_txt, "策略描述又写回第一版那句假话"
+
+
+def test_inverse_v_clock_is_documented_as_5m():
+    """★ 第一版照抄过期 docstring，把已修的 15m 行为当成现行。
+
+    真实代码 :2536-2558：decision_ts = cur.ts + 5m，claim_on_entry=True。
+    """
+    txt = _doc_text()
+    assert "信号那根 5m 自己的收盘" in txt
+    assert "claim_on_entry" in txt
+    # 旧行为必须被写成「已修」，而不是现行口径
+    assert "已修" in txt
+
+
+def test_ema_trigger_is_the_rejection_bar_itself():
+    """★ 第一版写「往前找 struct_lookback 根」—— 那是 11-17 之前的老口径。
+
+    生产 struct_lookback = 0 → a = 最后一根拒绝 K 自己的低点。
+    """
+    import ai_trader.trading.pending_plan as PP
+    assert PP.PendingParams().struct_lookback == 0
+    txt = _doc_text()
+    assert "struct_lookback" in txt
+    assert "拒绝 K 自己的低点" in txt
+
+
+def test_known_defects_are_listed():
+    """三条读代码发现的缺陷必须在页面上，不许只在聊天里说过。"""
+    ids = [d["id"] for d in S.DEFECTS]
+    assert "why" in ids          # why 被覆盖 → 报最远候选的原因
+    assert "docstring" in ids    # docstring 与实现矛盾（本页出错之源）
+    assert "minmax" in ids       # 三引线定价 min() 死分支
+    for d in S.DEFECTS:
+        for k in ("title", "where", "what", "impact", "fix"):
+            assert d.get(k), (d["id"], k)
 
 
 def test_nav_puts_strategy_tree_after_range():
@@ -140,3 +205,5 @@ def test_page_renders_in_flask():
     assert "下跌三引线假突破限价单" in html
     assert "盈亏平衡胜率" in html
     assert "2.5419" in html
+    assert "已知代码缺陷" in html
+    assert "min_wick_ratio" in html

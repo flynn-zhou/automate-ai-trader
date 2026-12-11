@@ -2912,14 +2912,33 @@ def hour_close_gate_enabled(kind: str) -> bool:
 #:
 #: ⚠ 证据强度必须记账：这段样本是单边 -37.0%，做空侧天然占优；
 #:   做多镜像在样本内 0% 胜率、无法评估。本闸**降低**了 beta 依赖，但没有消除它。
-GAP_GATE_PCT: Dict[str, float] = {
-    KIND_EMA_REJECT: 1.5,
-    KIND_WICKS: 1.2,
+#: 值是 `(下界, 上界)`：下界**含**、上界**不含**、`None` = 无界。
+#: ★ 2026-12-11 晚（用户第二次裁决）：「EMA 间距区间取 >1%，三引线取区间
+#:   [1.00, 1.60)%」。所以两条的形状完全不同 ——
+#:
+#:   EMA   (1.0, None)  —— 只要够宽就行。它的信号分布是**断层双峰**：
+#:        3 笔在 1.00~1.05%、2 笔在 1.05~1.10%，**1.10~1.95% 之间一笔没有**，
+#:        1 笔在 1.95~2.00%、29 笔在 ≥2.00%。所以「区间 [1.1,1.9]」在这种分布上
+#:        等于 n=0（我上一轮把 1.10~1.95 说成「平台」是误导 —— 真因是中间是空的）。
+#:        实测：>1.0% n=35 均+0.698 t=2.81 60% ／ >1.05% n=32 +0.866 t=3.44
+#:        ／ >1.10% n=30 +0.897 t=3.47 67%。多出来的 5 笔紧距单均亏 -0.496R。
+#:
+#:   三引线 (1.0, 1.6) —— **上界有实质作用**，这是用户直觉对的地方：
+#:        区间 [1.00,1.60) n=6 均+1.482 t=8.51 100%；
+#:        若只取下界 >=1.00% 则是 n=10 +1.055 80%，多出的 4 笔
+#:        （≥1.60%）均R 只有 +0.415 —— **间距极端了反而差**。
+#:        ⚠ n=6 的 100% 胜率是过拟合形状（方差为零 → t 被算成 8.51），
+#:        上界取 1.45 还是 1.30 结果逐位相同，说明数据**定不出**上界的确切位置。
+GAP_GATE_PCT: Dict[str, Tuple[float, Optional[float]]] = {
+    KIND_EMA_REJECT: (1.0, None),
+    KIND_WICKS: (1.0, 1.6),
 }
 
 
-def gap_gate_threshold(kind: str) -> Optional[float]:
-    """间距闸的**唯一**查询入口；返回 `None` = 该形态不设此闸。
+def gap_gate_threshold(kind: str) -> Optional[Tuple[float, Optional[float]]]:
+    """间距闸的**唯一**查询入口；返回 `(下界, 上界)`，`None` = 该形态不设此闸。
+
+    下界含、上界不含、`None` 表示无界。
 
     ★ 必须归一化变体名（ZERO-8 同款地雷）。
     ★ 未登记的 kind 一律 `None`（不设闸）—— 与 `window_gate_enabled` 的保守
@@ -2928,7 +2947,10 @@ def gap_gate_threshold(kind: str) -> Optional[float]:
     """
     k = _VARIANT_TO_BASE.get(str(kind), str(kind))
     v = GAP_GATE_PCT.get(k)
-    return None if v is None else float(v)
+    if v is None:
+        return None
+    lo, hi = v
+    return (float(lo), None if hi is None else float(hi))
 
 #: 前置条件闸判「价格在 ema 哪一侧」时用的那条线。**显式常量，唯一来源。**
 #:
@@ -3573,9 +3595,16 @@ def detect_all(ctx: PlanContext,
                     key = "%s:not_trend_aligned" % label
                     stats[key] = stats.get(key, 0) + 1
                     continue
-                if (_px <= 0.0
-                        or abs(_e20 - _e50) / _px * 100.0 < _gap_thr):
+                _ap = (abs(_e20 - _e50) / _px * 100.0) if _px > 0.0 else -1.0
+                _lo, _hi = _gap_thr
+                if _ap < _lo:
                     key = "%s:h1_gap_too_small" % label
+                    stats[key] = stats.get(key, 0) + 1
+                    continue
+                # ★ 上界（2026-12-11）：间距**过大**也要拒 —— 三引线 ≥1.60%
+                #   那 4 笔均R 只有 +0.415，极端间距是趋势末端，不是好形态。
+                if _hi is not None and _ap >= _hi:
+                    key = "%s:h1_gap_too_wide" % label
                     stats[key] = stats.get(key, 0) + 1
                     continue
             # ★★ 整点收盘闸（2026-12-11 用户裁决「直接上」）。

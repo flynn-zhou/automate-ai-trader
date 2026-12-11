@@ -49,14 +49,16 @@ def _ctx(h1):
 
 # ---------------------------------------------------------------- 开关
 
-def test_shipped_thresholds_are_separate_per_kind():
-    """★ 两条分开定价：EMA 取**平台中点** 1.5，三引线取**下坡顶端** 1.2。
+def test_shipped_bands_are_separate_per_kind():
+    """★ 两条形状不同（2026-12-11 用户第二次裁决）。
 
-    EMA 1.10~1.95 是逐位相同的 30 笔 → 取中点最抗漂移；
-    三引线 1.10~1.50 是单调下坡（t 2.23→0.82）→ 取低端，1.2 与 1.1 逐位相同。
+    EMA **只有下界 (1.0, None)**：它的信号是断层双峰（1.10~1.95% 之间一笔
+      没有），所以「区间」对它等于 n=0；>1% 筛出 35 笔。
+    三引线**有上界 (1.0, 1.6)**：≥1.60% 那 4 笔均R 只有 +0.415（极端间距
+      是趋势末端），区间 [1.00,1.60) 是 n=6 均 +1.482。
     """
-    assert P.gap_gate_threshold(P.KIND_EMA_REJECT) == 1.5
-    assert P.gap_gate_threshold(P.KIND_WICKS) == 1.2
+    assert P.gap_gate_threshold(P.KIND_EMA_REJECT) == (1.0, None)
+    assert P.gap_gate_threshold(P.KIND_WICKS) == (1.0, 1.6)
     assert (P.gap_gate_threshold(P.KIND_EMA_REJECT)
             != P.gap_gate_threshold(P.KIND_WICKS))
 
@@ -65,7 +67,7 @@ def test_mirror_name_resolves_to_base():
     """★ ZERO-8 同款：镜像版全名必须归一化到基准 kind，否则静默取 None。"""
     mirror = "上涨三引线假突破限价单"
     assert mirror != P.KIND_WICKS
-    assert P.gap_gate_threshold(mirror) == 1.2
+    assert P.gap_gate_threshold(mirror) == (1.0, 1.6)
 
 
 def test_unknown_kind_has_no_gap_gate():
@@ -117,8 +119,8 @@ def test_ema20_above_ema50_in_uptrend():
 
 # ---------------------------------------------------------------- 运行时
 
-def _run(monkeypatch, thr, h1, direction_default=None):
-    monkeypatch.setitem(P.GAP_GATE_PCT, P.KIND_EMA_REJECT, thr)
+def _run(monkeypatch, band, h1, direction_default=None):
+    monkeypatch.setitem(P.GAP_GATE_PCT, P.KIND_EMA_REJECT, band)
     monkeypatch.setitem(
         P.DETECTORS, P.KIND_EMA_REJECT,
         lambda i, ctx, params, d: (None, "fake_no_shape"))
@@ -131,7 +133,7 @@ def _run(monkeypatch, thr, h1, direction_default=None):
 def test_gate_blocks_against_trend(monkeypatch):
     """1h 在下跌（ema20<ema50），但形态是做空 → 同向，应放行；
     反过来（上涨序列 + 做空）必须被 not_trend_aligned 挡掉。"""
-    stats = _run(monkeypatch, 0.0, _h1_bars(step=+1.0))   # 上涨 + 做空
+    stats = _run(monkeypatch, (0.0, None), _h1_bars(step=+1.0))   # 上涨 + 做空
     blocked = [k for k in stats if k.endswith(":not_trend_aligned")]
     assert blocked, stats
     assert sum(stats[k] for k in blocked) > 0
@@ -139,13 +141,13 @@ def test_gate_blocks_against_trend(monkeypatch):
 
 def test_gate_allows_aligned_trend(monkeypatch):
     """下跌序列 + 做空形态 = 同向，门槛设 0 → 不许出现 not_trend_aligned。"""
-    stats = _run(monkeypatch, 0.0, _h1_bars(step=-1.0))
+    stats = _run(monkeypatch, (0.0, None), _h1_bars(step=-1.0))
     assert not [k for k in stats if k.endswith(":not_trend_aligned")], stats
 
 
 def test_gate_blocks_when_gap_too_small(monkeypatch):
     """同向但门槛设得极高（99%）→ 必须报 h1_gap_too_small。"""
-    stats = _run(monkeypatch, 99.0, _h1_bars(step=-1.0))
+    stats = _run(monkeypatch, (99.0, None), _h1_bars(step=-1.0))
     blocked = [k for k in stats if k.endswith(":h1_gap_too_small")]
     assert blocked, stats
     assert sum(stats[k] for k in blocked) > 0
@@ -164,6 +166,26 @@ def test_shipped_1_2_really_binds(monkeypatch):
     _p, stats = P.detect_all(ctx, kinds=(P.KIND_EMA_REJECT,),
                              include_mirror=False)
     assert [k for k in stats if k.endswith(":h1_gap_too_small")], stats
+
+
+def test_upper_bound_excludes_wide_gaps(monkeypatch):
+    """★ 上界必须真的生效：step=-1 的间距约 1.9%，上界设 1.0 → 必须 too_wide。
+
+    这条钉的是「三引线区间 [1.00,1.60)」这个需求 —— 只写下界就变成
+    「越大越好」，而那 4 笔 ≥1.60% 的均R 只有 +0.415。
+    """
+    ctx = _ctx(_h1_bars(step=-1.0))
+    g = ctx.h1_ema_gap(10 * H1)
+    ap = abs(g[0] - g[1]) / g[2] * 100.0
+    assert ap > 1.0, ap
+    stats = _run(monkeypatch, (0.0, 1.0), _h1_bars(step=-1.0))
+    assert [k for k in stats if k.endswith(":h1_gap_too_wide")], stats
+
+
+def test_no_upper_bound_keeps_wide_gaps(monkeypatch):
+    """上界为 None 时，再宽的间距也不许被 too_wide 拒（EMA 就是这一档）。"""
+    stats = _run(monkeypatch, (0.0, None), _h1_bars(step=-1.0))
+    assert not [k for k in stats if k.endswith(":h1_gap_too_wide")], stats
 
 
 def test_no_h1_data_is_reported_not_silent(monkeypatch):

@@ -39,6 +39,10 @@
        class="{{ 'on' if request.endpoint == 'dash.home' }}">总览</a>
     <a href="{{ url_for('dash.range_page') }}"
        class="{{ 'on' if request.endpoint == 'dash.range_page' }}">区间演化</a>
+    {# ★ 2026-12-11：用户要求「在区间演化后面新增一个导航，叫策略树」。
+       页面内容是三条策略的完整逻辑，数据源见 web/strategy_doc.py。 #}
+    <a href="{{ url_for('dash.strategy_page') }}"
+       class="{{ 'on' if request.endpoint == 'dash.strategy_page' }}">策略树</a>
     <a href="{{ url_for('dash.live_rounds_page') }}"
        class="{{ 'on' if request.endpoint == 'dash.live_rounds_page' }}">真实持仓</a>
     <a href="{{ url_for('decisions_page') }}"

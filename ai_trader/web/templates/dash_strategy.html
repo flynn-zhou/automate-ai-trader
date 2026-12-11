@@ -1,0 +1,163 @@
+{% extends "dash_base.html" %}
+{% block title %}策略树{% endblock %}
+{% block head %}
+<style>
+  .st-wrap{display:flex;gap:26px;align-items:flex-start}
+  .st-side{position:sticky;top:14px;flex:0 0 190px;font-size:13px}
+  .st-side a{display:block;padding:6px 10px;border-radius:6px;color:var(--dim);
+             text-decoration:none;border-left:2px solid transparent}
+  .st-side a:hover{color:var(--txt);background:#161a22}
+  .st-side a.on{color:var(--accent);border-left-color:var(--accent);background:#161a22}
+  .st-side .grp{margin:14px 0 4px;font-size:11px;letter-spacing:.08em;
+                color:#5d6675;text-transform:uppercase}
+  .st-main{flex:1;min-width:0}
+  .st-main h2{margin:0 0 4px;font-size:22px}
+  .st-main h3{margin:34px 0 10px;font-size:17px;padding-bottom:7px;
+              border-bottom:1px solid var(--line)}
+  .st-main h4{margin:18px 0 6px;font-size:14px;color:var(--accent)}
+  .lede{color:var(--dim);font-size:13px;line-height:1.75;margin:0 0 8px}
+  .st-card{background:#12151c;border:1px solid var(--line);border-radius:10px;
+           padding:16px 18px;margin:12px 0}
+  .st-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
+           gap:8px 18px;font-size:12.5px;margin:10px 0 0}
+  .st-meta div span{color:var(--dim);display:inline-block;min-width:74px}
+  .st-one{color:var(--txt);background:#171b24;border-left:3px solid var(--accent);
+          padding:9px 12px;border-radius:0 6px 6px 0;margin:12px 0;font-size:13.5px}
+  .st-main p{font-size:13.5px;line-height:1.8;color:#c3cad6;margin:8px 0}
+  .st-main ol,.st-main ul{font-size:13.5px;line-height:1.85;color:#c3cad6;
+                          padding-left:22px;margin:8px 0}
+  .st-main code{background:#1b202b;color:#8fd3ff;padding:1px 5px;border-radius:4px;
+                font-size:12.5px}
+  .st-main pre{background:#0e1117;border:1px solid var(--line);border-radius:8px;
+               padding:12px 14px;overflow-x:auto;font-size:12.5px;color:#9fd0a8;margin:10px 0}
+  .note{background:#161b1a;border-left:3px solid var(--ok);padding:10px 13px;
+        border-radius:0 6px 6px 0;font-size:12.8px!important;color:#a9b6ad!important}
+  .warnbox{background:#1d1a15;border-left:3px solid var(--warn);padding:11px 14px;
+           border-radius:0 6px 6px 0;font-size:12.8px!important;color:#d6c8a8!important;
+           margin:12px 0}
+  table.st{width:100%;border-collapse:collapse;font-size:12.5px;margin:8px 0}
+  table.st th{text-align:left;color:var(--dim);font-weight:500;padding:7px 9px;
+              border-bottom:1px solid var(--line);white-space:nowrap}
+  table.st td{padding:7px 9px;border-bottom:1px solid #1b1f27;
+              vertical-align:top;color:#c3cad6}
+  table.st td.num{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap}
+  .pos{color:var(--ok)}.neg{color:var(--err)}
+  .badge2{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;
+          border:1px solid var(--line);color:var(--dim);margin-right:6px}
+  .src{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#6f7a8a}
+</style>
+{% endblock %}
+
+{% block body %}
+<div class="st-wrap">
+
+  <aside class="st-side">
+    <div class="grp">闸门</div>
+    <a href="#gates">闸门矩阵（7 道）</a>
+    <div class="grp">策略</div>
+    {% for s in strategies %}
+    <a href="#{{ s.id }}">{{ s.short }}</a>
+    {% endfor %}
+    <div class="grp">计价</div>
+    <a href="#r">R 是怎么算的</a>
+    <a href="#example">真实算例</a>
+    <a href="#params">参数表</a>
+  </aside>
+
+  <div class="st-main">
+    <h2>策略树</h2>
+    <p class="lede">三条 pending 策略的完整逻辑，全部从真实代码抽出，逐条标注
+      <span class="src">文件:行号</span>。这一页是唯一口径来源 ——
+      后续的可探索图谱（点击节点高亮整条路径）会用同一份节点定义，不允许分叉。</p>
+
+    <h3 id="gates">闸门矩阵（按执行顺序）</h3>
+    <p class="lede">一个形态要变成一张挂单，必须连过这几道。任何一道跳过都会记进
+      <code>stats</code> —— 本项目纪律：<b>禁止静默过滤</b>。</p>
+    <table class="st">
+      <thead><tr><th>#</th><th>闸门</th><th>判什么</th><th>位置</th><th>关键点</th></tr></thead>
+      <tbody>
+      {% for g in gates %}
+      <tr><td class="num">{{ g.key }}</td><td><b>{{ g.name }}</b></td>
+          <td>{{ g.what }}</td><td class="src">{{ g.where }}</td>
+          <td class="src">{{ g.line }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    {% for s in strategies %}
+    <h3 id="{{ s.id }}">{{ loop.index }}. {{ s.short }}</h3>
+    <div class="st-card">
+      <div><b>{{ s.name }}</b></div>
+      <div class="st-one">{{ s.one_line }}</div>
+      <div class="st-meta">
+        <div><span>方向</span>{{ s.dir_text }}</div>
+        <div><span>订单类型</span>{{ s.order_type }}</div>
+        <div><span>时钟</span>{{ s.clock }}</div>
+        <div><span>族</span>{{ s.family }}</div>
+        <div><span>代码</span><span class="src">{{ s.src }}</span></div>
+      </div>
+      <div style="margin-top:10px">
+        {% for k, v in s.gates.items() %}
+        <span class="badge2">{{ k }}: <b>{{ v }}</b></span>
+        {% endfor %}
+      </div>
+    </div>
+
+    {% for title, body in s.sections %}
+    <h4>{{ title }}</h4>
+    {{ body|safe }}
+    {% endfor %}
+
+    <h4>实测（31.1 天 / -37.0% / 5m 结算口径）</h4>
+    <table class="st">
+      <thead><tr><th>口径</th><th>n</th><th>均R净</th><th>t</th><th>胜率</th></tr></thead>
+      <tbody>
+      {% for row in s.stats %}
+      <tr><td>{{ row[0] }}</td>
+          <td class="num">{{ row[1] }}</td>
+          <td class="num {{ 'pos' if row[2].startswith('+') else ('neg' if row[2].startswith('-') and row[2] != '—' else '') }}">{{ row[2] }}</td>
+          <td class="num">{{ row[3] }}</td>
+          <td class="num">{{ row[4] }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <div class="warnbox">⚠ {{ s.caveat|safe }}</div>
+    {% endfor %}
+
+    <h3 id="r">R 是怎么算的</h3>
+    {% for sec in rdoc %}
+    <h4>{{ sec.h }}</h4>
+    {{ sec.b|safe }}
+    {% endfor %}
+
+    <h3 id="example">真实算例</h3>
+    <p class="lede">下面三组数不是手写的，是直接调生产定价函数
+      <code>plan_prices()</code> 算出来的（入场 46684、1h 振幅 320、5m 振幅 300、
+      vol5 中位 90、结构止损 150 点 / 结构目标 900 点）。改代码后这里会不同，
+      对照着看就知道哪里变了。</p>
+    {% for ex in example %}
+    <h4>{{ ex.tag }}</h4>
+    <table class="st">
+      <tbody>
+      {% for k, v in ex.rows %}
+      <tr><td style="width:160px;color:var(--dim)">{{ k }}</td><td class="num">{{ v }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endfor %}
+
+    <h3 id="params">参数表（生产现值）</h3>
+    <table class="st">
+      <thead><tr><th>参数</th><th>当前值</th><th>出处</th></tr></thead>
+      <tbody>
+      {% for name, val, where in params %}
+      <tr><td>{{ name }}</td><td class="num">{{ val }}</td><td class="src">{{ where }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="lede">⚠ <code>max_stop_pct</code> 由账户杠杆倒推（83x → 0.2819%），
+      不是常数。改杠杆会直接改变止损上限，进而改变 1R —— 这一项在本地读不到设置库，
+      所以不在上表里给死值。</p>
+  </div>
+</div>
+{% endblock %}

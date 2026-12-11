@@ -18,6 +18,7 @@ import logging
 from flask import (Blueprint, current_app, redirect, render_template, request,
                    session, url_for)
 
+from . import strategy_doc
 from .auth import login_required
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,17 @@ def range_page():
     if cfd is not None:
         token = getattr(cfd.web, "auth_token", "") or ""
     return render_template("dash_range.html", token=token)
+
+
+@dash_bp.get("/strategy")
+@login_required
+def strategy_page():
+    """策略树：三条 pending 策略的完整逻辑（背景 / 判据 / 定价 / R / 闸门）。
+
+    内容源在 `strategy_doc.py`，**不写在这个文件里**：那里标注了每一节的
+    真实 `文件:行号`，后续接可探索图谱时节点 id 也复用同一份定义。
+    """
+    return render_template("dash_strategy.html", **strategy_doc.build_context())
 
 
 @dash_bp.post("/config")

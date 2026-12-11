@@ -365,7 +365,13 @@ def code_baseline() -> str:
                              cwd=root, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, timeout=3)
         rev = (out.stdout or b"").decode("utf-8", "replace").strip()
-        _BASELINE = rev or "未知（git 无输出）"
+        # ★ 生产服务器不是 git 仓库：subprocess 不会抛（没有 check=True），
+        #   而是返回非 0 状态 + 空输出。必须按 returncode 判，否则页面会显示
+        #   「未知（git 无输出）」—— 听起来像出了故障，其实是最正常的情况。
+        if out.returncode != 0 or not rev:
+            _BASELINE = "无 git 元数据（生产环境正常现象）"
+        else:
+            _BASELINE = rev
     except Exception as e:                                # noqa: BLE001
         _BASELINE = "无 git 元数据（生产环境正常现象）"
     return _BASELINE

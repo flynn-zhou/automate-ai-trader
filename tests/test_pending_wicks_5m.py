@@ -42,6 +42,7 @@ def _no_hour_close_gate(monkeypatch):
       `tests/test_hour_close_gate_2026_12_11.py` 专测。
     """
     monkeypatch.setattr(P, "HOUR_CLOSE_GATE", {})
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # ★ 间距闸与 5m 时钟管线无关
 
 M5 = 300_000
 M15 = T.BAR_INTERVAL_MS

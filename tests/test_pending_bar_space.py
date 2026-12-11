@@ -92,6 +92,7 @@ def test_detect_all_scans_the_series_bar_space_names(monkeypatch):
     # ★ 2026-12-11：本测试验的是「去扫哪一条序列」，与整点收盘闸正交 ——
     #   夹具的 5m bar 不踩整点，闸门会把它们全挡掉。显式关闸。
     monkeypatch.setattr(P, "HOUR_CLOSE_GATE", {})
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # ★ 间距闸与「扫哪条序列」无关
     calls = []
 
     def stub(i, ctx_, params, direction):

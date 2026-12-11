@@ -1806,6 +1806,34 @@ class PlanContext:
         i = self._h1_index(close_ms, self.MAX_STALE_1H_MS)
         return self._h1[i] if i >= 0 else None
 
+    def h1_ema_gap(self, close_ms: int
+                   ) -> Optional[Tuple[float, float, float]]:
+        """截至 close_ms **已收盘**的 1h 上 (ema20, ema50, 收盘价)。
+
+        ★★ 只用**已收盘**那根：走 `_h1_index`（`bisect_right(_h1_ts,
+           close_ms − H1_MS) − 1`），与 `h1_prev2_amp` 同一套判据。
+           拿未收盘的 1h 线来判方向就是**前视** —— 本轮审计反复确认的红线。
+
+        ★ EMA 用 `kbar.lines.ema_values`（全仓库唯一实现，与看板逐位一致）。
+          在整条 1h 序列上算完整数组再取下标 i **不**构成前视：
+          EMA 在 i 处的值只依赖 0..i，是因果滤波。
+
+        ★ 缓存：`detect_all` 对每根 K 都调一次，不缓存是 O(n²)。
+          按 `(len(_h1), id(_h1))` 失效 —— `set_bars_1h` 换序列时自动重建。
+        """
+        i = self._h1_index(close_ms, self.MAX_STALE_1H_MS)
+        if i < 0:
+            return None
+        key = (len(self._h1), id(self._h1))
+        if getattr(self, "_ema_gap_key", None) != key:
+            from ..kbar.lines import ema_values      # 惰性导入：避免与 kbar 循环
+            closes = [float(b.c) for b in self._h1]
+            self._ema_gap_20 = ema_values(closes, 20)
+            self._ema_gap_50 = ema_values(closes, 50)
+            self._ema_gap_key = key
+        return (float(self._ema_gap_20[i]), float(self._ema_gap_50[i]),
+                float(self._h1[i].c))
+
     def h1_prev2_amp(self, close_ms: int) -> Optional[float]:
         """前两根已收盘 1h 里 h−l **较大**的那根。这是止损的参照振幅。
 
@@ -2733,7 +2761,11 @@ BAR_SPACE: Dict[str, str] = {
 #:   用户 2026-11-20 明确：三引线「先找第一根引线，找到了开始记录……」
 #:   —— 形态本身就是条件，不需要窗口。
 #:   镜像版（上涨里摸顶做空）同理，按 **kind** 豁免，不是按方向。
-WINDOW_GATE: Dict[str, bool] = {KIND_WICKS: False}
+#: ★★ 2026-12-11：EMA 拒绝也改成**免窗口**，改由下面的 `GAP_GATE_PCT`（1h
+#:   ema20/ema50 间距双闸）决定开不开。理由：EMA 121 个信号里只有 10 个落在
+#:   窗口内 —— 窗口把这条策略**整条**挡死了（生产统计 outside_window 占绝对多数），
+#:   而间距闸给的是「只在明确趋势里做顺势单」，比区间标签更贴这条策略的判据。
+WINDOW_GATE: Dict[str, bool] = {KIND_WICKS: False, KIND_EMA_REJECT: False}
 
 
 def _build_variant_to_base() -> Dict[str, str]:
@@ -2830,6 +2862,59 @@ def hour_close_gate_enabled(kind: str) -> bool:
     """
     k = _VARIANT_TO_BASE.get(str(kind), str(kind))
     return bool(HOUR_CLOSE_GATE.get(k, False))
+
+#: ★★ 1h ema20/ema50 间距双闸（2026-12-11 用户口径，实测标定）。
+#:
+#: 用户原话：「1h 的 ema20 位于 ema50 下方，就开 ema20 空方向，反之 ema20 位于
+#:   ema50 上方，就是镜像多方向，ema20 位于 ema50 价格至少要大 btc 行情的 1%
+#:   才生效！」
+#:
+#: 两个作用合一：
+#:   1. **方向**：只做与 1h 中期趋势同向的形态（做空要求 ema20 < ema50）。
+#:      这把「做空赚钱」从 beta 变成**条件** —— 镜像做多只是在单边上涨里没被验证，
+#:      不是天生有毒（实测它 22 单全负是因为样本 31 天跌了 37%，且价位结构自洽）。
+#:   2. **波动率门槛**：ema20/ema50 粘在一起 = 震荡市，拒绝形态没有意义。
+#:
+#: ★ 标定（`tools/bt_ema_trend_filter.py`，31.1 天，-37.3%，免窗口闸）：
+#:
+#:   EMA 拒绝 · 做空同向  门槛   n   单/天   均R净      t     胜率
+#:                       0.5   47   1.51  +0.525   +2.37   55%
+#:                       0.7   39   1.25  +0.739   +3.16   62%
+#:                       1.0   35   1.13  +0.698   +2.81   60%
+#:                       1.1   30   0.96  +0.897   +3.47   67%
+#:                       1.9   30   0.96  +0.897   +3.47   67%   ← 1.1~1.9 完全同一批
+#:                       2.0   29   0.93  +0.860   +3.25   66%
+#:                       2.6   17   0.55  +0.363   +0.96   47%
+#:
+#:   三引线 · 做空同向    0.5   25   0.80  +0.531   +1.91   60%
+#:                       1.0   10   0.32  +1.055   +2.86   80%   ← 峰
+#:                       1.2    8   0.26  +1.045   +2.23   75%
+#:                       1.7    3   0.10  -0.064   -0.06   33%   ← 转负
+#:
+#: ★ 为什么两条用**同一个** 1.2%：三引线的峰在 1.0，但 1.0→1.2 只差 2 笔
+#:   （+1.055 → +1.045）；EMA 在 1.1~1.9 是**逐位相同**的 30 笔。也就是说
+#:   1.2 落在两条曲线共同的高原上，一个常数比两个魔数更不容易在下次调参时漂。
+#:   ⚠ 三引线 ≥1.7% 时转负 —— 不要往「更极端」调。
+#:
+#: ⚠ 证据强度必须记账：这段样本是单边 -37.3%，做空侧天然占优；
+#:   做多镜像在样本内 0% 胜率、无法评估。本闸**降低**了 beta 依赖，但没有消除它。
+GAP_GATE_PCT: Dict[str, float] = {
+    KIND_EMA_REJECT: 1.2,
+    KIND_WICKS: 1.2,
+}
+
+
+def gap_gate_threshold(kind: str) -> Optional[float]:
+    """间距闸的**唯一**查询入口；返回 `None` = 该形态不设此闸。
+
+    ★ 必须归一化变体名（ZERO-8 同款地雷）。
+    ★ 未登记的 kind 一律 `None`（不设闸）—— 与 `window_gate_enabled` 的保守
+      默认相反，理由同 `hour_close_gate_enabled`：这条闸的证据只有 31 天、
+      且样本单边，新形态不该被一条尚未证明的规则默默拦掉。
+    """
+    k = _VARIANT_TO_BASE.get(str(kind), str(kind))
+    v = GAP_GATE_PCT.get(k)
+    return None if v is None else float(v)
 
 #: 前置条件闸判「价格在 ema 哪一侧」时用的那条线。**显式常量，唯一来源。**
 #:
@@ -3458,6 +3543,27 @@ def detect_all(ctx: PlanContext,
                 #   于是边缘那条被算到别的窗口/算成 None，去重就漏了，
                 #   表现为「UP 窗口 5 段却出了 6 条」。
                 wkey = (int(w.start_ms), int(w.end_ms))
+            # ★★ 1h ema20/ema50 间距双闸（2026-12-11，见 `GAP_GATE_PCT`）。
+            #   方向 + 波动率合一：只做与 1h 中期趋势**同向**、且两条均线
+            #   拉开够远的形态。做空要求 ema20 < ema50。
+            #   ★ 放在窗口闸之后：两个 stats 键因此互斥可归因。
+            _gap_thr = gap_gate_threshold(kind)
+            if _gap_thr is not None:
+                _gap = ctx.h1_ema_gap(int(seq[i].ts) + space_ms)
+                if _gap is None:
+                    key = "%s:no_h1_gap" % label
+                    stats[key] = stats.get(key, 0) + 1
+                    continue
+                _e20, _e50, _px = _gap
+                if bool(_e20 < _e50) != (d == DOWN):
+                    key = "%s:not_trend_aligned" % label
+                    stats[key] = stats.get(key, 0) + 1
+                    continue
+                if (_px <= 0.0
+                        or abs(_e20 - _e50) / _px * 100.0 < _gap_thr):
+                    key = "%s:h1_gap_too_small" % label
+                    stats[key] = stats.get(key, 0) + 1
+                    continue
             # ★★ 整点收盘闸（2026-12-11 用户裁决「直接上」）。
             #   判据：该根 K 的**收盘时刻**是否正踩整点。5m 形态即 :55 那根，
             #   15m 形态即 :45 那根 —— 每小时的最后一根。见 HOUR_CLOSE_GATE。

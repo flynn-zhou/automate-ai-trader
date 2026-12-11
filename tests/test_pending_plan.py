@@ -766,8 +766,9 @@ def test_detect_all_stats_are_labelled_by_variant():
 
 # ==================================================== 七、扫描与统计
 
-def test_detect_all_counts_every_rejection_reason():
+def test_detect_all_counts_every_rejection_reason(monkeypatch):
     """★ 禁止静默过滤：每一类「没成立」的原因都要有计数。"""
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # ★ 间距闸与本文无关，显式关掉
     bars = [flat15(i) for i in range(12)]
     ctx = make_ctx(bars, support=[PX] * 12, resistance=[PX] * 12,
                    ema15=[PX] * 12)
@@ -804,6 +805,7 @@ def test_detect_all_uses_each_patterns_own_direction(monkeypatch):
     """
     # ★ 2026-12-11：验的是「各形态跑自己的方向」，与整点闸正交 —— 关闸。
     monkeypatch.setattr(P, "HOUR_CLOSE_GATE", {})
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})
     # 三引线：做多（下方假突破）
     wick_bars = _wicks_bars() + [flat15(5), flat15(6)]
     wick_ctx = make_ctx(wick_bars, support=[PX] * len(wick_bars))
@@ -1020,6 +1022,7 @@ def test_every_detected_plan_is_on_the_correct_side_of_price(monkeypatch):
     """所有探测器产出的计划，挂单价都在现价的正确一侧。"""
     # ★ 2026-12-11：验的是挂单方向，与整点闸正交 —— 关闸。
     monkeypatch.setattr(P, "HOUR_CLOSE_GATE", {})
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})
     bars = _wicks_bars()
     ctx = make_ctx(bars, support=[PX] * len(bars))
     plans, _ = P.detect_all(ctx, kinds=(P.KIND_WICKS,))

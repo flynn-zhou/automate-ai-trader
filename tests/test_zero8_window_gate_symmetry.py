@@ -37,10 +37,16 @@ def test_gate_table_only_contains_base_kinds():
         assert k in BASE_KINDS, "WINDOW_GATE 里出现了非基准 kind：%r" % (k,)
 
 
-def test_wicks_is_exempt_and_others_are_gated():
+def test_wicks_and_ema_are_exempt_and_inverse_v_is_gated():
+    """★ 2026-12-11：EMA 拒绝也退出窗口闸。
+
+    理由：它 121 个信号里只有 10 个落在窗口内，等于**整条策略被挡死**；
+    它的位置改由 `GAP_GATE_PCT`（1h ema20/ema50 间距双闸）接管。
+    倒V 实测免窗口后两个方向都亏（-0.493 / -0.137），所以继续受闸。
+    """
     assert P.window_gate_enabled(P.KIND_WICKS) is False
     assert P.window_gate_enabled(P.KIND_INVERSE_V) is True
-    assert P.window_gate_enabled(P.KIND_EMA_REJECT) is True
+    assert P.window_gate_enabled(P.KIND_EMA_REJECT) is False
 
 
 # ---------------------------------------------------------------- 对称性

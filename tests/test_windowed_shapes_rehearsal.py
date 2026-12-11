@@ -103,7 +103,11 @@ def test_倒V_在合法窗口内产出计划(window):
     assert p.stop_price < p.order_price, "多单止损必须在挂单价下方"
 
 
-def test_EMA拒绝_在合法窗口内产出计划(window):
+def test_EMA拒绝_在合法窗口内产出计划(window, monkeypatch):
+    # ★ 2026-12-11：EMA 已退出窗口闸，位置改由 1h 间距闸决定。
+    #   本测试验的是「形态能在窗口/序列上正确出单 + 价位结构」，
+    #   闸门本身由 tests/test_gap_gate_2026_12_11.py 专测 —— 这里显式关闸。
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})
     bars15 = R.make_ema_reject_bars(int(window.start_ms), n=24)
     bars5 = [R.Bar(int(b.ts) + o, b.o, b.h, b.l, b.c)
              for b in bars15 for o in (0, R.M5, 2 * R.M5)]

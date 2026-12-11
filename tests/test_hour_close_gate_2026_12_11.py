@@ -57,7 +57,12 @@ def _bars(n=12, space=SPACE):
 
 
 def _run(monkeypatch, kind, space=SPACE, n=12):
-    """跑一遍 detect_all，返回 stats。形态恒不成立 —— 只数闸门拒绝。"""
+    """跑一遍 detect_all，返回 stats。形态恒不成立 —— 只数闸门拒绝。
+
+    ★ 2026-12-11：关掉 1h 间距闸（`GAP_GATE_PCT`）。它排在本闸之前，
+      而本文件的夹具没有 1h 数据 —— 不关就只会看到 `no_h1_gap`。
+    """
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})
     monkeypatch.setitem(
         P.DETECTORS, kind, lambda i, ctx, params, d: (None, "fake_no_shape"))
     ctx = _Ctx(_bars(n, space), space)
@@ -107,6 +112,7 @@ def test_gated_kind_drops_non_hour_close_bars(monkeypatch):
 
 def test_hour_close_bar_passes_the_gate(monkeypatch):
     """只放 1 根、且它踩在整点收盘上 → 不该被整点闸挡。"""
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # 本测试只验整点闸
     bars = [_B(3_300_000, 100.0, 101.0, 99.0, 100.0)]
     monkeypatch.setitem(
         P.DETECTORS, P.KIND_WICKS, lambda i, ctx, params, d: (None, "fake_no_shape"))
@@ -126,6 +132,7 @@ def test_mirror_direction_is_gated_like_base(monkeypatch):
     """打开镜像后，镜像方向也必须同样受闸（不是只闸基准方向）。"""
     monkeypatch.setitem(
         P.DETECTORS, P.KIND_WICKS, lambda i, ctx, params, d: (None, "fake"))
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # 本测试只验整点闸
     ctx = _Ctx(_bars())
     _plans, stats = P.detect_all(ctx, kinds=(P.KIND_WICKS,),
                                  include_mirror=True)

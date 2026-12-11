@@ -326,8 +326,9 @@ class TestWindowGate:
                  _plan(kind=P.KIND_INVERSE_V)]
         rep = Z.gate_report(plans)
         assert set(rep) == {P.KIND_INVERSE_V, P.KIND_EMA_REJECT}
-        # 两个都不在 WINDOW_GATE 里 → 默认受闸
-        assert all(rep.values())
+        # 倒V 未登记 → 默认受闸；EMA 2026-12-11 起显式豁免（改由间距闸接管）
+        assert rep[P.KIND_INVERSE_V] is True
+        assert rep[P.KIND_EMA_REJECT] is False
 
     def test_关窗口闸必须靠with_windows而不是require_window(self):
         """★★ 这条防的是我自己刚犯的错：把「没关掉」读成「没用」。

@@ -146,6 +146,11 @@ def test_detect_all_dedupes_repeated_signals_in_one_window(monkeypatch):
     用假的探测器返回 bar_ts = 序列里的 ts（不是收盘时刻），
     如果实现改成事后用 bar_ts 反推窗口，这里就会算出 2 条而不是 1 条。
     """
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # ★ 间距闸与本文无关，显式关掉
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # ★ 间距闸与本文无关，显式关掉
+    # ★ 2026-12-11：EMA 已退出生产窗口闸；本文件验的是「窗口键 + 去重」，
+    #   显式挂回闸，避免依赖生产当前配置。
+    monkeypatch.setitem(P.WINDOW_GATE, P.KIND_EMA_REJECT, True)
     ctx, bars = _ctx_with_window(n_bars=8, window_bars=6)
 
     def always(i, ctx_, params, direction):
@@ -169,6 +174,11 @@ def test_detect_all_dedupe_can_be_turned_off(monkeypatch):
 
     ★ 2026-12-08：5 → 6，同上面那条 —— 窗口末端闭区间多含一根。
     """
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # ★ 间距闸与本文无关，显式关掉
+    monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # ★ 间距闸与本文无关，显式关掉
+    # ★ 2026-12-11：EMA 已退出生产窗口闸；本文件验的是「窗口键 + 去重」，
+    #   显式挂回闸，避免依赖生产当前配置。
+    monkeypatch.setitem(P.WINDOW_GATE, P.KIND_EMA_REJECT, True)
     ctx, bars = _ctx_with_window(n_bars=8, window_bars=6)
 
     def always(i, ctx_, params, direction):

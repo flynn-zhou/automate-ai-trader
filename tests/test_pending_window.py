@@ -348,7 +348,7 @@ def test_include_mirror_runs_both_directions():
     assert any("上涨" in x for x in both_labels)
 
 
-def test_background_direction_is_down_for_the_base_version():
+def test_background_direction_is_down_for_the_base_version(monkeypatch):
     """★ 基准版必须在**下跌**背景下检测（抄底与反弹做空的背景都是下跌）。
 
     把 bg 算反了，基准版会去上涨窗口里找形态 —— 结果是一条都不出，
@@ -361,6 +361,10 @@ def test_background_direction_is_down_for_the_base_version():
     only_up = P.PlanContext(
         bars, T.LineBook(),
         windows=[P.OpenWindow(T0, T0 + 8 * HOUR, P.UP)])
+    # ★ 2026-12-11：EMA 已退出生产窗口闸（改由 1h 间距闸接管）。
+    #   本测试验的是**窗口闸机制**，所以显式把 EMA 重新挂上闸 ——
+    #   不要让它依赖生产当前配置，否则生产一调闸这条测试就静默失效。
+    monkeypatch.setitem(P.WINDOW_GATE, P.KIND_EMA_REJECT, True)
     _, sd = P.detect_all(only_down, require_window=True)
     _, su = P.detect_all(only_up, require_window=True)
     # 基准版（下跌…）在 DOWN 窗口里会被**真正检测**（有各种形态原因计数），
@@ -375,7 +379,7 @@ def test_background_direction_is_down_for_the_base_version():
 
 # ---------------------------------------------------------------- 极性
 
-def test_guard_uses_the_pattern_position_not_just_the_direction():
+def test_guard_uses_the_pattern_position_not_just_the_direction(monkeypatch):
     """★ 抄底做多要求价格在 ema **下方**；旧的「只看方向」恰好写反。
 
     这个 bug 的后果：位置对的做多全被拦死、位置错的放行，而且不报错。
@@ -403,6 +407,8 @@ def test_guard_uses_the_pattern_position_not_just_the_direction():
     """窗口外的跳过必须**记账**（禁止静默过滤）。"""
     bars = [H(T0 + k * 900_000, 100.0) for k in range(8)]
     ctx = P.PlanContext(bars, None, windows=[])
+    # ★ 同上：显式给 EMA 挂回窗口闸，不依赖生产当前配置
+    monkeypatch.setitem(P.WINDOW_GATE, P.KIND_EMA_REJECT, True)
     plans, stats = P.detect_all(ctx, require_window=True)
     assert plans == []
     assert any("outside_window" in k for k in stats), stats

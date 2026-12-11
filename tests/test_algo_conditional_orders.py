@@ -195,21 +195,51 @@ def test_cancel_falls_back_to_the_algo_endpoint():
     assert ("DELETE", "/fapi/v1/algoOrder") in _paths(ex)
 
 
-def test_cancel_algo_treats_already_gone_as_success():
-    from ai_trader.exchange.live import LiveError
+def test_cancel_algo_2013_must_be_verified_not_assumed_success():
+    """★ 2026-12-11 反转了这条契约（T244，生产硬停的入口）。
+
+    原契约（本测试旧版，还带变异测试论证）：
+      -2013「Order does not exist」→ 直接「撤单成功」，且**不许**再查一次
+      （理由是省一次网络往返，且"目的状态已达成"）。
+
+    生产证明它错了。2026-12-11 07:00:45 实证：
+      地板单 AI-SLP-1796943618421 在 46670 **已经成交**，
+      DELETE 条件单照样回 -2013 → 旧逻辑判"撤单成功、仓还在" →
+      上层去市价平一个已经平掉的仓 → 被 -2022 拒 → 对账发现
+      "自己地板单平的、漏了成交回报" → CRITICAL + position_mismatch
+      → 硬停 kind=mismatch（永不自动解除），到 19:00 仍停着。
+
+    -2013 有**两种后果完全相反**的含义，不查终态就分不清：
+      · 已经触发成交 → 仓位已变，必须先记账
+      · 已经撤销/过期 → 仓位未变，可以重挂
+    多一次查询换「绝不把成交读成撤单」，这笔账在生产里已经算过一次。
+    """
+    from ai_trader.exchange.live import FILLED, LiveError
 
     ex = _Ex({("DELETE", "/fapi/v1/order"): LiveError("-2013"),
               ("DELETE", "/fapi/v1/algoOrder"):
-              LiveError('-2013 Order does not exist.')})
-    assert _run(ex.cancel_order(order_id="123")) is True, (
-        "已经不在的单按撤单成功处理（目的状态已达成）")
-    # ★ 只钉返回值不够：外层还有一层「查一次、不在挂单簿就按成功」的兜底，
-    #   把内层的 -2013 判断删掉它照样返回 True（变异测试实测存活）。
-    #   真正的契约是：**不需要再查一次**就知道成功了。
-    assert ("GET", "/fapi/v1/order") not in _paths(ex), (
-        "撤单失败后又去查了一次订单 —— 说明没有把 -2013 认成"
-        "「本来就不在」，而是走了兜底查询（多一次网络往返，"
-        "且把「撤单失败」和「本来就没有」混成了同一条路径）")
+              LiveError('-2013 Order does not exist.'),
+              # 普通订单簿也查不到（它本来就是条件单）
+              ("GET", "/fapi/v1/order"): LiveError("-2013"),
+              ("GET", "/fapi/v1/openAlgoOrders"): [],
+              # 终态查出来是「已触发成交」
+              ("GET", "/fapi/v1/algoOrder"): {
+                  "algoId": 123, "clientAlgoId": "AI-SLP-1",
+                  "algoStatus": "FINISHED", "actualQty": "0.02",
+                  "orderType": "STOP_MARKET", "quantity": "0.02",
+                  "triggerPrice": "46695.8", "side": "SELL"}})
+    oid = "123"
+    # ① 内层：-2013 不再自报成功
+    assert _run(ex._cancel_algo(oid, "", "BTCUSDT")) is False, (
+        "-2013 又被当成撤单成功了 —— 这正是 07:00:45 硬停的入口")
+    # ② 外层：必须查终态，把「已成交」如实报出来
+    rep = _run(ex.cancel_order_report(order_id=oid, client_id="AI-SLP-1"))
+    assert rep.state == FILLED, (
+        "已成交的地板单被判成 %s —— 仓位变了却没人记账" % rep.state)
+    assert rep.ok is False and rep.filled is True
+    assert rep.filled_qty == pytest.approx(0.02)
+    assert ("GET", "/fapi/v1/algoOrder") in _paths(ex), (
+        "没有查条件单终态就下了结论 —— -2013 分不清成交与撤销")
 
 
 # ------------------------- 5. 成交价：条件单本身没有均价，要跟 actualOrderId

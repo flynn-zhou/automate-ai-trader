@@ -1420,7 +1420,17 @@ class LiveExecutor(Executor):
                             oid)
                 return CancelReport(state=GONE, detail="查不到该单")
             status = str(getattr(cur, "status", "") or "").upper()
-            if status in ("FILLED", "PARTIALLY_FILLED"):
+            # ★★ 2026-12-11（T244）：条件单的终态用**另一套词表**表达 ——
+            #   _as_algo_pending 把 algoStatus 原样写进 status，而
+            #   algoStatus ∈ NEW / TRIGGERED / FINISHED / CANCELLED，
+            #   没有 "FILLED" 这个词。
+            #   于是「地板单已成交」的 status 是 FINISHED，会掉进下面
+            #   「未知状态 → 按不在处理」的分支被读成 GONE —— 与「撤掉了」
+            #   同一个结论，仓位变了却没人记账。
+            #   FINISHED 表示触发后的真实订单已执行完，actualQty>0 即成交。
+            _fq_algo = float(getattr(cur, "executed_qty", 0.0) or 0.0)
+            if (status == "FINISHED" and _fq_algo > 0) or status in (
+                    "FILLED", "PARTIALLY_FILLED"):
                 # ★★ 这里就是那个 bug 的位置：绝不能再返回「成功」。
                 fq = float(getattr(cur, "executed_qty", 0.0) or 0.0)
                 fp = float(getattr(cur, "avg_price", 0.0) or 0.0)
@@ -1431,7 +1441,8 @@ class LiveExecutor(Executor):
                 return CancelReport(state=FILLED, order=cur, filled_qty=fq,
                                     avg_price=fp,
                                     detail="已成交 status=%s" % status)
-            if status in ("CANCELED", "EXPIRED", "REJECTED"):
+            # CANCELLED 是条件单的双 L 拼法（algoStatus），普通单是 CANCELED
+            if status in ("CANCELED", "CANCELLED", "EXPIRED", "REJECTED"):
                 return CancelReport(state=GONE, order=cur,
                                     detail="已是 %s" % status)
             if getattr(cur, "working", False):
@@ -1457,11 +1468,31 @@ class LiveExecutor(Executor):
         try:
             await self._req("DELETE", "/fapi/v1/algoOrder", p)
         except LiveError as e:
-            # -2013 = 本来就不在（已触发/已撤）：目的达成，按成功处理
+            # ★★ 2026-12-11（生产硬停根因，T244）：-2013「Order does not
+            #   exist」有两种**后果完全相反**的含义 ——
+            #     · 已经触发成交（algo 单从挂单簿消失） → 仓位已变，必须记账
+            #     · 已经撤销 / 过期                       → 仓位未变，可以重挂
+            #
+            #   以前这里一律 return True（"目的达成，按撤单成功处理"），
+            #   于是「已成交」被读成「撤掉了」—— 这正是 12-04 那条 bug
+            #   （旧 bool 把 FILLED 也算成功）在条件单路径上的另一个入口。
+            #
+            #   实证（2026-12-11 07:00:45）：地板单 AI-SLP-1796943618421
+            #   在 46670 成交 → 撤单走到这里 → 上层以为「单撤了、仓还在」
+            #   → 市价平仓被 -2022 拒 → 对账发现「自己地板单平的、漏了回报」
+            #   → CRITICAL + position_mismatch → 硬停（kind=mismatch
+            #   永不自动解除），到 19:00 仍停着。
+            #
+            #   现在返回 False：把「到底成交了没有」交给调用方去查真实终态。
+            #   cancel_order_report 会按 clientAlgoId 查 algoStatus，
+            #   FINISHED 且 actualQty>0 判 FILLED，CANCELED 判 GONE。
+            #   代价只是多一次查询，换的是「绝不把成交读成撤单」。
             if "-2013" in str(e) or "Order does not exist" in str(e):
-                logger.info("[实盘] 条件单已不在（%s），按撤单成功处理",
-                            order_id or client_id)
-                return True
+                logger.info(
+                    "[实盘] 条件单查不到（%s）—— 已触发成交与已撤销都可能，"
+                    "不当作撤单成功，交由调用方核实终态",
+                    order_id or client_id)
+                return False
             logger.debug("[实盘] 撤条件单失败 %s：%s",
                          order_id or client_id, e)
             return False

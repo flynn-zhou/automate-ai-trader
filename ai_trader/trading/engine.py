@@ -13958,6 +13958,27 @@ class DecisionEngine:
         st = getattr(self, "_system_stop", None)
         return st if isinstance(st, dict) else {}
 
+    def _fallback_system_stop_cid(self) -> str:
+        """状态里没有 cid 时，按当前仓的 entry_ts 反推地板单 client_id。
+
+        ★ 为什么要兜底（2026-12-11 T244）：cid 是本轮才写进
+          `_system_stop` 的。在此之前挂出的地板单、以及重启后从内存
+          重建出来的状态，都没有这个字段 —— 不兜底就又回到「撤单不带
+          client_id → 已成交被读成查不到」那条老路。
+          地板单 id 是确定性的 AI-SLP-<entry_ts>（见模块级
+          `_system_stop_cid`），所以只要还有仓位就能反推出来。
+          没有仓位时返回空串：那时交易所上本就不该有这张单。
+        """
+        try:
+            p = getattr(self, "pos", None)
+            if not p:
+                return ""
+            ts = (p.get("entry_ts") if isinstance(p, dict)
+                  else getattr(p, "entry_ts", 0))
+            return _system_stop_cid(ts) if ts else ""
+        except Exception:                                # noqa: BLE001
+            return ""
+
     async def _cancel_system_stop_order(self, why: str = "") -> None:
         """撤掉策略仓的地板单。不抛（reduceOnly 开不出反向仓）。
 
@@ -13973,17 +13994,33 @@ class DecisionEngine:
             · FILLED              → ★ 仓位已经变了，必须立刻记账并通知对账
             · FAILED              → 清记录让下一轮重挂（不卡在旧 id）
         """
-        oid = str(self._system_stop_state().get("oid") or "")
+        _st = self._system_stop_state()
+        oid = str(_st.get("oid") or "")
         if not oid:
             self._system_stop = {}
             return
+        # ★★ 2026-12-11（T244）：撤单**必须**带 client_id。
+        #   地板单是条件单，交易所没有「按 algoId 单查」的接口；
+        #   query_order 只有拿到 clientAlgoId 才能去 /fapi/v1/algoOrder
+        #   取到 algoStatus。不带的话它会命中 `if not client_id: return None`，
+        #   把「已经成交」误判成「查不到 = 撤单成功」→ 下面的 rep.filled
+        #   分支永远不可达 → 上层去市价平一个已经平掉的仓 → -2022 →
+        #   对账判定「自己地板单平的、漏了回报」→ mismatch 硬停。
+        #   07:00:45 那次就是这么停的，到 19:00 仍停着。
+        try:
+            cid = (str(_st.get("cid") or "")
+                   or self._fallback_system_stop_cid())
+        except Exception:                                # noqa: BLE001
+            # 取不到 cid 也不能让撤单路径抛异常（那时连「已成交」都查不了）；
+            # 退化成空串 = 老行为，至少不放大事故。
+            cid = str(_st.get("cid") or "")
 
         rep = None
         err = ""
         fn_rep = getattr(self.ex, "cancel_order_report", None)
         try:
             if fn_rep is not None:
-                rep = await fn_rep(order_id=oid)
+                rep = await fn_rep(order_id=oid, client_id=cid)
             else:
                 # 执行器没有三态接口（纸面/替身）：退回 bool，
                 # 但**不许**假装知道它有没有成交。
@@ -14409,7 +14446,14 @@ class DecisionEngine:
                                  "%.2f / %.6f：%s" % (stop, qty, err or "无返回 id"))
             self._system_stop = {}
             return
-        self._system_stop = {"oid": oid, "px": stop_q, "qty": qty}
+        # ★★ 2026-12-11（T244）：必须把 client_id 一起存下来。
+        #   地板单是**条件单**，交易所没有「按 algoId 单查」的接口，
+        #   撤单时若只给 order_id，query_order 拿不到 clientAlgoId，
+        #   会走 `if not client_id: return None` 直接判「查不到」。
+        #   于是「已经成交」被读成「撤单成功、仓还在」—— 07:00:45 的硬停。
+        #   cid 就在上面 30 行处算好了（_system_stop_cid(entry_ts)），
+        #   以前只用于日志和清扫，唯独没进状态。
+        self._system_stop = {"oid": oid, "px": stop_q, "qty": qty, "cid": cid}
         logger.warning("[地板] 交易所侧地板单已挂 %s %s %.6f 触发 %.2f（%s）",
                        oid, close_side, qty, stop, cid)
         try:

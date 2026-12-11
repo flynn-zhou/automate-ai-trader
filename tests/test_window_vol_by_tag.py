@@ -6,7 +6,8 @@
 守的是四件事：
   1. 不传 `vol_mult_by_tag` 时行为**逐字不变**（老调用点与老结论不许被悄悄改掉）；
   2. 反转用较低门槛时，反转类 tag 能开出窗口，而突破类仍被 3.0 卡住；
-  3. 生产常数 `WINDOW_VOL_MULT_BY_TAG` 是「突破 3.0 / 反转 1.5」；
+  3. 生产常数 `WINDOW_VOL_MULT_BY_TAG` 是「突破 2.2 / 反转 1.2」
+     （2026-12-10 审计后在**干净口径**上按窗口数等价换算，原为 3.0 / 1.5）；
   4. 反转**不是不要量** —— 门槛设 0.0 与设 3.0 的窗口集合必须不同（证明门槛真的
      在起作用），否则「无脑放行」会被误当成「反转不需要量」。
 """
@@ -90,9 +91,12 @@ def test_分tag门槛只影响列出的tag() -> None:
                   vol_mult_by_tag=by_tag) == 1
 
 
-def test_生产常数是突破3反转1点5() -> None:
-    assert P.WINDOW_VOL_MULT_BY_TAG[P.TAG_BREAKOUT] == 3.0
-    assert P.WINDOW_VOL_MULT_BY_TAG[P.TAG_REVERSAL] == 1.5
+def test_生产常数是干净口径标定值() -> None:
+    """2026-12-10：原 3.0 / 1.5 是在「含突破根之后 2h 量」的泄漏口径上拟合的，
+    生产改 `vol_future=0` 后按窗口数等价换算成 2.2 / 1.2，见
+    `pending_plan.WINDOW_VOL_MULT` 的注释。"""
+    assert P.WINDOW_VOL_MULT_BY_TAG[P.TAG_BREAKOUT] == 2.2
+    assert P.WINDOW_VOL_MULT_BY_TAG[P.TAG_REVERSAL] == 1.2
     # 反转必须**低于**突破：这是用户口径的全部要点
     assert (P.WINDOW_VOL_MULT_BY_TAG[P.TAG_REVERSAL]
             < P.WINDOW_VOL_MULT_BY_TAG[P.TAG_BREAKOUT])
@@ -101,13 +105,13 @@ def test_生产常数是突破3反转1点5() -> None:
 def test_反转不是不要量_门槛仍会挡掉低量() -> None:
     """★ 回归：把「反转不需要量」误解成「无脑放行」会被这条抓住。
 
-    反转门槛 1.5 时，量比 1.4 必须被挡；量比 1.6 必须放行。
+    反转门槛 1.2 时，量比 1.1 必须被挡；量比 1.3 必须放行。
     两者只差 0.2，证明门槛真的在起作用而不是形同虚设。
     """
     by_tag = P.WINDOW_VOL_MULT_BY_TAG
-    assert _count(P.TAG_REVERSAL, "UP", 140.0,
+    assert _count(P.TAG_REVERSAL, "UP", 110.0,
                   vol_mult_by_tag=by_tag) == 0
-    assert _count(P.TAG_REVERSAL, "UP", 160.0,
+    assert _count(P.TAG_REVERSAL, "UP", 130.0,
                   vol_mult_by_tag=by_tag) == 1
 
 
@@ -133,5 +137,7 @@ def test_默认provider返回常态表() -> None:
     obj = S.PlanSource.__new__(S.PlanSource)
     obj.vol_by_tag_provider = (lambda: dict(P.WINDOW_VOL_MULT_BY_TAG))
     assert obj.vol_by_tag_provider() == P.WINDOW_VOL_MULT_BY_TAG
-    assert obj.vol_by_tag_provider() == {P.TAG_BREAKOUT: 3.0,
-                                         P.TAG_REVERSAL: 1.5}
+    # 硬写数值（而不是引用常量）是刻意的：这条测试的意义就是
+    # 「有人偷偷改了常量」时立刻变红。2026-12-10 随之更新为干净口径标定值。
+    assert obj.vol_by_tag_provider() == {P.TAG_BREAKOUT: 2.2,
+                                         P.TAG_REVERSAL: 1.2}

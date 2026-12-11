@@ -77,7 +77,7 @@ def test_bucket_rows_takes_first_open_and_last_close():
         (T0,         100.0, 110.0, 90.0, 105.0, 10.0),
         (T0 + IV_15M, 105.0, 130.0, 95.0, 120.0, 20.0),
     ]
-    out = ING._bucket_rows(rows, IV_30M)
+    out = ING._bucket_rows(rows, IV_30M, IV_15M)
     assert len(out) == 1
     got = out[0]
     assert got[0] == T0           # 桶键对齐到 30m 边界
@@ -90,7 +90,7 @@ def test_bucket_rows_high_is_max_and_low_is_min():
         (T0,          100.0, 110.0, 90.0,  105.0, 10.0),
         (T0 + IV_15M, 105.0, 130.0, 95.0,  120.0, 20.0),
     ]
-    out = ING._bucket_rows(rows, IV_30M)
+    out = ING._bucket_rows(rows, IV_30M, IV_15M)
     assert out[0][2] == 130.0     # h = max（不是末根）
     assert out[0][3] == 90.0      # l = min（不是末根）
 
@@ -100,7 +100,7 @@ def test_bucket_rows_sums_volume():
         (T0,          100.0, 110.0, 90.0, 105.0, 10.0),
         (T0 + IV_15M, 105.0, 130.0, 95.0, 120.0, 25.0),
     ]
-    out = ING._bucket_rows(rows, IV_30M)
+    out = ING._bucket_rows(rows, IV_30M, IV_15M)
     assert out[0][5] == 35.0      # v = sum，不是 max 也不是末根
 
 
@@ -110,7 +110,7 @@ def test_bucket_rows_none_volume_counts_as_zero():
         (T0,          100.0, 110.0, 90.0, 105.0, None),
         (T0 + IV_15M, 105.0, 130.0, 95.0, 120.0, 7.0),
     ]
-    out = ING._bucket_rows(rows, IV_30M)
+    out = ING._bucket_rows(rows, IV_30M, IV_15M)
     assert out[0][5] == 7.0
 
 
@@ -120,7 +120,7 @@ def test_bucket_rows_two_15m_per_30m_bucket():
     for i in range(4):
         ts = T0 + i * IV_15M
         rows.append((ts, 100.0 + i, 101.0 + i, 99.0 + i, 100.5 + i, 1.0))
-    out = ING._bucket_rows(rows, IV_30M)
+    out = ING._bucket_rows(rows, IV_30M, IV_15M)
     assert len(out) == 2
     assert [r[0] for r in out] == [T0, T0 + IV_30M]
     assert out[0][4] == 101.5     # 第 2 根的 c
@@ -140,8 +140,8 @@ def test_bucket_rows_order_matters_and_is_ascending_only():
         (T0,          100.0, 110.0, 90.0, 105.0, 10.0),
         (T0 + IV_15M, 105.0, 130.0, 95.0, 120.0, 20.0),
     ]
-    good = ING._bucket_rows(asc, IV_30M)[0]
-    bad = ING._bucket_rows(list(reversed(asc)), IV_30M)[0]
+    good = ING._bucket_rows(asc, IV_30M, IV_15M)[0]
+    bad = ING._bucket_rows(list(reversed(asc)), IV_30M, IV_15M)[0]
     assert good[1] == 100.0 and good[4] == 120.0
     # 反序之后 open/close 都换了，但结果依然是「合法」的 bar —— 这就是坑
     assert bad[1] == 105.0 and bad[4] == 105.0

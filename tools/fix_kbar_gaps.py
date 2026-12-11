@@ -112,7 +112,10 @@ def build_rows(con, symbol: str, interval_ms: int, buckets: list) -> list:
     from tools.ingest_kbar import _bucket_rows
 
     src = _source_rows(con, symbol)
-    agg = _bucket_rows(src, int(interval_ms))
+    # 源周期就是本工具读的那一层（SOURCE_IV）；末桶不完整会被丢掉 ——
+    # 那些桶本来就只在 `find_gaps` 的 partial 里报告，不该被补进来。
+    _gaps: list = []
+    agg = _bucket_rows(src, int(interval_ms), SOURCE_IV, gaps=_gaps)
     want = set(int(b) for b in buckets)
     return [r for r in agg if int(r[0]) in want]
 

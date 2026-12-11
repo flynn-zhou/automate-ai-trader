@@ -112,14 +112,14 @@ def test_expansion_before_the_breakout_bar_counts():
     assert len(wins) == 1, "前一根放量应算「附近放量」"
 
 
-def test_expansion_after_the_breakout_bar_counts():
-    """放量在**后一根**也算 —— 但这是**生产侧显式保留**的旧语义。
+def test_expansion_after_the_breakout_bar_counts_only_when_leak_is_requested():
+    """放量在**后一根**：只有显式要求偷未来时才成立 —— 生产**不再**这样。
 
-    ★ LA1（2026-12-08 审计）：`build_open_windows` 的 `vol_future` 默认已改成 0
-      （只看突破根收盘时已知的量，回测/标定默认拿干净口径）。
-      生产侧（`plan_source`）**显式**传 `vol_future=WINDOW_VOL_NEAR` 保留用户
-      当初定的「附近放量」，所以那条语义仍然成立，只是不再是谁都默默继承的默认。
-      这里显式传 `vol_future=vol_near` 才代表生产口径 —— 下一行断言干净口径不开窗。
+    ★ LA1 收口（2026-12-10 审计）：原来这条测试说「生产侧显式传
+      `vol_future=WINDOW_VOL_NEAR` 保留旧语义」。生产已经改成 `vol_future=0`，
+      所以下面「干净口径不开窗」那一条才是现在的生产行为；
+      `vol_future=1` 那条只剩**对照**价值：它证明这个开关真的能造出窗口，
+      也证明上一条的绿不是因为数据对开关不敏感。
     """
     vols = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 100.0]
     tags = _tags_for(5, len(vols))
@@ -128,9 +128,9 @@ def test_expansion_after_the_breakout_bar_counts():
     # 干净口径（回测默认）：后一根的量当时还不知道，不许开窗。
     assert len(_build(vols, tags, **kw)) == 0, \
         "后一根的放量不该让窗口成立（回测口径）"
-    # 生产口径（显式向后再看 vol_near 根）：附近放量成立。
+    # 旧生产口径（显式向后再看 vol_near 根）—— 只作对照，2026-12-10 起生产不用。
     assert len(_build(vols, tags, vol_future=1, **kw)) == 1, \
-        "生产口径下后一根放量应算「附近放量」"
+        "对照口径下后一根放量应算「附近放量」（证明开关有效）"
 
 
 def test_vol_near_zero_ignores_neighbours():
@@ -175,9 +175,15 @@ def test_reversal_ignored_when_not_in_start_tags():
 # ------------------------------------------------------------------ 常量
 
 def test_production_constants_are_the_calibrated_values():
-    """生产常数必须等于回测夹出来的那一组 —— 防止有人手改成未验证的值。"""
-    assert P.WINDOW_VOL_MULT == 3.0, "门槛 = 3 倍最近均量（用户口径）"
-    assert P.WINDOW_VOL_NEAR == 2, "附近 = 前后各 2 根 1h（回测均 R 最高）"
+    """生产常数必须等于标定夹出来的那一组 —— 防止有人手改成未验证的值。
+
+    ★ 2026-12-10：`WINDOW_VOL_MULT` 由 3.0 改成 2.2。原来的 3.0 是在
+      「含突破根之后 2h 量」的泄漏口径上夹出来的；生产改 `vol_future=0` 后
+      按窗口数等价换算成 2.2（生产数据：leaked 3.0 → 23 窗口，
+      clean 2.2 → 23 窗口，重合 20/23）。详见 `pending_plan.WINDOW_VOL_MULT`。
+    """
+    assert P.WINDOW_VOL_MULT == 2.2, "干净口径下的等价门槛（原 3.0 带泄漏）"
+    assert P.WINDOW_VOL_NEAR == 2, "「附近」半径 2 根 1h（vol_future=0 后即 [i-2, i]）"
     assert P.WINDOW_VOL_WIN == 24, "参考窗口 = 前 24 小时"
     assert P.TAG_BREAKOUT in P.WINDOW_START_TAGS
     assert P.TAG_REVERSAL in P.WINDOW_START_TAGS

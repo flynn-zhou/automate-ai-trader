@@ -50,9 +50,11 @@
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import json
 import os
 import sys
+from typing import Optional
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -193,7 +195,8 @@ def _last_ts(kbar_db: str, symbol: str, interval_ms: int) -> int:
     return int(row[0]) if row and row[0] else 0
 
 
-def _agg_from_1m(market_db: str, interval_ms: int) -> list:
+def _agg_from_1m(market_db: str, interval_ms: int,
+                 gaps: Optional[list] = None) -> list:
     """从 market.db 的 `bars` 表按 1m 聚合成任意周期。
 
     ## 为什么不用 build.load_1m_as_15m
@@ -215,10 +218,13 @@ def _agg_from_1m(market_db: str, interval_ms: int) -> list:
             "WHERE interval_ms=60000 ORDER BY open_time").fetchall()
     finally:
         con.close()
-    return _bucket_rows(rows, interval_ms)
+    # 源周期是 1m。末桶不完整会被丢掉 —— 见 `_bucket_rows` 的 docstring：
+    # 那正是「半根 K 当完整 K 入库 → 下游在没走完的 K 上出信号」的入口。
+    return _bucket_rows(rows, interval_ms, 60_000, gaps=gaps)
 
 
-def _bucket_rows(rows, interval_ms: int) -> list:
+def _bucket_rows(rows, interval_ms: int, src_interval_ms: int,
+                 gaps: Optional[list] = None) -> list:
     """把任意更小周期的 bar 行按 interval_ms 桶对齐成更大周期。
 
     契约：rows 必须**按 ts 升序**（调用方的 SQL 都带 ORDER BY）。
@@ -227,12 +233,60 @@ def _bucket_rows(rows, interval_ms: int) -> list:
 
     这是 30m 层的基础（30m = 2 根 15m），也是 1m 那条老路的实现。
     抽出来是因为「聚合」这件事只该有一份实现：两份就会有一份先被修。
+
+    ★★ 2026-12-10 审计修复（前视）：**不完整的桶不许当成完整 K 线交出去**
+
+        `src_interval_ms` 必须显式传、不给默认值 —— 桶里该有几根子 K
+        完全由「目标周期 ÷ 源周期」决定。给它默认值就等于允许调用方
+        忘了说自己喂的是什么，而忘了说的后果是「完整性检查静默失效」。
+
+        为什么必须区分「末桶」和「中间桶」（本次修复的核心）：
+
+        · **末桶不完整 → 丢弃**。
+          子 K 还在陆续到达，这个桶只是「眼下拼到一半」。把它当成一根
+          完整 K 线写进演化层，它就正好是序列的**最后一根**，而下游
+          `detect_all` 会逐根扫到它、`close_ms` 由 `bar.ts + 周期` 算出
+          —— 落在**未来**。于是形态在 K 线根本没走完的时候就被判成立。
+          这是唯一能把本系统「bar 级无前视」变成「有前视」的路径
+          （2026-12-10 审计实证：1564 次截断不变性判定、0 泄漏，
+          前提正是入库的全是已收盘 K）。
+          丢掉的代价只有一根：下次运行数据到齐了自然补上；
+          永远到不齐的话 `fix_kbar_gaps.find_gaps()` 会列进 partial。
+
+        · **中间桶不完整 → 保留，但必须上报**（参数 `gaps`）。
+          中间桶缺子 K 不是「还没到」，而是**数据空洞**（喂数中断、
+          库被清过）。这时既不能丢（丢了就是静默跳根，中间少一根 K
+          谁也不会知道），也不能当完整（h/l 偏低、成交量偏小）。
+          按本仓库既有纪律：不许静默过滤，也不许静默放过 ——
+          保留原样，把「这个桶只有 have/need 根」记进 gaps 交调用方决定。
+
+        Args:
+            rows: 子周期行，`(ts, o, h, l, c, v)`，**按 ts 升序**。
+            interval_ms: 目标周期。
+            src_interval_ms: `rows` 自己的周期。必须整除 `interval_ms`。
+            gaps: 传入一个 list 就地追加诊断项（不传则不上报）。每项形如
+                `{"kind": "trailing_dropped"|"interior_partial",
+                  "bucket_ts": int, "have": int, "need": int}`。
+
+        Returns:
+            已收盘的完整桶，升序。
     """
     interval_ms = int(interval_ms)
+    src_interval_ms = int(src_interval_ms)
+    if src_interval_ms <= 0:
+        raise ValueError("源周期必须 > 0（拿到 %r）" % (src_interval_ms,))
+    if interval_ms % src_interval_ms:
+        raise ValueError(
+            "目标周期 %d 不是源周期 %d 的整数倍 —— 桶里该有几根子 K 无法确定"
+            % (interval_ms, src_interval_ms))
+    need = interval_ms // src_interval_ms
+
     buckets = {}
     order = []
+    counts = {}
     for ts, o, h, l, c, v in rows:
         k = (int(ts) // interval_ms) * interval_ms
+        counts[k] = counts.get(k, 0) + 1
         if k not in buckets:
             buckets[k] = [k, float(o), float(h), float(l), float(c), float(v or 0)]
             order.append(k)
@@ -242,10 +296,27 @@ def _bucket_rows(rows, interval_ms: int) -> list:
             b[3] = min(b[3], float(l))
             b[4] = float(c)
             b[5] += float(v or 0)
+
+    # ---- 末桶不完整 → 丢弃（见 docstring：这是前视的唯一入口）----
+    if order and counts[order[-1]] < need:
+        tail = order.pop()
+        buckets.pop(tail)
+        if gaps is not None:
+            gaps.append({"kind": "trailing_dropped", "bucket_ts": tail,
+                         "have": counts[tail], "need": need})
+
+    # ---- 中间桶不完整 → 保留 + 上报（数据空洞，不许静默）----
+    if gaps is not None:
+        for k in order:
+            if counts[k] < need:
+                gaps.append({"kind": "interior_partial", "bucket_ts": k,
+                             "have": counts[k], "need": need})
+
     return [buckets[k] for k in order]
 
 
-def _agg_from_kbar_15m(kbar_db: str, symbol: str, interval_ms: int) -> list:
+def _agg_from_kbar_15m(kbar_db: str, symbol: str, interval_ms: int,
+                       gaps: Optional[list] = None) -> list:
     """把 kbar.db 里**已落库的 15m 演化行**合成更大周期（30m / 1h）。
 
     ## 为什么需要这条路，而不是继续用市场库的 1m
@@ -277,7 +348,8 @@ def _agg_from_kbar_15m(kbar_db: str, symbol: str, interval_ms: int) -> list:
             (symbol,)).fetchall()
     finally:
         con.close()
-    return _bucket_rows(rows, interval_ms)
+    # 源周期是 15m；末桶（半根 30m / 半根 1h）同样丢弃。
+    return _bucket_rows(rows, interval_ms, 900_000, gaps=gaps)
 
 
 def _norm_bar(b):
@@ -313,7 +385,42 @@ def _as_fact_bars(bars):
     return [dict(b._asdict()) for b in bars]
 
 
-def _load_bars(args, since_ts: int, warmup_bars: int = 0):
+def _report_gaps(gaps, label: str) -> str:
+    """把 `_bucket_rows` 报上来的不完整桶翻译成一行可读结论。
+
+    为什么要单独一个函数：这两种桶的**处置完全不同**，混在一行里读不出来。
+
+    · `trailing_dropped`：正常现象。子 K 还在到，这一桶就是没走完，
+      丢掉是对的（下次补上）。写一行就够，不该刷告警。
+    · `interior_partial`：**数据空洞**。这个桶再也等不到子 K 了，
+      里面那根 K 的 h/l/量 永久偏小。必须显式喊，否则下游只会看到
+      一根「看起来合法」的 K —— 本仓库最贵的一类 bug。
+    """
+    if not gaps:
+        return ""
+    tail = [g for g in gaps if g.get("kind") == "trailing_dropped"]
+    hole = [g for g in gaps if g.get("kind") == "interior_partial"]
+
+    def _h(ts):
+        return _dt.datetime.fromtimestamp(int(ts) / 1000).strftime("%m-%d %H:%M")
+
+    out = []
+    for g in tail:
+        out.append("末桶未走完 → 已丢弃（%s：%d/%d 根子 K）"
+                   % (_h(g["bucket_ts"]), g["have"], g["need"]))
+    if hole:
+        out.append("✗ %s 有 %d 个桶子 K 不全（数据空洞，已按原样保留）："
+                   % (label, len(hole)))
+        for g in hole[:5]:
+            out.append("    %s 只有 %d/%d 根"
+                       % (_h(g["bucket_ts"]), g["have"], g["need"]))
+        if len(hole) > 5:
+            out.append("    …其余 %d 个（见 logs）" % (len(hole) - 5))
+    return "\n".join(out)
+
+
+def _load_bars(args, since_ts: int, warmup_bars: int = 0,
+               gaps: Optional[list] = None):
     """取输入 bar。返回 (新增 bar, 含预热的历史 bar, note)。
 
     **两个列表必须分清**：
@@ -334,11 +441,17 @@ def _load_bars(args, since_ts: int, warmup_bars: int = 0):
         native = []
         print("⚠ 读原生 %s 失败：%s" % (L.period_label(args.interval_ms), e))
 
+    #: 聚合诊断（不完整的桶）。由调用方传入 list 就地填充 ——
+    #: 见 `_bucket_rows` 的 docstring：这是「半根 K」这条前视入口的唯一指纹。
+    #: 不用「返回四元组」是为了不破坏已有调用点对 (new, warm, note) 的约定。
+    if gaps is None:
+        gaps = []
     if args.from_kbar_15m:
         # 显式指定的来源优先于「原生」判断：调用方说要什么就给什么。
         # 30m 在 market.db 里没有原生 bar，而 1m 又不够预热，只有这条路。
         try:
-            bars = _agg_from_kbar_15m(args.kbar_db, args.symbol, args.interval_ms)
+            bars = _agg_from_kbar_15m(args.kbar_db, args.symbol,
+                                      args.interval_ms, gaps=gaps)
             note = "kbar.db 15m 聚合为 %s（%d 根）" % (
                 L.period_label(args.interval_ms), len(bars))
         except Exception as e:
@@ -349,11 +462,22 @@ def _load_bars(args, since_ts: int, warmup_bars: int = 0):
         bars = native
     elif args.from_1m:
         try:
-            bars = _agg_from_1m(args.market_db, args.interval_ms)
+            bars = _agg_from_1m(args.market_db, args.interval_ms, gaps=gaps)
             note = "market.db 1m 聚合为 %s（%d 根）" % (
                 L.period_label(args.interval_ms), len(bars))
         except Exception as e:
             bars, note = [], "1m 聚合失败：%s" % e
+        # ★★ 2026-12-10 审计（P2）：**来源降级必须喊出来，不能只写在 note 里**。
+        #
+        #   走到这里意味着「原生 bar 不够用（<100 根或根本不存在）」，
+        #   于是改从 1m 现拼。这不是等价替换：
+        #     · 1m 库有空洞 → 拼出来的桶会缺子 K（见 `_bucket_rows`）
+        #     · 5m 的 h/l/量 从此由聚合而来，与原生 5m 的统计口径不再逐根相同
+        #   而 note 那行和正常情况长得一样，日志里翻不出「今天换口径了」。
+        #   所以这里额外打一条显式告警 + 记一行风控。
+        if native:
+            print("⚠ 来源降级：%s 的原生 bar 只有 %d 根（<=100），改用 1m 聚合"
+                  % (L.period_label(args.interval_ms), len(native)))
     else:
         bars = native
         note = "market.db 原生（稀疏，%d 根）" % len(bars)
@@ -431,15 +555,21 @@ def main() -> int:
         print("--force：输入窗口往前推 %d 根，重算已算过的区间（since 本身不变）"
               % L.EMA_WARMUP_BARS)
 
+    #: 聚合时不完整的桶 —— 见 `_load_bars` / `_bucket_rows`。
+    _gaps: list = []
     try:
         bars, warm_bars, note = _load_bars(args, load_since,
-                                           warmup_bars=L.EMA_WARMUP_BARS)
+                                           warmup_bars=L.EMA_WARMUP_BARS,
+                                           gaps=_gaps)
     except InputSourceMissing as e:
         # 「没东西可跑」必须是失败。以前这里静默继续，于是 5m 停了 7 天
         # 而每小时任务都报成功（见 InputSourceMissing 注释）。
         print("✗ %s" % e)
         return 2
     print("输入来源：%s" % note)
+    _rep = _report_gaps(_gaps, label)
+    if _rep:
+        print(_rep)
     print("新增 bar：%d 根" % len(bars))
     if len(warm_bars) > len(bars):
         print("预热窗口：额外带上 %d 根历史（lines 层算 EMA 用，不落新行）"

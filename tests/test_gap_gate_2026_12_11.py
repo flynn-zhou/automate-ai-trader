@@ -49,9 +49,16 @@ def _ctx(h1):
 
 # ---------------------------------------------------------------- 开关
 
-def test_shipped_threshold_is_1_2_for_both():
-    assert P.gap_gate_threshold(P.KIND_EMA_REJECT) == 1.2
+def test_shipped_thresholds_are_separate_per_kind():
+    """★ 两条分开定价：EMA 取**平台中点** 1.5，三引线取**下坡顶端** 1.2。
+
+    EMA 1.10~1.95 是逐位相同的 30 笔 → 取中点最抗漂移；
+    三引线 1.10~1.50 是单调下坡（t 2.23→0.82）→ 取低端，1.2 与 1.1 逐位相同。
+    """
+    assert P.gap_gate_threshold(P.KIND_EMA_REJECT) == 1.5
     assert P.gap_gate_threshold(P.KIND_WICKS) == 1.2
+    assert (P.gap_gate_threshold(P.KIND_EMA_REJECT)
+            != P.gap_gate_threshold(P.KIND_WICKS))
 
 
 def test_mirror_name_resolves_to_base():

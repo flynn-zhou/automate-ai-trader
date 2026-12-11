@@ -56,13 +56,26 @@ def _bars(n=12, space=SPACE):
     return [_B(i * space, 100.0, 101.0, 99.0, 100.0) for i in range(n)]
 
 
-def _run(monkeypatch, kind, space=SPACE, n=12):
+def _enable(monkeypatch, *kinds):
+    """显式打开整点闸。
+
+    ★ 2026-12-11：这道闸**生产上已整体停用**（`HOUR_CLOSE_GATE = {}`）。
+      本文件验的是**机制**，所以自己打开 —— 绝不能依赖生产当前配置，
+      否则生产一关闸，整份测试就集体静默失效。
+    """
+    for k in kinds:
+        monkeypatch.setitem(P.HOUR_CLOSE_GATE, k, True)
+
+
+def _run(monkeypatch, kind, space=SPACE, n=12, gated=True):
     """跑一遍 detect_all，返回 stats。形态恒不成立 —— 只数闸门拒绝。
 
-    ★ 2026-12-11：关掉 1h 间距闸（`GAP_GATE_PCT`）。它排在本闸之前，
-      而本文件的夹具没有 1h 数据 —— 不关就只会看到 `no_h1_gap`。
+    ★ 关掉 1h 间距闸（`GAP_GATE_PCT`）：它排在本闸之前，而本文件夹具没有
+      1h 数据 —— 不关就只会看到 `no_h1_gap`。
     """
     monkeypatch.setattr(P, "GAP_GATE_PCT", {})
+    if gated:
+        _enable(monkeypatch, kind)
     monkeypatch.setitem(
         P.DETECTORS, kind, lambda i, ctx, params, d: (None, "fake_no_shape"))
     ctx = _Ctx(_bars(n, space), space)
@@ -73,23 +86,27 @@ def _run(monkeypatch, kind, space=SPACE, n=12):
 
 # ---------------------------------------------------------------- 开关本身
 
-def test_5m_kinds_are_gated():
-    """三引线、倒V 是 5m 形态，整点占比高于基线（1.33x / 2.00x）→ 套闸。"""
-    assert P.hour_close_gate_enabled(P.KIND_WICKS) is True
-    assert P.hour_close_gate_enabled(P.KIND_INVERSE_V) is True
+def test_gate_is_disabled_by_default():
+    """★ 2026-12-11 用户裁决「整点闸去掉」→ 出厂配置必须是**全关**。
+
+    停用理由见 `HOUR_CLOSE_GATE` 上方注释：它与 1h 间距闸对三引线串联，
+    会把它压到 1 单/月；而证据强度（t=0.40）远弱于间距闸（t=2.86）。
+
+    历史沿革（曾开过、又关掉）：三引线 1.33x、倒V 2.00x 的整点占比曾支持
+    套闸；EMA 是 0.40x（低于基线）当时就没套。现在统一归零。
+    """
+    for k in (P.KIND_WICKS, P.KIND_INVERSE_V, P.KIND_EMA_REJECT):
+        assert P.hour_close_gate_enabled(k) is False, k
+    assert not P.HOUR_CLOSE_GATE
 
 
-def test_ema_is_not_gated():
-    """★ EMA 的整点占比是 0.40x（**低于** 25% 基线），套闸会砍掉它的信号分布。"""
-    assert P.hour_close_gate_enabled(P.KIND_EMA_REJECT) is False
-
-
-def test_mirror_name_resolves_to_base():
+def test_mirror_name_resolves_to_base(monkeypatch):
     """★ ZERO-8 同款地雷：镜像版**全名**必须归一化到基准 kind。
 
     `HOUR_CLOSE_GATE.get(全名, False)` 会对镜像版取到默认值 False，
     于是「同一个形态，基准版受闸、镜像版免闸」—— 与声明相反且不报错。
     """
+    _enable(monkeypatch, P.KIND_WICKS)
     mirror = "上涨三引线假突破限价单"
     assert mirror != P.KIND_WICKS
     assert P.hour_close_gate_enabled(mirror) is True
@@ -113,6 +130,7 @@ def test_gated_kind_drops_non_hour_close_bars(monkeypatch):
 def test_hour_close_bar_passes_the_gate(monkeypatch):
     """只放 1 根、且它踩在整点收盘上 → 不该被整点闸挡。"""
     monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # 本测试只验整点闸
+    _enable(monkeypatch, P.KIND_WICKS)
     bars = [_B(3_300_000, 100.0, 101.0, 99.0, 100.0)]
     monkeypatch.setitem(
         P.DETECTORS, P.KIND_WICKS, lambda i, ctx, params, d: (None, "fake_no_shape"))
@@ -124,7 +142,8 @@ def test_hour_close_bar_passes_the_gate(monkeypatch):
 
 def test_ungated_kind_has_no_hour_close_stats(monkeypatch):
     """EMA 不套闸 → 统计里**不许**出现 not_hour_close（否则它在被静默砍单）。"""
-    stats = _run(monkeypatch, P.KIND_EMA_REJECT, space=900_000, n=8)
+    stats = _run(monkeypatch, P.KIND_EMA_REJECT, space=900_000, n=8,
+                 gated=False)
     assert not [k for k in stats if k.endswith(":not_hour_close")], stats
 
 
@@ -133,6 +152,7 @@ def test_mirror_direction_is_gated_like_base(monkeypatch):
     monkeypatch.setitem(
         P.DETECTORS, P.KIND_WICKS, lambda i, ctx, params, d: (None, "fake"))
     monkeypatch.setattr(P, "GAP_GATE_PCT", {})   # 本测试只验整点闸
+    _enable(monkeypatch, P.KIND_WICKS)
     ctx = _Ctx(_bars())
     _plans, stats = P.detect_all(ctx, kinds=(P.KIND_WICKS,),
                                  include_mirror=True)

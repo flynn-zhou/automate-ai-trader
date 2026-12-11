@@ -30,6 +30,19 @@ if _ROOT not in sys.path:
 from ai_trader.trading import pending_plan as P    # noqa: E402
 from ai_trader.trading import thesis as T          # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _no_hour_close_gate(monkeypatch):
+    """本文件专测 5m 时钟 / 挂单管线，**与整点收盘闸正交**，统一关闸。
+
+    ★ 2026-12-11：本文件的夹具刻意让形态落在 T0+40 分钟（**不在 15m 网格上**），
+      正是 `test_plan_bar_reads_the_series_named_by_bar_space` 要的边界。
+      而 T0+55（整点收盘那根）恰好落在 15m 网格上，把夹具挪过去会毁掉那条测试。
+      所以不能改夹具，只能在这里显式关闸 —— 闸门本身由
+      `tests/test_hour_close_gate_2026_12_11.py` 专测。
+    """
+    monkeypatch.setattr(P, "HOUR_CLOSE_GATE", {})
+
 M5 = 300_000
 M15 = T.BAR_INTERVAL_MS
 H1 = 3_600_000

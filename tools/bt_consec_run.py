@@ -104,7 +104,7 @@ def build_windows(hours, tag_of, line_of, *, rule, thr_by_tag, vol_win,
             if not crossed:
                 continue
             ref = refs[i]
-            if ref <= 0:
+            if rule != "no_vol" and ref <= 0:
                 continue
             thr = float(thr_by_tag.get(tag, 2.2))
             n = run_len(hours, i, down)
@@ -113,7 +113,11 @@ def build_windows(hours, tag_of, line_of, *, rule, thr_by_tag, vol_win,
             lo = max(0, i - int(vol_near))
             peak = max(vols[lo:i + 1])
             run = vols[max(0, i - n + 1):i + 1]
-            if rule == "base":
+            if rule == "no_vol":
+                ok = True                     # 完全不看量
+            elif rule.startswith("vol_"):
+                ok = (peak / ref) >= float(rule[4:].replace("p", "."))
+            elif rule == "base":
                 ok = peak / ref >= thr
             elif rule == "run_max":
                 ok = (max(run) / ref) >= thr
@@ -235,6 +239,22 @@ def _med(xs):
         return 0.0
     m = len(xs) // 2
     return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2.0
+
+
+def hour_close_share(rows, space_ms):
+    """该形态的信号有多少比例踩在整点收盘那根上，与「均匀分布」的基线对比。
+
+    基线 = 1 / 每小时根数（5m 是 1/12=8.3%，15m 是 1/4=25%）。
+    显著高于基线 → 这条形态天然就盯着整点收盘（用户的第二个疑问）。
+    """
+    n = len(rows)
+    if not n:
+        return None
+    hit = sum(1 for r in rows if int(r.get("hcd", 99)) == 0)
+    per_hour = 3_600_000 // int(space_ms)
+    base = 1.0 / per_hour
+    return {"n": n, "hit": hit, "share": hit / n, "base": base,
+            "lift": (hit / n) / base if base else 0.0}
 
 
 def peak_source_stats(hours, tag_of, line_of, thr_by_tag, vol_win, vol_near):
@@ -467,6 +487,9 @@ def main():
         ("只看突破根自己", "run_last_only", 1),
         ("连续段取最大 ≥3根", "run_max", 3),
         ("连续段取均值 ≥3根", "run_mean", 3),
+        ("量能闸全关（完全不看量）", "no_vol", 1),
+        ("量比 ≥0.5", "vol_0p5", 1),
+        ("量比 ≥1.0", "vol_1p0", 1),
         ("连续段取最大 ≥5根", "run_max", 5),
         ("连续段取均值 ≥5根", "run_mean", 5),
     ]
@@ -582,6 +605,49 @@ def main():
               % ("不限（全部信号）", st_all["n"], st_all["net"], st_all["t"],
                  st_all["win"] * 100))
     print("")
+    # ---------------- ⑥ 各形态与整点收盘的相关度 ----------------
+    print("=== ⑥ 三引线 / 倒V / EMA拒绝 是否天然盯着整点收盘 ===")
+    print("%-30s %-6s %8s %10s %8s %7s"
+          % ("形态(基准)", "周期", "信号数", "整点那根", "基线", "倍数"))
+    print("-" * 80)
+    _base_rows = scan(wins, want_n=True, tag_kind=True)
+    for kind in P.ENABLED_KINDS:
+        space = P.BAR_SPACE.get(kind, "15m")
+        seg = [r for r in _base_rows if r.get("_kind") == kind]
+        sh = hour_close_share(seg, P._space_ms(space))
+        if sh is None:
+            print("%-30s %-6s %8d" % (kind[:28], space, 0))
+            continue
+        print("%-30s %-6s %8d %9d%% %7.1f%% %6.2fx"
+              % (kind[:28], space, sh["n"], sh["share"] * 100,
+                 sh["base"] * 100, sh["lift"]))
+    print("  （基线 = 均匀分布时整点那根的占比：5m=8.3%，15m=25%）")
+    print("")
+
+    # ---------------- ⑦ 最近 48 小时的窗口明细 ----------------
+    print("=== ⑦ 最近 48 小时：各口径分别开出几个窗口（看有没有错过行情）===")
+    import time as _tt
+    _cut = int(h1[-1].ts) - 48 * 3_600_000
+    print("%-26s %8s %10s %s" % ("规则", "窗口数", "首段起点", "最近几段(时间/方向)"))
+    for label, rule, min_n in RULES:
+        try:
+            ws3 = build_windows(h1, lambda ts: tag_of.get(int(ts), ("", "")),
+                                line_of, rule=rule, min_n=min_n, **KW)
+        except ValueError:
+            continue
+        recent = [w for w, _n in ws3 if int(w.start_ms) >= _cut]
+        if not recent:
+            print("%-26s %8d %10s %s" % (label, 0, "-", "-"))
+            continue
+        first = min(recent, key=lambda w: int(w.start_ms))
+        _f = _tt.strftime("%m-%d %H:%M", _tt.localtime(int(first.start_ms) / 1000))
+        print("%-26s %8d %10s %s" % (label, len(recent), _f,
+                                     " ".join("%s/%s" % (
+                                         _tt.strftime("%m-%d %H:%M",
+                                                      _tt.localtime(int(w.start_ms) / 1000)),
+                                         w.direction) for w in recent[:6])))
+    print("")
+
     # ---------------- ⑤ 窗口本身的前向行为（不依赖探测器）----------------
     print("=== ⑤ 各量能口径筛出的窗口，前向行为如何（不依赖任何探测器）===")
     print("%-26s %-6s %8s %8s %8s %8s %7s"

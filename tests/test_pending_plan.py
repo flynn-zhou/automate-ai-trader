@@ -795,13 +795,15 @@ def test_detect_all_runs_all_three_kinds():
         assert any(k.startswith(label + ":") for k in stats), (kind, sorted(stats))
 
 
-def test_detect_all_uses_each_patterns_own_direction():
+def test_detect_all_uses_each_patterns_own_direction(monkeypatch):
     """★ 三条的基准方向本来就不同，默认必须各跑各的。
 
     默认扫描跑的是**基准版**，所以统计前缀就是形态原名（「下跌…」）——
     名字看的是语境、不是方向，所以这里必须用 `plan.direction` 判。
     分别跑单条形态，各自的方向必须等于 `PATTERN_SPEC` 里记的基准方向。
     """
+    # ★ 2026-12-11：验的是「各形态跑自己的方向」，与整点闸正交 —— 关闸。
+    monkeypatch.setattr(P, "HOUR_CLOSE_GATE", {})
     # 三引线：做多（下方假突破）
     wick_bars = _wicks_bars() + [flat15(5), flat15(6)]
     wick_ctx = make_ctx(wick_bars, support=[PX] * len(wick_bars))
@@ -1014,8 +1016,10 @@ def test_plan_survives_when_price_has_not_passed_the_trigger():
     assert plan is not None
 
 
-def test_every_detected_plan_is_on_the_correct_side_of_price():
+def test_every_detected_plan_is_on_the_correct_side_of_price(monkeypatch):
     """所有探测器产出的计划，挂单价都在现价的正确一侧。"""
+    # ★ 2026-12-11：验的是挂单方向，与整点闸正交 —— 关闸。
+    monkeypatch.setattr(P, "HOUR_CLOSE_GATE", {})
     bars = _wicks_bars()
     ctx = make_ctx(bars, support=[PX] * len(bars))
     plans, _ = P.detect_all(ctx, kinds=(P.KIND_WICKS,))

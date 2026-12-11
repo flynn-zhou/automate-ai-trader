@@ -218,9 +218,21 @@ class PendingParams:
     #    结构 = 参考引线 A（这一段的最低点，且有下影）
     #          + 中间 0~wick_tolerance_bars 根 A 的 inside bar
     #          + 确认引线 B（有下影，极值回到 A 附近）
-    #   判据**全部是位置关系**，没有「影线占比」这种随振幅缩放的百分比：
-    #   振幅越大比例越小，等于系统性惩罚大波动 K（这正是老实现 0 单的原因）。
+    #   判据**以位置关系为主**。0.35 那道「影线占比」门槛在 2026-11-20 被删过
+    #   （振幅越大比例越小，等于系统性惩罚大波动 K —— 这正是老实现 0 单的原因），
+    #   但 2026-12-04 又加回了 min_wick_ratio=0.10，只作用于 A、B 两根引线。
+    #   ★ 所以「没有百分比」这句不再成立，别看注释、看函数体。
     wick_tolerance_bars: int = 2    # A 与 B 之间最多夹几根 inside bar（用户：容忍 2 根）
+    #: 「参考引线 A 必须是扫出来的新低」时，往前比较几根。
+    #:
+    #: ★★ 2026-12-11 拆出来（T235）。以前这一条复用 `wick_tolerance_bars`：
+    #:   同一个 `tol_bars` 既当「A 与 B 之间允许夹几根 inside bar」，又当
+    #:   「判断 A 是不是扫出新低时往前比较几根」。两个语义毫不相干，
+    #:   于是把 `wick_tolerance_bars` 从 2 调到 3 会**同时**把扫新低窗口
+    #:   从 2 根变成 3 根 —— 「假突破」的定义被静默改写，不报错、日志也看不出，
+    #:   只有形态数量变了。那正是本仓库反复吃亏的「一个参数两个含义」。
+    #: 默认 2 = 拆分前的等价值，行为零变化。
+    sweep_lookback_bars: int = 2
     #: 确认引线的极值要落在参考引线极值的这个距离内（点）= 「同一个流动性口袋」。
     #:
     #: ★ **未验证初值**。标定依据（2026-11-20 实测，11-20 09:50~10:10）：
@@ -2213,7 +2225,8 @@ WICK_CHASE_EVERY_BARS: int = 1
 
 
 def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
-                             direction: str = UP
+                             direction: str = UP, *,
+                             notes: Optional[Dict[str, Any]] = None
                              ) -> Tuple[Optional[Plan], str]:
     """形态 1：三引线假突破（**2026-11-20 用户口径重写**）。
 
@@ -2235,15 +2248,33 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
           一根的 inside bar……然后第4根出现了，第4根确实下引线，条件满足
           开始挂单，第5根入场了！我的意思是容忍 2 根」
 
-    ★★ 为什么不再用「影线 / 整根振幅 ≥ 0.35」这种判据：
-       那个比值**随振幅缩小**。11-20 那组实测：09:50 长下影占比 0.335、
-       10:05 下影 0.199、中间 inside bar 只有 0.24~0.25 —— 三根全部
-       `wick_too_short`，形态被自己的量具排除了（生产 107 天 0 单的直接原因之一）。
-       而 inside bar 天生影线短，用「每根都要长影」筛选等于要求形态里
-       不许出现 inside bar —— 与定义矛盾。现在换成纯位置关系，没有可调百分比。
+    ★★ 影线门槛的现状（2026-12-11 校正 —— 本段以前写「没有可调百分比」，是错的）：
+       0.35 那道门槛在 2026-11-20 被**有意删掉**，理由见下：那个比值**随振幅缩小**。
+       11-20 那组实测：09:50 长下影占比 0.335、10:05 下影 0.199、
+       中间 inside bar 只有 0.24~0.25 —— 三根全部 `wick_too_short`，
+       形态被自己的量具排除（生产 107 天 0 单的直接原因之一）。
+       而 inside bar 天生影线短，「每根都要长影」等于要求形态里不许出现
+       inside bar —— 与定义矛盾。
+
+       ★ 但 2026-12-04 又加回了 `min_wick_ratio = 0.10`（见下方用它的两处代码
+         与那里的长注释）。**只对 A、B 两根引线**生效，中间夹的 inside bar
+         完全不看影线。0.10 不是手感值：上界 0.199（11-20 那根真确认根）、
+         下界 0.047（12-04 17:40 那张 50831.70 的反例），取对数中点。
+
+       ⚠ 所以「纯位置关系、没有百分比」这句话**不再成立**。本 docstring 只描述
+         结构；任何判据以**函数体为准**（这里曾经和实现矛盾过一次）。
 
     ★ 为什么定价不含 inside bar：中间几根的低点必然高于 A 的低点
       （inside bar 的定义），包含进来不改变 min，只会让证据变乱。
+
+    Args:
+        notes: 可选的出参字典。传了就会写入 notes["candidates"]，
+            形如 [(k, reason), ...]，按 k 升序（近 → 远）。
+
+            ★ 为什么要这个口子：返回的 reason 只有一个（最近候选的），
+              而「中间那个候选为什么也不行」对排查同样有价值。
+              拼进返回字符串会让 stats 的键按「候选数 x 原因数」翻倍，
+              所以走这个只读观测口，不污染回传口径。
     """
     space = ctx.space_for(KIND_WICKS)            # 唯一来源，不许硬编码
     series = ctx.series_for(KIND_WICKS)
@@ -2255,6 +2286,8 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
 
     side = _side_for(KIND_WICKS, direction)      # 做多看下影，做空看上影
     tol_bars = max(0, int(params.wick_tolerance_bars))
+    #: 「扫新低」的回看根数。★ 独立参数，**不许**复用 tol_bars（见该字段注释）。
+    sweep_lb = max(0, int(params.sweep_lookback_bars))
     if i - 1 - tol_bars < 0:
         return None, "not_enough_bars"
 
@@ -2301,19 +2334,30 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
 
     # ---- 往前找参考引线 A：先近后远，命中第一根就算
     hit_a = None                                 # (j, inside根数)
-    why = "no_reference_wick"
+    #: ★★ 2026-12-11 修（原注释承认的「记录性缺陷」）：
+    #:   以前 `why` 是**单个变量，每轮被覆盖**，于是失败时返回的是
+    #:   **最远那个候选**（k 最大）的原因 —— 而 k 是「中间夹几根 inside bar」，
+    #:   k 越大离 B 越远、越不相关。
+    #:
+    #:   实盘反例：2026-12-04 17:40 那张三引线，k=0 的 A 是「影线只有 4.7%」
+    #:   (`ref_wick_too_short`)，k=2 的 A 是「中间根不在 A 之内」
+    #:   (`not_inside_bar`) —— 报出来的是后者，于是一个**影线问题
+    #:   在日志里看起来像 inside bar 问题**，排查方向整个错。
+    #:
+    #:   现在按 k 升序记录，返回时取 `why_by_k[0]`（最小 k = 最近 = 最相关）。
+    why_by_k: List[Tuple[int, str]] = []
     for k in range(0, tol_bars + 1):             # k = 中间夹几根 inside bar
         j = i - 1 - k
         if j < 0:
-            why = "not_enough_bars"
+            why_by_k.append((k, "not_enough_bars"))
             continue
         a = series[j]
         wick_a, rng_a = _wick_pct(a, side)
         if rng_a <= 0:
-            why = "zero_range_bar"
+            why_by_k.append((k, "zero_range_bar"))
             continue
         if wick_a <= 0:
-            why = "ref_no_wick"
+            why_by_k.append((k, "ref_no_wick"))
             continue
         # ★ 2026-12-04：参照根（扫出新低那根）是形态的证据本身，
         #   它的影线必须真的「被打回来了」，不能是收盘贴着最低点。
@@ -2322,12 +2366,12 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
         #   实盘反例：2026-12-04 17:40 的 50831.70 计划，参照根下影
         #   只占振幅 4.7%，照样成了「三引线」。
         if wick_a < float(params.min_wick_ratio):
-            why = "ref_wick_too_short"
+            why_by_k.append((k, "ref_wick_too_short"))
             continue
         mids = series[j + 1:i]
         # 中间每一根都必须是 A 的 inside bar（高低点都落在 A 之内）
         if any(not (a.l <= m.l and m.h <= a.h) for m in mids):
-            why = "not_inside_bar"
+            why_by_k.append((k, "not_inside_bar"))
             continue
         # ★ A 必须是**扫出来的**新低（做空：新高）—— 这是「假突破 / 扫流动性」
         #   的定义本身，不是额外过滤。
@@ -2335,30 +2379,34 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
         #   ★ 2026-11-20 补：没有这条时，两根连续的平淡 K（低点相同、都有
         #     一点点下影）会互相配成三引线 —— 实测 40 根横盘 K 出 36 条。
         #     这种「形态」在真行情里等于噪音，且它会自我复制成连续挂单。
-        #   判据只用位置关系：A 的低点要严格低于它前面那 `tol_bars` 根。
-        _prev = series[max(0, j - tol_bars):j]
+        #   判据只用位置关系：A 的低点要严格低于它前面那 `sweep_lb` 根。
+        #   ★ 2026-12-11（T235）：这里原来写的是 `tol_bars` —— 也就是把
+        #     「inside bar 容忍根数」当成了「扫新低回看根数」。改任何一边，
+        #     另一边会跟着动，而两边语义毫无关系。现在拆成独立参数
+        #     `sweep_lookback_bars`（默认 2 = 拆分前的等价值）。
+        _prev = series[max(0, j - sweep_lb):j]
         if not _prev:
             # 序列开头没有可比的前高/前低 —— 判不出「扫」，不许默认放行。
             # （★ 第一版写成 `if _prev:` 才检查，于是序列最前面的两根
             #   被无条件当成合法形态，夹具里就多出 4 条假计划。）
-            why = "not_enough_bars"
+            why_by_k.append((k, "not_enough_bars"))
             continue
         if direction == UP:
             if not (float(a.l) < min(float(x.l) for x in _prev)):
-                why = "ref_not_a_sweep"
+                why_by_k.append((k, "ref_not_a_sweep"))
                 continue
         else:
             if not (float(a.h) > max(float(x.h) for x in _prev)):
-                why = "ref_not_a_sweep"
+                why_by_k.append((k, "ref_not_a_sweep"))
                 continue
         # A 必须是这一段的最低点：中间不能有比 A 更低的低点
         if direction == UP:
             if any(m.l < a.l for m in mids):
-                why = "ref_not_lowest"
+                why_by_k.append((k, "ref_not_lowest"))
                 continue
         else:
             if any(m.h > a.h for m in mids):
-                why = "ref_not_highest"
+                why_by_k.append((k, "ref_not_highest"))
                 continue
         # ★ B 必须**回到 A 极值附近的同一个流动性口袋** —— 这是用户
         #   「第 2/3 根**没出**引线，第 4 根才出」那句话的判据落点。
@@ -2382,27 +2430,32 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
         zone = float(params.wick_proximity_pts)
         if direction == UP:
             if not (float(a.l) < float(bar.l) <= float(a.l) + zone):
-                why = "ref_too_far"
+                why_by_k.append((k, "ref_too_far"))
                 continue
         else:
             if not (float(a.h) - zone <= float(bar.h) < float(a.h)):
-                why = "ref_too_far"
+                why_by_k.append((k, "ref_too_far"))
                 continue
         hit_a = (j, k)
         break
     if hit_a is None:
-        # ⚠ 已知的记录性缺陷（2026-12-04 发现，**未修**）：
-        #   `why` 每轮都被覆盖，所以这里返回的是**最远那个候选**（k 最大）
-        #   的拒绝原因，不是最近那个。实盘例：2026-12-04 17:40 的三引线，
-        #   k=0 的 A 是「影线 4.7%」（`ref_wick_too_short`），
-        #   k=2 的 A 是「中间根不在 A 之内」（`not_inside_bar`）——
-        #   最终报出来的是后者，于是一个影线问题看起来像 inside bar 问题。
+        # ★★ 2026-12-11 已修（原「记录性缺陷」）：现在报**最近**候选的原因。
         #
-        #   为什么先不改：`why` 的值被多处测试当作断言
-        #   （`ref_not_a_sweep` / `ref_too_far` ...），改「谁优先」会牵动
-        #   那些断言的语义，属于单独一批改动，不该混进「加影线门槛」里。
-        #   正确的修法是保留**最近**候选的原因（k 越小越相关），
-        #   并把其他候选的原因记进 evidence，两边都不丢。
+        #   为什么「最近」才是对的：k 是「A 与 B 之间夹了几根 inside bar」，
+        #   k=0 是紧贴 B 的那根，最可能是用户说的「那根参考引线」。k 越大
+        #   离得越远，A 与 B 之间隔的根越多，越可能压根不是同一段形态。
+        #   所以最近候选的失败原因，才是「这根 K 为什么没成形态」的答案。
+        #
+        #   ★ 其余候选**不进 stats**：stats 的键是 `kind:why`，
+        #     把候选维拼进去会让键数按「候选数 × 原因数」翻倍，
+        #     而其中绝大多数是同一个原因重复 —— 接线成本远大于信息量。
+        #     完整列表走 DEBUG 日志（生产默认关，排查时能开）。
+        if notes is not None:
+            notes["candidates"] = list(why_by_k)
+        why = why_by_k[0][1] if why_by_k else "no_reference_wick"
+        if len(why_by_k) > 1:
+            logger.debug("[三引线] ts=%s 未成立，候选原因（近→远）：%s",
+                         int(bar.ts), why_by_k)
         return None, why
     j, inside_n = hit_a
     a = series[j]
@@ -2416,11 +2469,22 @@ def detect_wicks_false_break(i: int, ctx: PlanContext, params: PendingParams,
     # ---- 定价：两根引线的极值 + 容差（朝成交方向让）
     order_type = PATTERN_SPEC[KIND_WICKS]["order_type"]
     tol = float(params.entry_tolerance_pts)
+    # ★ 2026-12-11（T234）：这里原来是 min(A.low, B.low) / max(A.h, B.h)。
+    #   但上面那道口袋判据（A.low < B.low <= A.low + zone，`ref_too_far`）
+    #   **保证** B 不会越过 A 的极值，所以 min/max 的另一支永远取不到 ——
+    #   它只会让人以为「在两根引线的极值里挑更深的那个」，实际只有 A 起作用。
+    #   一旦哪天放宽口袋判据，那行会**静默改变定价**且不报错。
+    #   现在直接写 A 的极值，并用断言把这个前提钉住（前提一旦破了就炸在这里，
+    #   而不是在下游算出一个看着合法的错价）。
     if direction == UP:
-        base = min(float(a.l), float(bar.l))
+        assert float(bar.l) > float(a.l), \
+            "口袋判据被放宽了：B.low 没有守住 A.low，定价前提失效"
+        base = float(a.l)
         order_price = base + tol
     else:
-        base = max(float(a.h), float(bar.h))
+        assert float(bar.h) < float(a.h), \
+            "口袋判据被放宽了：B.high 没有守住 A.high，定价前提失效"
+        base = float(a.h)
         order_price = base - tol
     order_price = round(order_price, 2)
 
@@ -2491,11 +2555,23 @@ def detect_inverse_v(i5: int, ctx: PlanContext, params: PendingParams,
     **收盘反包**它 → 在 `max(倒V高, 当前高)` 上方一个 tick 挂 STOP。
 
     ★ 为什么在 5m 上判：用户说「倒V是发生在 5m k 线内部」。
-    ★ 返回的 Plan.bar_index / bar_ts 却是**15m** 的 —— 状态机统一在 15m
-      收盘上推进（失效判据定义在 15m 收盘），所以把 5m 信号映射到
-      「信号确认之后的第一根 15m」。这样不会在 15m 内偷用未收盘信息。
-      ★ 这个「15m 时钟」现在记在 `Plan.bar_space` 里（显式），
-        以前是隐含的 —— 见 `Plan.bar_space` 的注释。
+
+    ★★ 时钟是**双节奏**（2026-12-11 校正 —— 本段以前写「映射到信号确认之后的
+       第一根 15m」，那是被修掉的旧行为，不是现状）：
+
+         · **决策/声明**时刻 = 信号那根 5m **自己的收盘**
+           （`decision_ts = cur.ts + 5m`，`claim_ts = cur.ts`，
+            `claim_on_entry=True`）。`thesis.run(entry_bars=...,
+            claim_on_entry=True)` 会在这一桶的每根 5m 上问一次 claim，
+            命中就在那根 5m 的收盘挂单。
+         · `Plan.bar_index / bar_ts / bar_space` 仍记 **15m**：状态机统一在
+           15m 收盘推进（失效判据定义在 15m 收盘），这里只用来定位那条 15m。
+
+       ★ 旧实现把声明推到「信号确认之后的第一根 15m」，等于硬等 10~25 分钟，
+         真实数据上 343/1053 条倒V 被判成 `already_triggered`（等到那根 15m
+         收盘，价格早已涨过触发价，再挂 BUY STOP 就是市价追单）。**已修。**
+       ★ 修完后 `already_triggered` **结构上不可能**出现：
+         触发价 = max(倒V高, 当前高) + 1 tick > 当前高 >= 当前收盘。
     """
     series = ctx.series_for(KIND_INVERSE_V)       # BAR_SPACE 是唯一来源
     space_ms = ctx.space_ms_for(KIND_INVERSE_V)

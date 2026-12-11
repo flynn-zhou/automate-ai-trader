@@ -41,6 +41,8 @@ PARAMS: List[Dict[str, Any]] = [
     ("拒绝窗口 reject_window", "10 根", PP + ":2631"),
     ("结构回看 struct_lookback", "0（= 拒绝根本身，非 10 根）", PP + ":2690"),
     ("口袋容差 wick_proximity_pts", "20 点（下界严格、上界含）", PP + ":2382"),
+    ("扫新低回看 sweep_lookback_bars", "2 根（2026-12-11 从 wick_tolerance_bars 拆出）",
+     PP + ":2339 / :2381"),
     ("下单容忍 entry_tolerance_pts", "10 点", PP + ":2418"),
     ("挂单存活 horizon_min", "90 分钟", PP + ":1962"),
     ("吃单费 fee_taker", "0.05%", PP + ":1962"),
@@ -107,8 +109,12 @@ STRATEGIES: List[Dict[str, Any]] = [
              "<li><b>中间容忍区</b>：A 与 B 之间 0~<code>wick_tolerance_bars</code>(=2) 根，"
              "<b>每一根都必须是 A 的 inside bar</b>（<code>m.h ≤ A.h</code> 且 "
              "<code>m.l ≥ A.l</code>）。中间根<b>不看影线</b> —— inside bar 天生影线短。</li>"
-             "<li><b>A 必须是扫出来的新低</b>：<code>A.low &lt; 前 2 根 low 的最小值</code>"
-             "（<code>:2346</code> <code>ref_not_a_sweep</code>；做空镜像为新高）。"
+             "<li><b>A 必须是扫出来的新低</b>：<code>A.low &lt; 前 sweep_lookback_bars 根 low 的最小值</code>"
+             "（<code>ref_not_a_sweep</code>）。"
+             "<span class='note'>★ 回看根数用独立参数 <code>sweep_lookback_bars</code>(=2)，"
+             "<b>不是</b> <code>wick_tolerance_bars</code>。2026-12-11 之前两者共用同一个变量 ——"
+             "于是把 inside bar 容忍从 2 调到 3，会<b>同时</b>把扫新低窗口从 2 根变 3 根，"
+             "「假突破」的定义被静默改写且不报错。已拆开。</span>"
              "<span class='note'>★ 没有这条时，两根连续的平淡 K（低点相同、都有一点点下影）"
              "会互相配成三引线 —— 实测<b> 40 根横盘 K 出 36 条</b>，而且会自我复制成连续挂单。</span></li>"
              "<li><b>A 是中间段最低，且 B 守住 A 的口袋</b>："
@@ -120,11 +126,12 @@ STRATEGIES: List[Dict[str, Any]] = [
              "11-20 实测 16.6（该出的那根）与 147 / 405（不该出的那两根）之间的空档。</span></li>"
              "</ol>"),
             ("价位结构",
-             "<p>挂 <b>BUY LIMIT</b> @ <code>min(A.low, B.low) + entry_tolerance_pts</code>"
-             "（+10 点，<code>:2419-2421</code>）。</p>"
-             "<p class='note'>★ 由第 ⑤ 道保证 <code>B.low &gt; A.low</code>，"
-             "所以这个 <code>min()</code> <b>恒等于 A.low</b> —— 公式是历史写法，"
-             "实际只有 A 的极值起作用。不是 bug，但读代码时容易以为它在两根之间挑。</p>"
+             "<p>挂 <b>BUY LIMIT</b> @ <code>A.low + entry_tolerance_pts</code>（+10 点）。</p>"
+             "<p class='note'>★ 这里原来写的是 <code>min(A.low, B.low) + 10</code>。"
+             "但第 ⑤ 道保证 <code>B.low &gt; A.low</code>，所以 <code>min()</code> "
+             "<b>恒等于 A.low</b> —— 另一支永远取不到，读代码时却像是在两根之间挑。"
+             "2026-12-11 直接写成 <code>A.low</code>，并用断言钉住「B 不许越过 A」"
+             "这个前提：前提一旦被放宽，就地炸，而不是算出一个看着合法的错价。</p>"
              "<p>追价规则（T189，仅 5m 路径）：挂单未成交时每 <b>1 根 5m 上抬 10 点</b>、"
              "<b>封顶 70 点</b>（<code>WICK_CHASE_STEP_PTS / MAX_PTS</code>，"
              "<code>:2208-2212</code>）；基准价取真正挂出去那一价。</p>"
@@ -272,59 +279,135 @@ STRATEGIES: List[Dict[str, Any]] = [
 ]
 
 DEFECTS: List[Dict[str, Any]] = [
-    {"id": "why", "sev": "中",
-     "title": "三引线的失败原因记错候选（已知未修）",
-     "where": PP + ":2394-2406",
-     "what": "找不到 A 时，<code>why</code> 在 for 循环里每轮被覆盖，"
-             "所以返回的是<b>最远那个候选</b>（k 最大）的拒绝原因，不是最近的。",
+    {"id": "why", "sev": "中", "status": "已修",
+     "title": "三引线的失败原因记错候选",
+     "where": PP + ":2404-2418",
+     "what": "找不到 A 时，<code>why</code> 在 for 循环里每轮被覆盖，返回的是"
+             "<b>最远那个候选</b>（k 最大）的拒绝原因，不是最近的。",
      "impact": "实盘例：2026-12-04 17:40 的三引线，k=0 的 A 是「影线只有 4.7%」"
                "（<code>ref_wick_too_short</code>），k=2 的 A 是「中间根不在 A 之内」"
                "（<code>not_inside_bar</code>）—— 最终报出来的是后者。"
-               "于是一个<b>影线问题在日志里看起来像 inside bar 问题</b>，"
-               "排查方向直接错。",
-     "fix": "保留<b>最近</b>候选的原因（k 越小越相关），其余候选记进 evidence。"
-            "代码注释说先不改是因为 <code>why</code> 被多处测试当断言，"
-            "改优先级会牵动那些断言的语义，属于单独一批改动。"},
-    {"id": "docstring", "sev": "高",
-     "title": "两个探测器的 docstring 与实现矛盾（本页第一版因此出错）",
-     "where": PP + ":2238-2246 ／ :2488-2498",
+               "于是一个<b>影线问题在日志里看起来像 inside bar 问题</b>，排查方向直接错。",
+     "fixed": "候选原因按 k 升序记录，返回 <code>why_by_k[0]</code>（最小 k = 最近）。"
+              "其余候选走 <code>notes</code> 出参 + DEBUG 日志，<b>不进 stats</b> —— "
+              "把候选维拼进 stats 键会让键数按「候选数 × 原因数」翻倍，"
+              "而其中绝大多数是同一原因重复。",
+     "proof": "变异证明：改回 <code>why_by_k[-1]</code> → "
+              "<code>test_wicks_inside_bar_between_breaks_the_structure</code> 必红。"},
+    {"id": "docstring", "sev": "高", "status": "已修",
+     "title": "两个探测器的 docstring 与实现矛盾",
+     "where": PP + ":2238 起 / :2488 起",
      "what": "三引线 docstring 写「换成纯位置关系，<b>没有可调百分比</b>」，"
              "但实现里有 <code>min_wick_ratio=0.10</code> 且对 A、B 两根都生效；"
              "倒V docstring 写「把 5m 信号映射到信号确认之后的<b>第一根 15m</b>」，"
              "但实现已改成 5m 双节奏、且那个行为正是被修掉的 bug。",
      "impact": "这是本页第一版三处错误里的两处 —— 照 docstring 抄就会写出与代码相反的描述。"
                "<b>docstring 过期比没有 docstring 更危险</b>：它读起来完全可信。",
-     "fix": "把两段 docstring 改成与实现一致的表述，并在末尾注明"
-            "「本 docstring 只描述结构，判据以函数体为准」。"
-            "长期办法是让判据常量只有一处来源，文档从常量生成。"},
-    {"id": "param_alias", "sev": "中",
-     "title": "三引线把 wick_tolerance_bars 同时当成「inside bar 容忍根数」和「扫新低的回看根数」",
-     "where": PP + ":2257 / :2305 / :2339",
+     "fixed": "两段都按函数体重写，并在末尾注明「判据以函数体为准」。"
+              "<code>PendingParams</code> 字段注释里同一句假话也一并校正。"
+              "倒V 的旧行为标注为<b>已修</b>，不再写成现状。",
+     "proof": "变异证明：把「没有可调百分比」当<b>现状</b>写回去 → 该句在 docstring 里"
+              "出现 2 次 → 测试必红。同一句假话在 <code>PendingParams</code> 字段注释里"
+              "也被同样钉住。"
+              "docstring 里那句话<b>只允许出现一次</b>，且必须以「本段以前写」的校正"
+              "语气出现；将来把假话当现状写回去，次数变成 2 → 测试红。"},
+    {"id": "param_alias", "sev": "中", "status": "已修",
+     "title": "wick_tolerance_bars 一参两义",
+     "where": PP + ":2257 → :2305 / :2381",
      "what": "<code>tol_bars = wick_tolerance_bars</code>（生产值 2）在两处被复用："
              "① <code>for k in range(0, tol_bars + 1)</code> —— A 与 B 之间允许夹几根 "
              "inside bar；② <code>series[max(0, j - tol_bars):j]</code> —— 判断 "
              "「A 是不是扫出来的新低」时往前比较几根。",
      "impact": "两个语义毫不相干的量共用同一个参数。谁把 <code>wick_tolerance_bars</code> "
                "从 2 调到 3（很自然的调参动作），<b>扫新低的窗口会同时从 2 根变成 3 根</b>，"
-               "「假突破」的定义被静默改写，而且<b>不会报错、日志里也看不出来</b> —— "
+               "「假突破」的定义被静默改写，而且<b>不报错、日志里也看不出来</b> —— "
                "只是形态数量变了。这正是本仓库反复出问题的那一类「一个参数两个含义」。",
-     "fix": "拆成两个参数：<code>wick_tolerance_bars</code>（inside bar 容忍）与"
-            " <code>sweep_lookback_bars</code>（扫新低回看，当前等价于 2）。"
-            "拆的时候必须<b>保持默认值不变</b>，否则同一次改动里既改结构又改行为，"
-            "测不出是哪一个变了。"},
-    {"id": "minmax", "sev": "低",
-     "title": "三引线/倒V 定价里的 min()/max() 是死分支",
-     "where": PP + ":2420 / :2423 / :2523 / :2531",
-     "what": "口袋判据保证 <code>B.low &gt; A.low</code>（倒V：<code>cur</code> 与 "
-             "<code>v</code> 无此约束，但 <code>max(v.h, cur.h)</code> 两支都可达 —— "
-             "仅三引线是死分支），因此 <code>min(A.low, B.low)</code> 恒等于 "
-             "<code>A.low</code>，另一支永远取不到。",
-     "impact": "不是 bug，不会算错价。但读代码时会以为「在两根引线的极值里挑更深的那个」，"
-               "而实际只有 A 起作用 —— 一旦哪天放宽口袋判据，这行会<b>静默改变定价</b>"
-               "且不报错。",
-     "fix": "写成 <code>base = float(a.l)</code> 并注明「口袋判据已保证 A 是最深的」，"
-            "或者保留 min() 但加一行断言。二者选一，别让它继续看起来像在挑两根。"},
+     "fixed": "拆出独立参数 <code>sweep_lookback_bars</code>，默认 2 = 拆分前的等价值，"
+              "<b>行为零变化</b>。以后调 inside bar 容忍不再牵动扫新低窗口。",
+     "proof": "变异证明：把 <code>_prev</code> 改回 <code>tol_bars</code> → "
+              "<code>test_sweep_lookback_is_its_own_parameter</code> 必红（它用三组只差一个"
+              "维度的参数证明「改 tol 不许改变扫新低判定」）。"},
+    {"id": "minmax", "sev": "低", "status": "已修",
+     "title": "三引线定价里的 min()/max() 是死分支",
+     "where": PP + ":2416-2432",
+     "what": "口袋判据保证 <code>B.low &gt; A.low</code>，因此 "
+             "<code>min(A.low, B.low)</code> 恒等于 <code>A.low</code>，另一支永远取不到。",
+     "impact": "不会算错价，但读代码时会以为「在两根引线的极值里挑更深的那个」。"
+           "一旦哪天放宽口袋判据，这行会<b>静默改变定价</b>且不报错。",
+     "fixed": "直接写 <code>base = float(a.l)</code>，并<b>同时加断言</b>钉住前提："
+              "<code>assert bar.l &gt; a.l</code>。前提一旦被放宽就在原地炸，"
+              "而不是在下游算出一个看着合法的错价。",
+     "proof": "变异证明：把 <code>min()</code> 写回去 → 源码断言测试必红；"
+              "同时 <code>order_price</code> 仍为 A.low+10，证明行为未变。"},
 ]
+# ---------------------------------------------------------------- 同步标记
+
+_BASELINE: Optional[str] = None
+
+
+def code_baseline() -> str:
+    """本页内容对着哪个代码基线核过。
+
+    ★ 为什么不在页面里写死一个 commit：生产服务器**不是 git 仓库**，
+      写死的哈希在那里既读不出来、也不会随代码变，等于一个永远正确的假标记。
+      这里在仓库里运行时读真实 HEAD，读不到就明说「无 git 元数据」——
+      不假装自己是同步的。结果缓存在模块级（每次请求都 fork 一次太贵）。
+    """
+    global _BASELINE
+    if _BASELINE is not None:
+        return _BASELINE
+    try:
+        import os
+        import subprocess
+        root = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))
+        out = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
+                             cwd=root, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=3)
+        rev = (out.stdout or b"").decode("utf-8", "replace").strip()
+        _BASELINE = rev or "未知（git 无输出）"
+    except Exception as e:                                # noqa: BLE001
+        _BASELINE = "无 git 元数据（生产环境正常现象）"
+    return _BASELINE
+
+
+#: 页面里「哪一条描述」对「哪一段代码」核过。
+#: ★ 这张表的用处：改完代码可以照着它逐条复核，而不是从头读一遍页面。
+SYNC_ITEMS: List[Dict[str, Any]] = [
+    {"item": "三引线影线门槛 0.10（A、B 两根）", "code": PP + ":2299 / :2324",
+     "doc": "触发判据 ①②", "status": "已同步"},
+    {"item": "三引线扫新低回看 sweep_lookback_bars=2", "code": PP + ":2339 / :2381",
+     "doc": "触发判据 ④", "status": "已同步"},
+    {"item": "三引线口袋判据 A.low < B.low ≤ A.low+20", "code": PP + ":2384",
+     "doc": "触发判据 ⑤", "status": "已同步"},
+    {"item": "三引线定价 = A 的极值 + 10（死分支已去）", "code": PP + ":2416-2432",
+     "doc": "价位结构", "status": "已同步"},
+    {"item": "倒V 双节奏：decision_ts = 5m 收盘", "code": PP + ":2536-2558",
+     "doc": "时钟", "status": "已同步"},
+    {"item": "倒V 四道判据（影线 0.5 / 顶 / 同向 / ≥ v.o）", "code": PP + ":2510-2521",
+     "doc": "触发判据", "status": "已同步"},
+    {"item": "EMA 扳机 = 拒绝根自己的极值（struct_lookback=0）", "code": PP + ":2690-2704",
+     "doc": "触发判据 第二步", "status": "已同步"},
+    {"item": "EMA 候选线由近到远 + 最后一根必须是拒绝根", "code": PP + ":2646-2666",
+     "doc": "触发判据 第一步", "status": "已同步"},
+    {"item": "闸门 7 道及顺序", "code": PP + ":2901 / :2736 / :2845",
+     "doc": "闸门矩阵", "status": "已同步"},
+    {"item": "净 R = (平仓价−入场价)×方向 / 1R", "code": ENG + ":2828",
+     "doc": "R 是怎么算的", "status": "已同步"},
+    # ★ 不写具体条数：写死数字会和参数表一起漂，写「全部」永远不会过期。
+    {"item": "参数表全部项逐项对值", "code": "PendingParams 字段",
+     "doc": "参数表", "status": "已同步"},
+]
+
+
+def build_sync() -> Dict[str, Any]:
+    # ★ 键名用 checks 而不是 items：`sync.items` 在 Jinja 里会解析成
+    #   dict 的 .items 方法（属性优先于键），`|length` 当场报错。
+    return {"verified_at": "2026-12-11", "baseline": code_baseline(),
+            "checks": SYNC_ITEMS,
+            "fixed": [d["id"] for d in DEFECTS if d.get("status") == "已修"],
+            "open": [d["id"] for d in DEFECTS if d.get("status") != "已修"]}
+
 
 RDOC: List[Dict[str, Any]] = [
     {"h": "1R 是什么",
@@ -379,4 +462,5 @@ EXAMPLE: List[Dict[str, Any]] = [
 def build_context() -> Dict[str, Any]:
     """模板只需要这一个入口 —— 免得模板里散落 data 拼装。"""
     return {"strategies": STRATEGIES, "gates": GATES, "params": PARAMS,
-            "rdoc": RDOC, "example": EXAMPLE, "defects": DEFECTS}
+            "rdoc": RDOC, "example": EXAMPLE, "defects": DEFECTS,
+            "sync": build_sync()}

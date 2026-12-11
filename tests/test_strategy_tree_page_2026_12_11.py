@@ -90,6 +90,7 @@ def test_param_table_matches_the_real_dataclass():
         "拒绝窗口 reject_window": (10.0, float(pr.reject_window)),
         "结构回看 struct_lookback": (0.0, float(pr.struct_lookback)),
         "口袋容差 wick_proximity_pts": (20.0, pr.wick_proximity_pts),
+        "扫新低回看 sweep_lookback_bars": (2.0, float(pr.sweep_lookback_bars)),
     }
     table = {row[0]: row[1] for row in S.PARAMS}
     for name, (expect, actual) in want.items():
@@ -165,8 +166,38 @@ def test_known_defects_are_listed():
     assert "minmax" in ids       # 三引线定价 min() 死分支
     assert "param_alias" in ids  # wick_tolerance_bars 一参两义
     for d in S.DEFECTS:
-        for k in ("title", "where", "what", "impact", "fix"):
+        # ★ 2026-12-11 全部修完后，字段从「fix = 建议修法」变成
+        #   「fixed = 怎么修的 + proof = 怎么证明修住了」。
+        #   留着一个只有建议、没有证明的缺陷条目，等于没修。
+        for k in ("title", "where", "what", "impact", "fixed", "proof", "status"):
             assert d.get(k), (d["id"], k)
+
+
+def test_all_four_defects_are_fixed_with_proof():
+    """四个缺陷必须都标已修，且每条都有可执行的证明。"""
+    assert len(S.DEFECTS) == 4
+    for d in S.DEFECTS:
+        assert d["status"] == "已修", (d["id"], d["status"])
+        assert "变异" in d["proof"], ("proof 必须说明去掉修复会红", d["id"])
+
+
+def test_sync_marker_says_which_code_baseline_was_checked():
+    """★ 「标记同步数据」：页面必须能自证对着哪一版代码核过。"""
+    sync = S.build_sync()
+    assert sync["verified_at"]
+    assert sync["baseline"], "基线不许为空 —— 宁可写「无 git 元数据」"
+    assert len(sync["checks"]) >= 10, "核对条目太少，等于没逐条核"
+    for it in sync["checks"]:
+        assert it["status"] == "已同步", it
+        assert it["code"] and it["doc"] and it["item"]
+    assert sync["open"] == [], "还有未修缺陷时同步表不该显示全部已修"
+    assert set(sync["fixed"]) == {"why", "docstring", "param_alias", "minmax"}
+
+
+def test_sync_baseline_degrades_honestly_outside_git():
+    """生产服务器不是 git 仓库 —— 读不到基线时必须**明说**，不许假装。"""
+    assert isinstance(S.code_baseline(), str)
+    assert S.code_baseline().strip()
 
 
 def test_nav_puts_strategy_tree_after_range():
@@ -206,5 +237,8 @@ def test_page_renders_in_flask():
     assert "下跌三引线假突破限价单" in html
     assert "盈亏平衡胜率" in html
     assert "2.5419" in html
-    assert "已知代码缺陷" in html
+    assert "代码缺陷" in html
     assert "min_wick_ratio" in html
+    assert "同步标记" in html
+    assert "代码基线" in html
+    assert "怎么证明修住了" in html

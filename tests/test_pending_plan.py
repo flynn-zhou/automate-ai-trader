@@ -392,9 +392,19 @@ def test_wicks_inside_bar_between_breaks_the_structure():
     bars = _wicks_bars()
     bars[3] = b15(3, PX + 20.0, PX + 200.0, PX - 120.0, PX + 30.0)   # high 超出 A
     ctx = make_ctx(bars, support=[PX] * len(bars))
-    plan, why = P.detect_wicks_false_break(len(bars) - 1, ctx, P.PendingParams())
+    notes = {}
+    plan, why = P.detect_wicks_false_break(len(bars) - 1, ctx, P.PendingParams(),
+                                           notes=notes)
     assert plan is None
-    assert why in ("not_inside_bar", "ref_too_far", "ref_not_lowest")
+    # ★ 2026-12-11：why 现在报**最近**候选的原因（以前报最远那个）。
+    #   改成对着**候选列表**断言 —— 比原来只认一个原因更强：既确认
+    #   「返回值就是最近候选的原因」，又确认「中间根不成立这件事没被丢掉」。
+    cands = notes["candidates"]
+    assert why == cands[0][1], (why, cands)
+    assert "not_inside_bar" in [r for _k, r in cands], cands
+    # ★ 这条保证「最近」与「最远」在这组夹具上确实不同 —— 否则上面那行
+    #   在「返回最远」的旧实现下也会通过，等于没测到这次修复。
+    assert cands[0][1] != cands[-1][1], cands
 
 
 def test_wicks_reference_must_be_a_new_low():

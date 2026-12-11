@@ -52,6 +52,8 @@
 <div class="st-wrap">
 
   <aside class="st-side">
+    <div class="grp">核对</div>
+    <a href="#sync">同步标记</a>
     <div class="grp">闸门</div>
     <a href="#gates">闸门矩阵（7 道）</a>
     <div class="grp">策略</div>
@@ -70,6 +72,30 @@
     <p class="lede">三条 pending 策略的完整逻辑，全部从真实代码抽出，逐条标注
       <span class="src">文件:行号</span>。这一页是唯一口径来源 ——
       后续的可探索图谱（点击节点高亮整条路径）会用同一份节点定义，不允许分叉。</p>
+
+    <h3 id="sync">同步标记</h3>
+    <div class="st-card">
+      <div class="st-meta">
+        <div><span>核对日期</span>{{ sync.verified_at }}</div>
+        <div><span>代码基线</span><span class="src">{{ sync.baseline }}</span></div>
+        <div><span>已同步条目</span>{{ sync.checks|length }} 条</div>
+        <div><span>已修缺陷</span>{{ sync["fixed"]|length }} 个</div>
+        <div><span>未修缺陷</span>{{ sync["open"]|length }} 个</div>
+      </div>
+      <p class="note" style="margin-top:12px">★ 这一页的每一段描述都对着<span class="src">代码基线</span>那一版的**函数体**核过，
+        不是对着 docstring。基线由运行时读取真实 HEAD —— 生产服务器不是 git 仓库，那里会显示「无 git 元数据」，
+        而<b>不是</b>显示一个永远正确的假标记。</p>
+    </div>
+    <table class="st">
+      <thead><tr><th>描述条目</th><th>代码位置</th><th>页面位置</th><th>状态</th></tr></thead>
+      <tbody>
+      {% for it in sync.checks %}
+      <tr><td>{{ it.item }}</td><td class="src">{{ it.code }}</td>
+          <td>{{ it.doc }}</td>
+          <td><span class="badge2">{{ it.status }}</span></td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
 
     <h3 id="gates">闸门矩阵（按执行顺序）</h3>
     <p class="lede">一个形态要变成一张挂单，必须连过这几道。任何一道跳过都会记进
@@ -125,17 +151,21 @@
     <div class="warnbox">⚠ {{ s.caveat|safe }}</div>
     {% endfor %}
 
-    <h3 id="defects">已知代码缺陷（读代码发现，均未修）</h3>
+    <h3 id="defects">代码缺陷（读实现发现，含修复与证明）</h3>
     <p class="lede">这一节是<b>读实现</b>读出来的，不是从 docstring 抄的。
-      前两条正是本页第一版写错的原因 —— 照 docstring 抄就会写出与代码相反的描述。</p>
+      每一条都附<b>变异证明</b>：把修复去掉，对应的测试必须变红 ——
+      否则那条「修复」只是听起来对。<br>
+      前两条正是本页第一版写错的原因：照 docstring 抄，就会写出与代码相反的描述。</p>
     {% for d in defects %}
     <div class="st-card">
       <div><b>{{ d.title }}</b>
         <span class="badge2">严重度 {{ d.sev }}</span>
+        <span class="badge2">状态 {{ d.status }}</span>
         <span class="src">{{ d.where }}</span></div>
       <h4>是什么</h4>{{ d.what|safe }}
       <h4>为什么算缺陷</h4>{{ d.impact|safe }}
-      <h4>建议修法</h4>{{ d.fix|safe }}
+      <h4>怎么修的</h4>{{ d.fixed|safe }}
+      <h4>怎么证明修住了</h4>{{ d.proof|safe }}
     </div>
     {% endfor %}
 

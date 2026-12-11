@@ -110,10 +110,15 @@ def test_inside_bar_is_not_a_confirm_bar():
     """10:00 那根是 inside bar（low 61660 没回到 09:50 的影线区）→ 不能当确认根。"""
     b5 = _golden_5m()
     ctx = _ctx(b5)
+    notes = {}
     plan, why = P.detect_wicks_false_break(_idx(ctx, 1795140000000), ctx,
-                                           P.PendingParams(), P.UP)
+                                           P.PendingParams(), P.UP, notes=notes)
     assert plan is None
-    assert why in ("ref_too_far", "not_inside_bar")
+    # ★ 2026-12-11：why 报最近候选的原因；「确认根没回到 A 的口袋」
+    #   必须仍然留在候选列表里，不许因为报了最近那个而消失。
+    cands = notes["candidates"]
+    assert why == cands[0][1], (why, cands)
+    assert "ref_too_far" in [r for _k, r in cands], cands
 
 
 def test_next_bar_does_not_duplicate_the_plan():

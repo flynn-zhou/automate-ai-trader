@@ -120,6 +120,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--range-db", default=os.path.join(_ROOT, "data/market_range.db"))
     ap.add_argument("--kbar-db", default=os.path.join(_ROOT, "data/kbar.db"))
+    ap.add_argument("--market-db", default=os.path.join(_ROOT, "data/market.db"))
     ap.add_argument("--split", type=float, default=0.7)
     ap.add_argument("--breakout-mult", type=float, default=3.0)
     args = ap.parse_args()
@@ -137,9 +138,18 @@ def main():
         pt = book.at(key, int(ts) + HOUR)
         return None if pt is None else float(getattr(pt, "price", pt))
 
-    bars5 = W.load_bars(args.kbar_db, 0, interval=300_000)
+    # ★★ T226（2026-12-11）：成交序列必须取**长历史**那一条。
+    #   `kbar_evolution` 的 5m 只有 1.7 天，而建窗用 128 天的 bars_1h ——
+    #   不修的话「净 R」列全是 1.7 天样本（实测 2 笔），口径差异不可分辨。
+    bars5, _src5 = W.load_bars_best(args.kbar_db, args.market_db, 300_000)
     bars15 = W.aggregate(bars5, 3)
     bars1h = W.aggregate_h1(bars5, 12)
+    _d_tr = W.coverage_days(bars5)
+    print("成交序列 %s ｜ 5m %d 根 %.1f 天 ｜ 建窗 1h %.1f 天"
+          % (_src5, len(bars5), _d_tr, days))
+    if _d_tr * 2 < days:
+        print("  ⚠ 成交历史不到建窗历史的一半：窗口层结论可信，成交层 n 以"
+              "成交覆盖为准")
 
     seqs = {}
     for kind in P.ENABLED_KINDS:
@@ -173,8 +183,11 @@ def main():
                 bg = P.background_of(kind, d)
                 for r in W.scan(seq, ctx, d, kind=kind,
                                 settle_fn=W.settle_production):
-                    w = ctx.window_at(int(r["ts"]) + P._space_ms(space))
-                    if w is None or (bg is not None and w.direction != bg):
+                    # ★★ T226：必须走 W.window_ok —— 它对非受闸形态（三引线）
+                    #   直接放行，与生产 detect_all 同口径。旧的 blanket
+                    #   `window_at` 把三引线整批吞掉（198 → 10 个信号）。
+                    if not W.window_ok(ctx, kind,
+                                       int(r["ts"]) + P._space_ms(space), bg):
                         continue
                     rows.append(r)
         st = _stat(rows)
@@ -203,8 +216,11 @@ def main():
                 bg = P.background_of(kind, d)
                 for r in W.scan(seq, ctx, d, kind=kind,
                                 settle_fn=W.settle_production):
-                    w = ctx.window_at(int(r["ts"]) + P._space_ms(space))
-                    if w is None or (bg is not None and w.direction != bg):
+                    # ★★ T226：必须走 W.window_ok —— 它对非受闸形态（三引线）
+                    #   直接放行，与生产 detect_all 同口径。旧的 blanket
+                    #   `window_at` 把三引线整批吞掉（198 → 10 个信号）。
+                    if not W.window_ok(ctx, kind,
+                                       int(r["ts"]) + P._space_ms(space), bg):
                         continue
                     rows.append(r)
         par, hold = _split(rows, args.split)

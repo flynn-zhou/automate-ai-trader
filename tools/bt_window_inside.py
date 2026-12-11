@@ -32,6 +32,7 @@ from tools import bt_wicks_ab as W                  # noqa: E402
 
 RANGE_DB = os.path.join(ROOT, "data/market_range.db")
 KBAR_DB = os.path.join(ROOT, "data/kbar.db")
+MARKET_DB = os.path.join(ROOT, "data/market.db")   # ★ T226：长历史 5m 来源
 HOUR = 3_600_000
 
 
@@ -116,10 +117,12 @@ def main():
         print("\n!! 真实窗口为 0 → 这两条形态不可能出计划")
         return 0
 
-    bars5 = W.load_bars(KBAR_DB, 0, interval=300_000)
+    # ★★ T226：取长历史 5m（kbar_evolution 只有 1.7 天，建窗却有上百天）
+    bars5, _src5 = W.load_bars_best(KBAR_DB, MARKET_DB, 300_000)
     bars15 = W.aggregate(bars5, 3)
     bars1h = W.aggregate_h1(bars5, 12)
-    print("\n5m %d 根 / 15m %d 根" % (len(bars5), len(bars15)))
+    print("\n成交序列 %s ｜ 5m %d 根 %.1f 天 / 15m %d 根"
+          % (_src5, len(bars5), W.coverage_days(bars5), len(bars15)))
 
     print("\n=== 窗口内的计划（照抄 detect_all 闸门） ===")
     for kind in (P.KIND_INVERSE_V, P.KIND_EMA_REJECT):
@@ -139,8 +142,11 @@ def main():
                 raw = W.scan(seq, ctx, d, kind=kind, settle_fn=sfn)
                 kept = []
                 for r in raw:
-                    w = ctx.window_at(int(r["ts"]) + P._space_ms(space))
-                    if w is None or (bg is not None and w.direction != bg):
+                    # ★★ T226：走 W.window_ok（生产语义）。这两个形态都是
+                    #   `window_gate_enabled=True`，所以结果与旧 blanket 相同；
+                    #   改成唯一实现是为了以后加形态时不会静默错。
+                    if not W.window_ok(ctx, kind,
+                                       int(r["ts"]) + P._space_ms(space), bg):
                         continue
                     kept.append(r)
                 W.summarize("%s/%s/%s" % (kind[:8], label, cal), kept)

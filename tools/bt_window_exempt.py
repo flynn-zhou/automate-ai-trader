@@ -40,14 +40,16 @@ def main():
     db = os.path.join(ROOT, "data/kbar.db")
     if not os.path.exists(db):
         raise SystemExit("找不到 %s" % db)
-    bars5 = W.load_bars(db, 0, interval=300_000)
+    # ★★ T226：取长历史 5m（kbar_evolution 只有 1.7 天，建窗却有上百天）
+    bars5, _src5 = W.load_bars_best(db, os.path.join(ROOT, "data/market.db"),
+                                    300_000)
     if not bars5:
         raise SystemExit("K 线为空")
     bars15 = W.aggregate(bars5, 3)
     bars1h = W.aggregate_h1(bars5, 12)
     import time as _t
-    print("5m %d 根 / 15m %d 根：%s ~ %s"
-          % (len(bars5), len(bars15),
+    print("成交序列 %s ｜ 5m %d 根 %.1f 天 / 15m %d 根：%s ~ %s"
+          % (_src5, len(bars5), W.coverage_days(bars5), len(bars15),
              _t.strftime("%Y-%m-%d", _t.gmtime(bars5[0].ts / 1000)),
              _t.strftime("%Y-%m-%d", _t.gmtime(bars5[-1].ts / 1000))))
 

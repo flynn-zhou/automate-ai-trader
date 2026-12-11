@@ -237,6 +237,58 @@ def _med(xs):
     return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2.0
 
 
+def peak_source_stats(hours, tag_of, line_of, thr_by_tag, vol_win, vol_near):
+    """量能峰值到底由**哪一根**提供：突破根自己 / 顺向邻居 / 逆向邻居。
+
+    用户 2026-12-11 的质疑：`vol_near=2` 无条件往回看 2 根，
+    「可能前一根还是上涨的（下跌突破时）」—— 那么这根逆向 K 的量
+    不该算进「带量突破」。这里把每个通过量能闸的事件拆开，
+    看有多少个是**靠逆向 K 的放量**才算合格的。
+    """
+    vols = [float(getattr(b, "v", 0.0) or 0.0) for b in hours]
+    out = {"total": 0, "self": 0, "same": 0, "counter": 0}
+    for direction in (P.DOWN, P.UP):
+        key = P.FORWARD_BOUNDARY[direction]
+        rng_dir = P._RANGE_DIR[direction]
+        down = direction == P.DOWN
+        for i, bar in enumerate(hours):
+            if i == 0:
+                continue
+            ts = int(bar.ts)
+            st = tag_of(ts)
+            tag, tdir = (st if st else ("", ""))
+            if tag not in P.WINDOW_START_TAGS or tdir != rng_dir:
+                continue
+            px = line_of(ts, key)
+            if px is None:
+                continue
+            pc = float(hours[i - 1].c); c = float(bar.c)
+            crossed = (pc >= float(px) > c) if down else (pc <= float(px) < c)
+            if not crossed:
+                continue
+            ref = _mean(vols[max(0, i - vol_win):i])
+            if ref <= 0:
+                continue
+            thr = float(thr_by_tag.get(tag, 2.2))
+            lo = max(0, i - int(vol_near))
+            seg = vols[lo:i + 1]
+            pk = max(seg)
+            if pk / ref < thr:
+                continue
+            j = lo + seg.index(pk)
+            out["total"] += 1
+            if j == i:
+                out["self"] += 1
+                continue
+            o = float(getattr(hours[j], "o", 0.0) or 0.0)
+            cc = float(getattr(hours[j], "c", 0.0) or 0.0)
+            if (cc < o) == down:
+                out["same"] += 1
+            else:
+                out["counter"] += 1
+    return out
+
+
 def sig(ws):
     return [(int(w.start_ms), int(w.end_ms), w.direction, bool(w.open_ended))
             for w in ws]
@@ -256,26 +308,6 @@ def stat(rows):
             "win": sum(1 for x in net if x > 0) / n}
 
 
-
-
-def load_bars_market(db, interval=300_000, symbol="BTCUSDT"):
-    """从 `market.db.bars` 读 BTC 的 5m/15m 序列。
-
-    ★ 2026-12-11：`W.load_bars` 读的是 `kbar_evolution`，那张表只留了 1.7 天
-      （481 根）的 5m —— 用它会得到「建窗 128 天、成交只 1.7 天」的错配，
-      于是任何量能口径都筛出同一批成交（实测 10 笔全是同一个集合）。
-      `market.db` 的原生 5m 有 31 天（8925 根），是这里能拿到的最长成交历史。
-    """
-    import sqlite3
-    con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
-    try:
-        rows = list(con.execute(
-            "SELECT open_time,o,h,l,c,v FROM bars WHERE symbol=? AND interval_ms=? "
-            "ORDER BY open_time", (symbol, int(interval))))
-    finally:
-        con.close()
-    return [W._Bar(int(r[0]), float(r[1]), float(r[2]), float(r[3]),
-                   float(r[4]), float(r[5] or 0.0)) for r in rows]
 
 
 def main():
@@ -361,14 +393,23 @@ def main():
     for n in sorted(dist):
         bar_ = "#" * min(40, dist[n])
         print("    N=%-2d %3d 次 %s" % (n, dist[n], bar_))
-    print("" )
-
+    print("")
+    print("=== ①c 量能峰值是由哪一根提供的（检验「逆向 K 不该算量」）===")
+    ps = peak_source_stats(h1, lambda ts: tag_of.get(int(ts), ("", "")),
+                           line_of, dict(P.WINDOW_VOL_MULT_BY_TAG),
+                           P.WINDOW_VOL_WIN, P.WINDOW_VOL_NEAR)
+    _tot = ps["total"] or 1
+    print("  通过量能闸的事件 %d 个：" % ps["total"])
+    print("    峰值就在突破根自己 : %3d (%3.0f%%)"
+          % (ps["self"], ps["self"] * 100.0 / _tot))
+    print("    峰值在同向邻居      : %3d (%3.0f%%)"
+          % (ps["same"], ps["same"] * 100.0 / _tot))
+    print("    峰值在**逆向**邻居   : %3d (%3.0f%%)  ← 这些是「靠反向 K 的量」过关的"
+          % (ps["counter"], ps["counter"] * 100.0 / _tot))
+    print("")
     # ---------------- 交易扫描准备 ----------------
     # ★ 成交序列必须用 market.db 的长历史；kbar_evolution 只有 1.7 天。
-    bars5 = load_bars_market(args.market_db, 300_000)
-    if not bars5:
-        bars5 = W.load_bars(args.kbar_db, 0, interval=300_000)
-        print("!! market.db 无 5m，退回 kbar_evolution（只有几天，结论不牢）")
+    bars5, _src5 = W.load_bars_best(args.kbar_db, args.market_db, 300_000)
     _span_trade = (bars5[-1].ts - bars5[0].ts) / 86400000.0
     print("成交序列：market.db 5m %d 根，覆盖 %.1f 天（建窗 1h 覆盖 %.1f 天）"
           % (len(bars5), _span_trade, days))
@@ -399,13 +440,17 @@ def main():
                 for r in W.scan(seq, ctx, d, kind=kind,
                                 settle_fn=W.settle_production):
                     ts_close = int(r["ts"]) + P._space_ms(space)
-                    if gated:
-                        w = ctx.window_at(ts_close)
-                        if w is None or (bg is not None
-                                         and w.direction != bg):
-                            continue
+                    # ★ 走 W.window_ok（生产语义的唯一实现），不再本地重写一遍
+                    if not W.window_ok(ctx, kind, ts_close, bg):
+                        continue
                     if want_n:
-                        r["hour_close"] = (ts_close % HOUR == 0)
+                        # 到「整点收盘那根」的距离（根数）：0 = 正踩整点
+                        _sp = P._space_ms(space)
+                        _bp = HOUR // _sp
+                        _d = (ts_close % HOUR) // _sp
+                        _dist = min(_d, _bp - _d) if _d else 0
+                        r["hour_close"] = (_dist == 0)
+                        r["hcd"] = _dist
                     if tag_kind:
                         r["_kind"] = kind
                         r["_gated"] = gated
@@ -454,6 +499,24 @@ def main():
                  st["t"], st["win"] * 100))
     print("")
 
+    print("=== ②b 「顺向才取2，否则取1」（=连续段取最大）到底改变了哪些窗口 ===")
+    _b = {sig([w])[0] for w, _n in build_windows(
+        h1, lambda ts: tag_of.get(int(ts), ("", "")), line_of,
+        rule="base", min_n=1, **KW)}
+    _r = {sig([w])[0] for w, _n in build_windows(
+        h1, lambda ts: tag_of.get(int(ts), ("", "")), line_of,
+        rule="run_max", min_n=1, **KW)}
+    print("  base %d 段 ｜ 顺向取值 %d 段 ｜ 只被 base 接受 %d 段 ｜ 只被顺向接受 %d 段"
+          % (len(_b), len(_r), len(_b - _r), len(_r - _b)))
+    if _b == _r:
+        print("  → 两者窗口集合**完全相同**：改成「顺向才取2」不改变任何一段窗口")
+    else:
+        print("  → 有差异，下面是差集：")
+        for x in sorted(_b - _r)[:5]:
+            print("     仅 base    : %s" % (x,))
+        for x in sorted(_r - _b)[:5]:
+            print("     仅顺向取值 : %s" % (x,))
+    print("")
     # ---------------- 连续根数 → 盈亏 ----------------
     print("=== ③ 用现状口径建窗，按「该窗口连续根数」分组的盈亏 ===")
     ws_base = build_windows(h1, lambda ts: tag_of.get(int(ts), ("", "")),
@@ -500,6 +563,24 @@ def main():
             continue
         print("  %-12s n=%-4d 净%+7.3f t%+6.2f 胜率%3.0f%%"
               % (name, st["n"], st["net"], st["t"], st["win"] * 100))
+    print("")
+    print("=== ④b 只取「整点收盘那根附近 N 根」的信号（你提的 4 根 / 6 根）===")
+    print("%-28s %8s %8s %7s %6s" % ("限定范围", "笔数", "净R/笔", "t", "胜率"))
+    for k in (0, 1, 2, 3):
+        seg = [r for r in rows_h if int(r.get("hcd", 99)) <= k]
+        st = stat(seg)
+        span_txt = "整点那根(%d根/时)" % (1,) if k == 0 else \
+            "距整点≤%d根(~%d根)" % (k, 2 * k + 1)
+        if st is None:
+            print("  %-28s %8d" % (span_txt, len(seg)))
+            continue
+        print("  %-28s %8d %+8.3f %+7.2f %5.0f%%"
+              % (span_txt, st["n"], st["net"], st["t"], st["win"] * 100))
+    st_all = stat(rows_h)
+    if st_all:
+        print("  %-28s %8d %+8.3f %+7.2f %5.0f%%"
+              % ("不限（全部信号）", st_all["n"], st_all["net"], st_all["t"],
+                 st_all["win"] * 100))
     print("")
     # ---------------- ⑤ 窗口本身的前向行为（不依赖探测器）----------------
     print("=== ⑤ 各量能口径筛出的窗口，前向行为如何（不依赖任何探测器）===")

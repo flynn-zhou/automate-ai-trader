@@ -91,6 +91,82 @@ def ema_line(bars, win=20):
     return out
 
 
+# ---------------------------------------------------------------- 数据源
+#
+# ★★ 2026-12-11（T226）：`load_bars` 读的是 `kbar_evolution`，而那张表的 5m
+#   只有 **481 根 / 1.7 天**；建窗用的 `market_range.db.bars_1h` 却有 3077 根
+#   / 128 天。于是所有「建窗 128 天、成交 1.7 天」的错配，让量能/窗口口径的
+#   差异在成交层**完全不可分辨**（实测未修前全表恒为同一组 2 笔）。
+#
+#   `market.db.bars` 的原生 5m 有 8925 根 / 31 天 —— 这是本机 5m 的天花板
+#   （1h 有 128 天，但探测器要的是 5m/15m）。
+
+def load_bars_market(db, interval=SPACE_MS, symbol="BTCUSDT"):
+    """从 `market.db.bars` 读某一周期的长历史（默认 5m）。"""
+    con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+    try:
+        rows = list(con.execute(
+            "SELECT open_time,o,h,l,c,v FROM bars WHERE symbol=? AND interval_ms=? "
+            "ORDER BY open_time", (symbol, int(interval))))
+    finally:
+        con.close()
+    return [_Bar(int(r[0]), float(r[1]), float(r[2]), float(r[3]),
+                 float(r[4]), float(r[5] or 0.0)) for r in rows]
+
+
+def load_bars_best(kbar_db, market_db=None, interval=SPACE_MS,
+                   symbol="BTCUSDT"):
+    """优先 `market.db` 的长历史，退回 `kbar_evolution`。
+
+    Returns: ``(bars, label)`` —— label 一定要打出来，否则「这份结论用的是
+    哪条序列」又会变成一个没人知道的口径（本项目已经吃过一次同类事故）。
+    """
+    if market_db and os.path.exists(market_db):
+        try:
+            bars = load_bars_market(market_db, interval, symbol)
+        except sqlite3.Error:
+            bars = []
+        if bars:
+            return bars, "market.db " + str(market_db)
+    return (load_bars(kbar_db, 0, interval=interval),
+            "kbar_evolution " + str(kbar_db))
+
+
+def coverage_days(bars):
+    """序列覆盖天数；空序列返回 0。"""
+    if not bars or len(bars) < 2:
+        return 0.0
+    return (int(bars[-1].ts) - int(bars[0].ts)) / 86400000.0
+
+
+# ---------------------------------------------------------------- 窗口闸
+
+def window_ok(ctx, kind, ts_close, bg):
+    """**生产语义**的窗口闸判定 —— 全仓库回测工具的唯一实现。
+
+    ★★ 2026-12-11（T226）修正：旧工具对**所有**形态都套 `window_at` 过滤，
+      而生产只在 `window_gate_enabled(kind)` 为真时才查窗口
+      （`pending_plan.detect_all` 的第 3393 行）。三引线 `WINDOW_GATE=False`，
+      于是它 198 个信号被整批吞成 10 个 —— 那是**测量错误**，不是策略差异。
+
+    Args:
+        ctx: `make_ctx(...)` 出来的上下文；`ctx.windows is None` = 豁免。
+        kind: **基准** kind（不是变体名）。
+        ts_close: 该根 K 的**收盘**时刻（`ts + space_ms`），判定用这个。
+        bg: `P.background_of(kind, d)`；None 表示不校验方向。
+    """
+    if getattr(ctx, "windows", None) is None:
+        return True
+    if not P.window_gate_enabled(kind):
+        return True
+    w = ctx.window_at(int(ts_close))
+    if w is None:
+        return False
+    if bg is not None and w.direction != bg:
+        return False
+    return True
+
+
 def make_ctx(bars, bars15=None, bars1h=None):
     """建 PlanContext。
 

@@ -3536,6 +3536,10 @@ class DecisionEngine:
             return out
         self._heal_unpriced_ts = now
         if not fills:
+            # ★ 这条早退也必须留痕：交易所流水为空 = 本轮确实无从核对，
+            #   和"这层根本没被调用"在日志上必须分得开。
+            logger.info("[挂单] 未定价出场自愈：交易所流水为空，%d 条无从核对"
+                        "（无平仓时刻跳过 %d）", len(usable), out["skipped"])
             return out
         out["checked"] = len(usable)
         WIN = 180000          # ±3 分钟：同一次平仓的成交只会落在这个窗口里
@@ -3593,11 +3597,19 @@ class DecisionEngine:
                     % (tid, px, len(hits), net_r))
             except Exception:                        # noqa: BLE001
                 pass
+        # ★ 无论补没补上都要留一句：静默返回是这个项目反复栽过的形状
+        #   ——「看起来跑了」和「真的跑了并确认无解」在日志上必须能分开。
+        #   补不上是**合法结论**（流水里确实没有那一笔），不是失败；
+        #   但只有写出来，读日志的人才不会以为这层没接线。
         if out["healed"]:
             logger.warning("[挂单] 未定价出场自愈：补回 %d 条（查 %d，"
                            "对不上 %d，无平仓时刻跳过 %d）",
                            out["healed"], out["checked"], out["unmatched"],
                            out["skipped"])
+        else:
+            logger.info("[挂单] 未定价出场自愈：本轮无可补（查 %d，"
+                        "对不上 %d，无平仓时刻跳过 %d）",
+                        out["checked"], out["unmatched"], out["skipped"])
         return out
 
     async def _reconcile_pending_ghosts(self, remote) -> Dict[str, int]:

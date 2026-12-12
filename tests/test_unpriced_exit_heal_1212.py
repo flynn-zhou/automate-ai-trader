@@ -221,3 +221,20 @@ async def test_user_trades_failure_does_not_raise(tmp_path):
     assert out["healed"] == 0
     assert float(st.get("t1")["exit_price"]) == 0.0
     st.close()
+
+
+# ---------------------------------------------------------------- 可观测性
+@pytest.mark.asyncio
+async def test_no_result_is_still_logged(tmp_path, caplog):
+    """补不上也必须留一句 —— 静默返回会让"没接线"和"确认无解"分不开。"""
+    import logging
+    st = _mk(tmp_path, [_row("t1")])
+    st.set_fill("t1", BAR, 100.0)
+    st.set_exit("t1", BAR + 60000, 0.0, 0.0, priced=False)
+    eng = _Stub(st, [])          # 流水里没有对应成交
+    with caplog.at_level(logging.INFO, logger="ai_trader.trading.engine"):
+        out = await _engine()._heal_unpriced_exits(eng)
+    assert out["healed"] == 0
+    assert any("未定价出场自愈" in (r.message or "") for r in caplog.records), \
+        [r.message for r in caplog.records]
+    st.close()

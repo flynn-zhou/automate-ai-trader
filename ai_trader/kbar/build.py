@@ -559,24 +559,35 @@ def build_and_persist_facts(kbar_db: str, symbol: str, interval_ms: int,
     ⚠ `rebuild=True` 会 delete_evolution 整表 —— 第 3 步的 n_touch 和第 4 步那五列
     会一起被删掉（表 1 看起来仍有 O/H/L/C，不说不会有人发现）。所以第 2 步整段重算后，
     必须按 2 → 3 → 4 的顺序把后两步重跑一遍。
+
+    ★ T251（2026-12-13）：删除与写入现在在**同一个事务**里（`st.atomic()`）。
+    在此之前两者分属两个会话、各自 commit，中途崩溃会留下空表 —— 而这一层
+    是纯增量的，空表等于永久丢失历史（生产实测：200 天 → 3 天）。
     """
     from . import facts as F
     _assert_writable_target(kbar_db, sources)
 
+    # ★★★ T251（2026-12-13）：**先算、后删**。原来是「边删边算」，
+    #   删在第一个会话里就 commit 了，写入在第二个会话里 —— 中间隔着
+    #   整个 bar_facts 的计算时间。任何中断（崩溃 / TimeoutStartSec=600 /
+    #   OOM / 断电）都会留下「删完了、没写回来」的表。12-09 21:10:07 的
+    #   生产事故就是这个形状：演化层从约 200 天掉到 22 行，之后只能靠
+    #   增量每 5 分钟长回 1 根，永远补不回历史。
+    #
+    #   现在的顺序：
+    #     ① 只读 line_counts（不写）
+    #     ② 在**没有任何事务**的情况下把 bar_facts 算完
+    #     ③ 一个 atomic() 事务里删 + 写，失败整体回滚 → 旧数据原封不动
     with KBarStore(kbar_db) as st:
         line_counts = st.line_counts_by_ts(symbol, interval_ms)
-        if rebuild:
-            deleted = st.delete_evolution(symbol, interval_ms)
-        else:
-            deleted = 0
-        rows, stats = F.bar_facts(bars, interval_ms,
-                                  range_rows=range_rows, ticks_by_bar=ticks_by_bar,
-                                  line_counts=line_counts,
-                                  slots_per_day=F.slots_per_day_for(interval_ms),
-                                  symbol=symbol)
+    rows, stats = F.bar_facts(bars, interval_ms,
+                              range_rows=range_rows, ticks_by_bar=ticks_by_bar,
+                              line_counts=line_counts,
+                              slots_per_day=F.slots_per_day_for(interval_ms),
+                              symbol=symbol)
     stats = dict(stats)
     stats["params"] = facts_params_snapshot(interval_ms)
-    stats["deleted"] = deleted
+    stats["deleted"] = 0
 
     if dry_run:
         stats["persisted"] = 0
@@ -585,7 +596,11 @@ def build_and_persist_facts(kbar_db: str, symbol: str, interval_ms: int,
 
     with KBarStore(kbar_db) as st:
         before = st.evolution_counts(symbol, interval_ms)
-        written = st.upsert_evolution(rows)
+        # ★ 删与写在**同一个事务**里：要么都生效，要么都不生效。
+        with st.atomic():
+            if rebuild:
+                stats["deleted"] = st.delete_evolution(symbol, interval_ms)
+            written = st.upsert_evolution(rows)
         after = st.evolution_counts(symbol, interval_ms)
         stats["persisted"] = written
         stats["db_before"] = before

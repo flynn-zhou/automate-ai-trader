@@ -42,6 +42,7 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..dbutil import synchronized as _synchronized
@@ -487,6 +488,10 @@ class KBarStore:
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._lock = threading.RLock()
+        # ★★ T251（2026-12-13）：是否已在 `atomic()` 事务里。
+        #   在里面时各写方法**不许自己 commit** —— 否则「删了再写」这两步
+        #   又会被拆成两个事务，中途崩溃就留一张空表（12-09 21:10 那次事故）。
+        self._in_txn = False
         self._con = sqlite3.connect(path, check_same_thread=False)
         self._con.execute("PRAGMA journal_mode=WAL")
         self._con.executescript(SCHEMA)
@@ -510,6 +515,48 @@ class KBarStore:
     @_synchronized
     def close(self) -> None:
         self._con.close()
+
+    @contextmanager
+    def atomic(self):
+        """把多个写操作合成**一个**事务：全成功才提交，出错整体回滚。
+
+        ★★ 为什么必须有这个（T251，2026-12-13 生产事故）：
+
+          `build_and_persist_facts(rebuild=True)` 的写法是「先 delete_evolution
+          整表、再 upsert 写回」，而这两步原本各自 `commit()`，
+          **中途不在同一个事务里**。2026-12-09 21:10:07 那次定时任务
+          以 `status=1` 退出，留下的正是这个形状的表：删完了、没写回来，
+          只剩崩溃前那 22 行。而这一层是**纯增量**的（每轮只算 1 根新 bar），
+          从此再也长不回历史 —— 200 天变成 3 天，且没有任何告警（新鲜度闸
+          只查 `MAX(ts)`，不看深度）。
+
+        ★ 用法：
+            with st.atomic():
+                st.delete_evolution(...)
+                st.upsert_evolution(rows)
+
+        ★ 嵌套安全：内层 `atomic()` 看到 `_in_txn` 已真就只让出控制权，
+          由最外层决定提交/回滚。`_synchronized` 用的是 RLock，可重入。
+        """
+        with self._lock:
+            if self._in_txn:
+                yield                      # 已在事务里 → 让最外层收尾
+                return
+            self._in_txn = True
+            try:
+                yield
+            except BaseException:
+                self._con.rollback()
+                raise
+            else:
+                self._con.commit()
+            finally:
+                self._in_txn = False
+
+    def _commit_unless_txn(self) -> None:
+        """在 `atomic()` 里就不提交 —— 交给最外层统一提交。"""
+        if not self._in_txn:
+            self._con.commit()
 
     def __enter__(self):
         return self
@@ -568,7 +615,7 @@ class KBarStore:
             + ",".join("?" * _EVO_NPLACE) + ") "
             "ON CONFLICT(symbol, interval_ms, ts) DO UPDATE SET " + _EVO_UPDATE,
             payload)
-        self._con.commit()
+        self._commit_unless_txn()          # ★ T251：atomic() 里交给最外层提交
         return cur.rowcount
 
     @_synchronized
@@ -577,7 +624,9 @@ class KBarStore:
         cur = self._con.execute(
             "DELETE FROM kbar_evolution WHERE symbol = ? AND interval_ms = ?",
             (symbol, int(interval_ms)))
-        self._con.commit()
+        # ★ T251：在 atomic() 里**不许**自己提交 —— 否则删除会和随后的写入
+        #   拆成两个事务，中途崩溃就留下空表（12-09 21:10 的生产事故）。
+        self._commit_unless_txn()
         return cur.rowcount
 
     @_synchronized

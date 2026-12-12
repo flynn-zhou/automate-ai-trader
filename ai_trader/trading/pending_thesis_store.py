@@ -1027,6 +1027,45 @@ class PendingThesisStore:
         self._conn.commit()
         return bool(cur.rowcount)
 
+    def unpriced_closed(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """终态但**未定价**的行（`priced=0`）—— 出场价自愈扫描的输入。
+
+        ★ 为什么需要它：平仓那一刻拿不到价的路径是真实存在的（对账发现
+          交易所已无此仓、我方平仓单已不可查）。那些行按 PRICED-1 的口径
+          写 `exit_price=0` + `priced=0`，**不编价**——这是对的。
+          但"当时不知道"不等于"永远查不到"：交易所的成交流水是独立、
+          更权威的事实源，晚几分钟就拉得到了。
+
+          旧代码缺的是**回头再看一眼**的人：终态闸允许"未定价被真价覆盖"
+          （见 _settle_pending_close 的早退条件），可那段逻辑只在那条 thesis
+          的平仓路径**再被走到**时才会执行；计划一旦终态、仓一旦清空，
+          没有任何入口会再碰它 —— 于是"未定价"就永久钉在那里。
+
+        ★ 只返回自愈所需的列，不返回整行：调用方一旦拿到全部字段，
+          就会忍不住自己判状态（状态判定权在状态机）。
+        """
+        from .thesis import TERMINAL_STATES
+        terms = tuple(sorted(str(s).upper() for s in TERMINAL_STATES))
+        ph = ",".join("?" * len(terms))
+        rows = self._conn.execute(
+            "SELECT thesis_id, bar_ts, state, exit_ts, filled_ts, direction,"
+            " order_price, stop_price, filled_price, exit_price, note"
+            " FROM pending_theses WHERE priced=0 AND upper(state) IN (%s)"
+            " ORDER BY bar_ts DESC LIMIT ?" % ph,
+            terms + (int(limit),)).fetchall()
+        out = []
+        for r in rows:
+            out.append({"thesis_id": str(r[0] or ""), "bar_ts": int(r[1] or 0),
+                        "state": str(r[2] or ""), "exit_ts": int(r[3] or 0),
+                        "filled_ts": int(r[4] or 0),
+                        "direction": str(r[5] or ""),
+                        "order_price": float(r[6] or 0),
+                        "stop_price": float(r[7] or 0),
+                        "filled_price": float(r[8] or 0),
+                        "exit_price": float(r[9] or 0),
+                        "note": str(r[10] or "")})
+        return out
+
     def thesis_brief(self, thesis_id: str) -> Optional[Dict[str, Any]]:
         """读一条 thesis 的极小快照（人工终止入口用来判断能不能动手）。
 

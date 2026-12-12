@@ -3392,6 +3392,22 @@ class DecisionEngine:
             except Exception as e:                   # noqa: BLE001
                 logger.error("[挂单] 幽灵计划核对失败（不影响交易）：%s", e,
                              exc_info=True)
+
+            # ★★ 2026-12-12：未定价出场的**回头补**。
+            #
+            #   平仓那一刻拿不到价、只能写 priced=0 是对的（不编价）；
+            #   但"当时拿不到"不等于"永远查不到" —— 交易所成交流水
+            #   是独立且更权威的事实源，晚几分钟就拉得到了。
+            #   旧代码缺的正是这个回头看一眼的人：计划一旦终态、仓一旦
+            #   清空，再没有任何入口会碰那条行，未定价就永久钉住。
+            #
+            #   ★ 独立 try：它失败不该被写成「挂单对账失败」，也不该
+            #     连累上面两个结果。节流在函数内部（10 分钟一次）。
+            try:
+                await self._heal_unpriced_exits()
+            except Exception as e:                   # noqa: BLE001
+                logger.error("[挂单] 未定价出场自愈失败（不影响交易）：%s", e,
+                             exc_info=True)
         except Exception as e:
             logger.error("挂单对账失败（不影响交易）", exc_info=True)
             # P3 的验收写的是「失败只记 risk 和日志」—— 只写日志不够：
@@ -3463,6 +3479,126 @@ class DecisionEngine:
         except Exception:                            # noqa: BLE001
             pass
         return True
+
+    async def _heal_unpriced_exits(self) -> Dict[str, int]:
+        """给「终态但未定价」的 thesis 补真实出场价 —— 交易所成交流水为准。
+
+        ★★ 为什么必须有这一层（2026-12-12）
+
+          生产库 40 笔已平仓里 23 笔 `priced=0`，`exit_price`/`net_r` 都是 0。
+          逐个看下来是两类，混在一起很容易误判成"最近的单子丢了价"：
+
+            · 21 笔是 11-20~11-26 的遗留行：那时候 `set_exit` 还**零调用**
+              （见 _close_position 里 P3 那段留档），出场事实根本没落过库；
+            · 3 笔是近期（12-05/12-06/12-09），平仓那一刻确实拿不到价。
+
+          更麻烦的是**两本账没连起来**：`trades` 有 131 行、其中 109 行
+          `exit_price_known=1`（真价齐全），但只有 5 行带 `thesis_id`
+          —— 账本里明明有答案，却对不回是哪条计划。`thesis_id` 是
+          2026-12-08 才补进 INSERT 的，所以旧账只能靠**时间窗**对齐。
+
+          这就是本方法的职责：不猜、不编，只做「时间窗内唯一一笔反向成交
+          → 认定它是这次平仓」这一种有证据的匹配；匹配不上就老实留着
+          `priced=0`（宁可"不知道"，也不要把入场价伪装成平仓价 ——
+          12-09 trades#129 那次 6.6U 真实亏损凭空消失就是这种伪装造成的）。
+
+        ★ 判据为什么锚 `exit_ts`：那是平仓**发生的那一刻**，由平仓路径写入。
+          `exit_ts≈0`（< 1e11，即 1973 年之前）意味着"连什么时候平的都不知道"，
+          时间窗匹配无从谈起 —— 这类行直接跳过，不去编。
+
+        ★ 为什么要节流：`user_trades` 是**带分页的网络请求**（每页 7 天）。
+          每根 K 都拉一次会把 REST 权重吃光，而这是个清理任务、不是热路径。
+        """
+        out = {"checked": 0, "healed": 0, "unmatched": 0, "skipped": 0}
+        try:
+            rows = self.pending.unpriced_closed(40)
+        except Exception as e:                       # noqa: BLE001
+            logger.error("[挂单] 读未定价终态失败：%s", e)
+            return out
+        if not rows:
+            return out
+        now = time.time()
+        if now - float(getattr(self, "_heal_unpriced_ts", 0.0)) < 600:
+            return out
+        # 只处理**知道平仓时刻**的行；其余不猜。
+        usable = [r for r in rows if int(r.get("exit_ts") or 0) >= 100000000000]
+        out["skipped"] = len(rows) - len(usable)
+        if not usable:
+            self._heal_unpriced_ts = now
+            return out
+        oldest = min(int(r["exit_ts"]) for r in usable)
+        days = int((int(now * 1000) - oldest) / 86400000) + 1
+        days = max(1, min(30, days))
+        try:
+            fills = await self.ex.user_trades(days_back=days, max_pages=10)
+        except Exception as e:                       # noqa: BLE001
+            logger.warning("[挂单] 拉成交流水失败，未定价出场本轮不补：%s", e)
+            return out
+        self._heal_unpriced_ts = now
+        if not fills:
+            return out
+        out["checked"] = len(usable)
+        WIN = 180000          # ±3 分钟：同一次平仓的成交只会落在这个窗口里
+        for r in usable:
+            tid = str(r["thesis_id"])
+            ets = int(r["exit_ts"])
+            up = str(r.get("direction") or "").lower() == "up"
+            want_side = "SELL" if up else "BUY"
+            hits = [f for f in fills
+                    if str(f.get("side") or "").upper() == want_side
+                    and abs(int(f.get("ts") or 0) - ets) <= WIN
+                    and float(f.get("price") or 0) > 0]
+            if not hits:
+                out["unmatched"] += 1
+                continue
+            qty = sum(abs(float(f.get("qty") or 0)) for f in hits)
+            if qty <= 0:
+                out["unmatched"] += 1
+                continue
+            # 多笔成交 → 按量加权（就是这一腿的离场均价），不是"取第一笔"。
+            px = sum(abs(float(f.get("qty") or 0)) * float(f["price"])
+                     for f in hits) / qty
+            entry = float(r.get("filled_price") or 0.0) \
+                or float(r.get("order_price") or 0.0)
+            stop = float(r.get("stop_price") or 0.0)
+            risk = abs(entry - stop)
+            # ★ 没有止损就**量不出 1R**：risk 会退化成 |入场价|，
+            #   算出来的 net_r 是个看着像真的数（本例 +0.1R），
+            #   而它背后没有风险单位 —— 这与"写 0 伪装成打平"是同一种错。
+            #   同一口径见 _close_position 里 P3 那段（分母为 0 时不写，
+            #   而不是写 0）。这里更进一步：止损缺失时连价都不落，
+            #   让 priced=0 如实表示"这条量不了"。
+            if entry <= 0 or stop <= 0 or risk <= 0:
+                out["unmatched"] += 1
+                continue
+            d = 1.0 if up else -1.0
+            net_r = round(((px - entry) * d) / risk, 4)
+            try:
+                self.pending.set_exit(
+                    tid, ets, px, net_r,
+                    note=("回填：出场价取自交易所成交流水（%d 笔加权）"
+                          % len(hits))[:300],
+                    priced=True)
+            except Exception as e:                   # noqa: BLE001
+                logger.warning("[挂单] %s 回填出场价失败：%s", tid, e)
+                continue
+            out["healed"] += 1
+            logger.warning(
+                "[挂单] %s 未定价出场已按成交流水补回：%.2f（%d 笔加权），"
+                "净 %+.4fR", tid, px, len(hits), net_r)
+            try:
+                self.db.log_risk(
+                    "pending_exit_price_healed",
+                    "%s: exit=%.4f legs=%d net_r=%+.4f"
+                    % (tid, px, len(hits), net_r))
+            except Exception:                        # noqa: BLE001
+                pass
+        if out["healed"]:
+            logger.warning("[挂单] 未定价出场自愈：补回 %d 条（查 %d，"
+                           "对不上 %d，无平仓时刻跳过 %d）",
+                           out["healed"], out["checked"], out["unmatched"],
+                           out["skipped"])
+        return out
 
     async def _reconcile_pending_ghosts(self, remote) -> Dict[str, int]:
         """thesis 一侧的核对：ARMED 计划必须有一张对应的交易所挂单。

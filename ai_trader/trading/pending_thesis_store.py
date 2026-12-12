@@ -721,12 +721,86 @@ class PendingThesisStore:
         # 那种"以为留了痕其实没有"比不留更糟。
         return old_state
 
+    #: ★★ T223（2026-12-12）：`note` 列的「裸动作流水」形态。
+    #:
+    #:   引擎每轮都会用 `",".join(placed)` 写一次 note —— 那是「这一轮做了
+    #:   什么动作」，不是「这条计划为什么结束」。生产实测（116 条里 19 条，
+    #:   占 25%）终态行的 note 只剩 `cancel` 或空串，于是「作废原因对不对」
+    #:   这个问题**根本无法回答**：原因在落库那一刻被同一轮的流水覆盖掉了。
+    #:
+    #:   这就是 T223 要拦的东西。判据只用「形态」，不猜中文语义：
+    #:     · 只有动作名（place_order / cancel / ...）→ 裸流水
+    #:     · 带 `:`（如 `cancel:thesis_expired`）→ 带原因，不是裸流水
+    _ACTION_TOKENS = frozenset((
+        "place_order", "cancel", "close", "chase_reprice",
+        "place_failed", "selfcheck_cancel", "repriced",
+    ))
+
+    @classmethod
+    def _is_action_dump(cls, note: Any) -> bool:
+        """这条 note 是不是「只有动作名、没有原因」的裸流水（空串也算）。"""
+        s = str(note or "").strip()
+        if not s:
+            return True
+        if ":" in s:
+            return False
+        parts = [p.strip() for p in s.replace(";", ",").split(",") if p.strip()]
+        return bool(parts) and all(p in cls._ACTION_TOKENS for p in parts)
+
+    def _keep_note(self, thesis_id: str, want_note: Any) -> Any:
+        """★★ T223：终态行/已有事实的行，note 不许被同轮的裸流水覆盖。
+
+        事故（2026-12-12 复盘 76 条作废单）：19 条（25%）的 note 只剩
+        `cancel` / `''`。它们其实都有原因 —— 状态机的 `Action.reason`
+        （`thesis_expired` 等）与「入场价已被穿过」那段写的中文说明都在，
+        但下一轮 upsert 拿 `",".join(placed)` 把整列覆盖掉了。后果是
+        「这批作废对不对」这类必须靠原因回答的问题，事后**无法回答**。
+
+        ★ 只拦 note 这一列：state / 游标 / 锚点照常写入（与
+          `_block_state_rewind` 同一条原则 —— 整条拒绝会制造新的冻结）。
+        ★ 只在「旧 note 有意义」且「这行已有事实或已进终态」时拦截：
+          否则活行被一条过期的失败原因永久粘住，反而误导。
+
+        Returns: 实际应当写入的 note。
+        """
+        if not self._is_action_dump(want_note):
+            return want_note
+        try:
+            cur = self._conn.execute(
+                "SELECT state, note, filled_ts, exit_ts"
+                " FROM pending_theses WHERE thesis_id=?",
+                (str(thesis_id),)).fetchone()
+        except Exception:                           # noqa: BLE001
+            return want_note
+        if cur is None:
+            return want_note
+        old_state = str(cur[0] or "")
+        old_note = str(cur[1] or "")
+        if not old_note.strip() or self._is_action_dump(old_note):
+            return want_note
+        try:
+            filled_ts = int(cur[2] or 0)
+            exit_ts = int(cur[3] or 0)
+        except (TypeError, ValueError):
+            filled_ts = exit_ts = 0
+        from .thesis import TERMINAL_STATES
+        has_fact = (filled_ts > 0 or exit_ts > 0
+                    or old_state.upper() in {str(s).upper() for s in TERMINAL_STATES})
+        if not has_fact:
+            return want_note
+        logger.info(
+            "[挂单] 保留 %s 的 note（%s）—— 拒绝用裸动作流水 %r 覆盖已有原因",
+            thesis_id, old_state, str(want_note or ""))
+        return old_note
+
     def upsert_thesis(self, row: Dict[str, Any]) -> None:
         """把一条 thesis 的当前状态写进去（按 thesis_id 覆盖）。
 
         ★★ 2026-12-09：**状态迁移要守门**。已经有 filled_ts / exit_ts
         的行不许被写回 ARMED / EXPECTED（见 `_block_state_rewind`，
         事故见那段注释）。
+        ★★ 2026-12-12（T223）：**note 也要守门** —— 终态行的原因不许被
+        同一轮的裸动作流水覆盖（见 `_keep_note`）。
         """
         cols = ", ".join(FIELDS)
         marks = ", ".join("?" for _ in FIELDS)
@@ -754,7 +828,9 @@ class PendingThesisStore:
                  row.get("armed_bar_ts"),
                  int(row.get("fill_bar_ts") or 0),
                  row.get("armed_ref_close"),
-                 1 if row.get("ambiguous") else 0, row.get("note", ""),
+                 1 if row.get("ambiguous") else 0,
+                 # ★★ T223：终态原因不许被同轮的裸动作流水覆盖。
+                 self._keep_note(row["thesis_id"], row.get("note", "")),
                  int(row.get("updated_ts") or time.time() * 1000)]
         self._conn.execute(
             "INSERT INTO pending_theses (thesis_id, %s) VALUES (?, %s) "

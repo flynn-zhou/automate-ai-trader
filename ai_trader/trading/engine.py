@@ -138,6 +138,34 @@ from . import policy as _POLICY  # noqa: E402
 REPRICE_MIN_RR: float = 1.5
 
 
+def pending_note_text(placed, failed_place: bool,
+                       reasons=(), place_err: str = "") -> str:
+    """★★ T223（2026-12-12）：`pending_theses.note` 该写什么。纯函数，不碰状态。
+
+    事故事实：76 条作废里 19 条（25%）的 note 只剩 `cancel` 或空串 —— 因为
+    引擎每轮都用 `",".join(placed)` 覆盖整列，而那记的是「本轮做了什么
+    动作」，不是「这条计划为什么结束」。于是「这批作废对不对」这类
+    必须靠原因回答的问题，事后**无法回答**。
+
+    原因其实一直就在手上：状态机的 `Action.reason`（`thesis_expired` /
+    `ema_cross` / ...），以及挂单失败时路由层算出的 `blocked`。这里只是
+    把「做了什么」换成「为什么」。
+
+    优先级（高 → 低）：
+      ① 挂单失败  → ``place_failed: <路由层原因>``（不是光写三个字）
+      ② 有原因    → ``kind:reason`` 用 `; ` 连接
+      ③ 都没有    → 退回旧口径 `",".join(placed)`
+
+    ★ 400 字上限与 `note` 列的历史写入上限一致（见 store 的 `[:400]`）。
+    """
+    if failed_place:
+        return ("place_failed: %s"
+                % (place_err or "路由层未给原因（查 risk_events）"))[:400]
+    if reasons:
+        return ("; ".join(str(r) for r in reasons))[:400]
+    return (",".join(str(x) for x in placed) or "")[:400]
+
+
 def reprice_verdict(entry: float, stop: float, target: float,
                     new_price: float, *,
                     floor_pct: float,
@@ -8988,6 +9016,19 @@ class DecisionEngine:
             placed = []
             failed_place = False
             suppressed = False
+            # ★★ T223（2026-12-12）：note 列要写「**为什么**」，不是「做了什么」。
+            #
+            #   原来 note 只有 `",".join(placed)` —— 即本轮执行了哪些动作。
+            #   生产实测 76 条作废里有 19 条（25%）的 note 只剩 `cancel` 或
+            #   空串，于是「这批作废对不对」事后无法回答：原因被同一轮的
+            #   流水覆盖了。而原因其实**就在手上** —— 状态机的
+            #   `Action.reason`（thesis_expired / ema_cross / ...），以及
+            #   挂单失败时路由层给出的 `blocked`。
+            #
+            #   所以：动作执行成功 → 记 `kind:reason`；挂单失败 → 记
+            #   `place_failed: <路由层原因>`。两者都没有时才退回旧口径。
+            _note_reasons = []
+            _place_err = ""
             # ★ BUS-B：这条预期的挂单被**哪道闸**拦住、理由是什么。
             #   空串 = 没被拦（要么挂了、要么压根没到挂单那一步）。
             blocked = ""
@@ -9100,6 +9141,10 @@ class DecisionEngine:
                 done = await self._apply_pending_action(act, th, ts)
                 if done:
                     placed.append(act.kind)
+                    # ★ T223：动作带的原因进 note（如 `cancel:thesis_expired`）。
+                    _ar = str(getattr(act, "reason", "") or "")
+                    if _ar:
+                        _note_reasons.append("%s:%s" % (str(act.kind), _ar))
                 elif str(getattr(act, "kind", "") or "") == "place_order":
                     failed_place = True
                     # ★ BUS-B：把路由层的拒绝原因取出来（哪道闸 + 为什么）。
@@ -9111,6 +9156,8 @@ class DecisionEngine:
                         blocked = str(getattr(_r, "rejection", "") or "")
                     if not blocked:
                         blocked = "挂单未成功（路由层未给出原因，查 risk_events）"
+                    # ★ T223：失败原因落进 note，别只写一个 `place_failed`。
+                    _place_err = blocked
                     # ★ MGN-3：手数记在路由过程上（与 `_last_route` 同源、同时清空），
                     #   决策文案才能写出「本应挂多少」。取不到就是 0，文案不写手数。
                     _placed_qty = float(getattr(self, "_last_route_qty", 0.0) or 0.0)
@@ -9467,6 +9514,11 @@ class DecisionEngine:
                     pass
                 _p_fill_ts = 0
 
+            # ★★ T223（2026-12-12）：note 的取值口径 —— 原因优先，流水兜底
+            #   （判据只写在 `pending_note_text` 一处，这里不许再抄一份）。
+            _note_text = pending_note_text(
+                placed, failed_place, _note_reasons, _place_err)
+
             _next_index = newp["next_index"] if _persist_next is None \
                 else int(_persist_next)
             # ★ CURSOR-1（2026-12-02）：游标时间戳 = 「已判过的最后一根」。
@@ -9486,7 +9538,11 @@ class DecisionEngine:
                     fill_bar_ts=_p_fill_ts,
                     armed_ref_close=_p_ref,
                     bar_ts=ts, ambiguous=bool(res.ambiguous),
-                    note=",".join(placed) or ("place_failed" if failed_place else "")))
+                    # ★★ T223（2026-12-12）：优先写原因。
+                    #   `place_failed` 只是「失败了」三个字，路由层明明给了
+                    #   `blocked`（哪道闸 + 为什么），以前却只把它塞进
+                    #   risk_events —— 决策流和 thesis 行上都看不见。
+                    note=_note_text))
             except Exception as e:
                 logger.error("[挂单] 落库 %s 失败：%s", tid, e, exc_info=True)
                 self.db.log_risk("pending_store_error", "%s: %s" % (tid, str(e)[:200]))

@@ -188,6 +188,33 @@ CLOSED_THESIS = "CLOSED_THESIS"
 #: 而没有人会发现 —— 这正是项目禁的「静默归档」。
 CLOSED_BREAKEVEN = "CLOSED_BREAKEVEN"
 
+# ════════════════════════════════════════════════════════════════════
+# ★★★ state 与 net_r 是两个轴，不是一个（T246，2026-12-12 定死）
+#
+#   这里记的是**结局归因**：哪条规则结束了这条计划。
+#   它**不是**盈亏方向。盈亏的唯一口径是 `net_r`，且必须 `priced=1`。
+#
+#   为什么必须写清楚：这两条约定在代码里曾经同时存在、互相矛盾 ——
+#     · 本文件：`CLOSED_TP` 由 `emit(CLOSED_TP, SATISFIED, ...)` 写，
+#       覆盖「打止盈 / 惊喜K / 恐慌盘 / 观察线拒绝」四种结局；其中
+#       `observation_reject` 按当根收盘价出场，**可能是亏的**。
+#     · engine._book_thesis_exit：同一列按 `net_r > 0` 反推，即「赚钱才叫 TP」。
+#   名字一样、意思不一样，谁读到哪条全凭运气。
+#
+#   生产实证（2026-12-12）：40 笔已平仓、19 笔已定价，其中 10 笔 CLOSED_TP
+#   有 **3 笔净 R 为负**（-0.727R / -0.313R / -0.118R）。谁拿 state 数胜率，
+#   谁就把这三笔算成了盈利 —— 那是口径错，不是数字错。
+#
+#   ★ 处置方式：**不改历史 state**。把 TP 按盈亏改成 SL 正是下面那条
+#     「静默归档」注释禁止的事，而且会让「打到止盈」与「止损出场」在库里
+#     再也分不开（回测归因全毁）。要修的是**读的人**：
+#       · 盈亏 → `pending_thesis_store.pnl_outcome(row)`（唯一口径）；
+#       · 界面 → 按 net_r 说真话，见 `web/app.py::_closed_verdict`。
+#
+#   ★ 一句话给后来的人：看到 CLOSED_TP 不要读成「赚了」，
+#     要读成「这条计划以满意的方式收尾」；赚没赚去看 net_r。
+# ════════════════════════════════════════════════════════════════════
+
 STATES = (EXPECTED, ARMED, FILLED, INVALIDATED, CANCELLED, EXPIRED,
           CLOSED_TP, CLOSED_SL, CLOSED_THESIS, CLOSED_BREAKEVEN)
 

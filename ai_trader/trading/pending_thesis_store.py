@@ -947,6 +947,71 @@ class PendingThesisStore:
                 (int(ts), float(price), float(net_r), 1 if priced else 0,
                  note, int(time.time() * 1000), thesis_id))
         self._conn.commit()
+        # ★★ T246（2026-12-12）：口径金丝雀。
+        #
+        #   `CLOSED_TP` 是**状态机的结局归因**（哪条规则结束的计划），
+        #   不是「赚了钱」。这个桶里混着四种结局：打止盈 / 惊喜K / 恐慌盘 /
+        #   观察线拒绝，最后那种（`observation_reject`，见 thesis.py:2372）
+        #   按收盘价出场，**可能是亏的** —— 生产实测 10 笔已定价的 TP 里
+        #   就有 3 笔净 R 为负。
+        #
+        #   这里不改 state：把 TP 按盈亏改成 SL 正是项目禁的「静默归档」
+        #   （thesis.py:184-189 那条注释为证），而且会让「打到止盈」和
+        #   「止损」在库里再也分不开。要改的是**读的人**，见 pnl_outcome。
+        #
+        #   但矛盾本身要留痕：拿 state 当胜率的人必须能查到这件事发生过。
+        if priced and float(net_r) < -1e-9:
+            try:
+                _st = self._conn.execute(
+                    "SELECT state FROM pending_theses WHERE thesis_id=?",
+                    (str(thesis_id),)).fetchone()
+                if _st and str(_st[0] or "").upper() == "CLOSED_TP":
+                    logger.warning(
+                        "[挂单] %s 结局记为 CLOSED_TP（规则满意），但真实净 %+.3fR"
+                        " 是亏损 —— state 只表示归因，盈亏只看 net_r",
+                        thesis_id, float(net_r))
+            except Exception:                        # noqa: BLE001
+                pass
+
+    @staticmethod
+    def pnl_outcome(row: Any) -> str:
+        """**盈亏的唯一口径**：从一行 thesis 判 win / loss / flat / unknown。
+
+        ★★ T246（2026-12-12）：为什么需要这个函数
+
+          库里同时存在两条互相矛盾的约定，谁读到哪条全凭运气：
+
+            · 状态机（thesis.py）：`state` 是**结局归因** —— 哪条规则结束了
+              这条计划。`CLOSED_TP` 由 `emit(CLOSED_TP, SATISFIED, ...)` 写，
+              覆盖「打止盈 / 惊喜K / 恐慌盘 / 观察线拒绝」四种；其中
+              `observation_reject` 按当根收盘价出场，**可能亏钱**。
+            · 平仓回写（engine._book_thesis_exit）：`state` 按 `net_r > 0` 反推，
+              即「赚钱就叫 TP」。
+
+          两者都叫 state，含义不同。生产实证：10 笔已定价的 CLOSED_TP 里
+          3 笔净 R 为负（-0.727R / -0.313R / -0.118R）。任何「数 CLOSED_TP
+          算胜率」的统计都会高估 —— 那不是数字不准，是**口径错了**。
+
+        ★ 定下来的口径（不要再改）：
+            state = 结局归因，永不表示盈亏方向；
+            net_r = 盈亏的唯一口径，且必须 `priced=1` 才可信。
+
+        ★ 为什么 `priced=0` 返回 "unknown" 而不是 "flat"：
+          平仓价未知时 net_r 恒 0，把它当打平会稀释分母、把胜率往中间拉。
+          「量不了」必须和「打平」分开 —— 同一个 0.0 不许有两种意思
+          （PRICED-1 的老教训，见 set_exit 的 docstring）。
+        """
+        try:
+            if int(row.get("priced") or 0) != 1:
+                return "unknown"
+            r = float(row.get("net_r") or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            return "unknown"
+        if r > 1e-9:
+            return "win"
+        if r < -1e-9:
+            return "loss"
+        return "flat"
 
 
     # ------------------------------------------------ 人工终止（T218）

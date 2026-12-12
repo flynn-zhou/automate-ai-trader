@@ -118,6 +118,44 @@ _STATE_VERDICT = {
 _TERMINAL_STATES = {"CLOSED_TP", "CLOSED_SL", "CLOSED_THESIS",
                     "CANCELLED", "CANCELED", "EXPIRED", "REJECTED"}
 
+#: 终态的**人话**。注意：这里只是名字，赚没赚由 `_closed_verdict` 按
+#: `net_r` 说（T246）。
+_CLOSED_LABEL = {
+    "CLOSED_TP": "已止盈",
+    "CLOSED_SL": "已止损",
+    "CLOSED_THESIS": "已按计划退出",
+    "CLOSED_BREAKEVEN": "已保本退出",
+}
+
+
+def _closed_verdict(state, row) -> str:
+    """终态标签：**盈亏一律按 net_r 说**，不按 state 说（T246，2026-12-12）。
+
+    ★ 为什么不能直接用 `_STATE_VERDICT["CLOSED_TP"] = "已止盈"`：
+      `CLOSED_TP` 是状态机的**结局归因**（打止盈 / 惊喜K / 恐慌盘 /
+      观察线拒绝四种都归它），其中 `observation_reject` 按当根收盘价出场，
+      **可能是亏的**。生产实测：10 笔已定价的 TP 里有 3 笔净 R 为负
+      （-0.727R / -0.313R / -0.118R）—— 直接显示「已止盈」就是在对这三笔
+      说假话。
+
+    ★ `priced=0` 时**不显示 R**：平仓价未知时 net_r 恒 0，拿出一个 0.00R
+      会被读成「打平」，那是 T162 明令禁止的（显示出来的数字必须可信）。
+      宁可不给数，也不给一个假的 0。
+    """
+    st = str(state or "").upper()
+    label = _CLOSED_LABEL.get(st, st or "已结束")
+    try:
+        priced = int(row.get("priced") or 0) == 1
+        net_r = float(row.get("net_r") or 0.0)
+    except (TypeError, ValueError, AttributeError):
+        return label + "（平仓价未知）"
+    if not priced:
+        return label + "（平仓价未知）"
+    if st == "CLOSED_TP" and net_r < -1e-9:
+        # 名字叫止盈、实际亏损：照实说，别让标签替数字撒谎。
+        label = "已退出（实际亏损）"
+    return "%s %+.2fR" % (label, net_r)
+
 #: 挂单扫描节奏（15m）。重试兜底截止时间按它算。
 _SCAN_INTERVAL_MS = 15 * 60 * 1000
 
@@ -552,6 +590,9 @@ def _exec_flow_one(tid, row, acts, risks, now, max_attempts):
 
     # ---- 判定
     code, verdict = _STATE_VERDICT.get(state, ("waiting", state or "未知"))
+    # ★★ T246（2026-12-12）：终态的文案按 net_r 说真话，见 `_closed_verdict`。
+    if code == "done":
+        verdict = _closed_verdict(state, row)
     if code == "waiting" and placed_ts:
         code, verdict = "placed", "已挂单，等价格走到"
     if code == "waiting" and n_attempts and not placed_ts:

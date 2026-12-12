@@ -238,3 +238,20 @@ async def test_no_result_is_still_logged(tmp_path, caplog):
     assert any("未定价出场自愈" in (r.message or "") for r in caplog.records), \
         [r.message for r in caplog.records]
     st.close()
+
+
+def test_cancelled_and_expired_are_not_unpriced_closed(tmp_path):
+    """作废计划天然没有出场价 —— 不许被当成"未定价已平仓"。
+
+    生产实证：第一版用 TERMINAL_STATES 过滤，作废行按 bar_ts 倒序把
+    LIMIT 40 占满，真正的 23 条已平仓一条都进不来，自愈每轮空转且静默。
+    """
+    st = _mk(tmp_path, [_row("c1", state="CANCELLED"),
+                        _row("c2", state="EXPIRED"),
+                        _row("c3", state="INVALIDATED"),
+                        _row("ok", state="CLOSED_TP")])
+    for tid in ("c1", "c2", "c3", "ok"):
+        st.set_exit(tid, BAR + 60000, 0.0, 0.0, priced=False)
+    got = [r["thesis_id"] for r in st.unpriced_closed(40)]
+    assert got == ["ok"], got
+    st.close()

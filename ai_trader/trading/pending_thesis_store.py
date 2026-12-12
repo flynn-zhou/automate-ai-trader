@@ -1044,15 +1044,26 @@ class PendingThesisStore:
         ★ 只返回自愈所需的列，不返回整行：调用方一旦拿到全部字段，
           就会忍不住自己判状态（状态判定权在状态机）。
         """
-        from .thesis import TERMINAL_STATES
-        terms = tuple(sorted(str(s).upper() for s in TERMINAL_STATES))
-        ph = ",".join("?" * len(terms))
+        # ★★★ 只认 CLOSED_*，不许用 TERMINAL_STATES。
+        #
+        #   第一版就是拿 TERMINAL_STATES 过滤的，生产上立刻暴雷：
+        #   CANCELLED / EXPIRED / INVALIDATED 也是终态，而它们**天然**没有
+        #   出场价（计划压根没成交），priced=0 是它们正确的常态。
+        #   于是查询按 bar_ts 倒序先捞满 40 条作废计划，真正的 23 条已平仓
+        #   一条都进不来 —— 自愈每轮都在「查了 40 条、可用 0 条」上空转，
+        #   日志上还安安静静（因为「无平仓时刻的行」正是静默跳过的那条）。
+        #
+        #   语义上也该这样：「未定价」只在**有出场这件事**的前提下才成立。
+        #   一条从来没成交、也没平过仓的计划，谈不上「出场价丢了」。
+        closed = ("CLOSED_TP", "CLOSED_SL", "CLOSED_THESIS",
+                  "CLOSED_BREAKEVEN")
+        ph = ",".join("?" * len(closed))
         rows = self._conn.execute(
             "SELECT thesis_id, bar_ts, state, exit_ts, filled_ts, direction,"
             " order_price, stop_price, filled_price, exit_price, note"
             " FROM pending_theses WHERE priced=0 AND upper(state) IN (%s)"
             " ORDER BY bar_ts DESC LIMIT ?" % ph,
-            terms + (int(limit),)).fetchall()
+            closed + (int(limit),)).fetchall()
         out = []
         for r in rows:
             out.append({"thesis_id": str(r[0] or ""), "bar_ts": int(r[1] or 0),

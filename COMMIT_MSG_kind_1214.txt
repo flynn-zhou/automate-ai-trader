@@ -1,0 +1,43 @@
+fix(kind): 持仓对象的形态归属补上写端与落库（公共止盈豁免自 2026-12-13 写下起从未生效）
+
+问题：engine 的公共止盈豁免读的是 p.get("kind")（p = self.pos），而全仓
+**没有任何一处往 self.pos 写 kind**，trades 表也没有这一列。于是：
+
+  · 内存里每一笔仓的 kind 恒为 None → policy.is_public_tp_exempt(None) 恒为 False；
+  · 即使内存写对了，pos 每 5 分钟/每次重启都从 trades 行重建，而不是从 thesis，
+    所以还得有列，才谈得上「重启后仍然有效」。
+
+证据（对 HEAD 做 AST 扫描，两个 pos 构造点 + _pos_from_row 全部没有 kind）：
+  #1 keys=[bars,best,dust,entry,entry_ts,fee,max_hold_bars,open_reason,origin,qty,side,signal,stop,target,trade_id,worst]
+  #2 keys=[bars,best,entry,entry_ts,fee,lots,max_hold_bars,open_reason,origin,paper,qty,side,stop,target,thesis_id,thesis_qty,trade_id,worst]
+  _pos_from_row: kind? False
+
+★ 定性：这不是「某次改动之后才失效」，而是自 2026-12-13 那版豁免写下**那一刻起
+  就从未生效过** —— 读端存在、写端不存在。静态检查、类型标注、日志都不会报错，
+  只有真正跑到「本该豁免」的那一笔时，才会静默按「不豁免」处理。
+
+★ 责任在写这一侧：is_public_tp_exempt 的注释写着「按 kind 查」，却从没验证过
+  pos 里到底有没有 kind。这类「读端先写、写端忘了」的死字段在本仓库已经是第四次
+  （pending_thesis_store.set_fill 零调用、_remember_sizing 里的 kind 只进了 size_memo、
+  exit_price_known 只在 UPDATE 里写、以及这次）。
+
+改动（只补写端与落库，不改任何判定逻辑）：
+  · trades 表新增 kind 列（CREATE + _MIGRATIONS 幂等补列，老库可迁移）；
+  · INSERT trades / open_trades 带上并读回 kind；
+  · 两处 self.pos 构造写入 kind（挂单成交、趋势开仓）；
+  · _pos_from_row 从账本行带回 kind（重启/对账重建）；
+  · 成交落账 log_trade 带上 kind。
+
+行为影响：本条单独部署**不改变任何行为** —— 读端（公共止盈豁免）随 MPIN 接线
+那条提交一起进。这是有意为之：先把「字段真的有写」钉死，再让读端生效；两条
+一起进的话，任一条失效都看不出来。
+
+测试：tests/test_kind_plumbing_1214.py（4 条）
+  · AST 不变量：所有 self.pos = {...} 必须带 kind（对 HEAD 跑必红，已实测）；
+  · _pos_from_row 返回必须带 kind（重启失忆的守门）；
+  · trades 行 kind 写→存→读 全链；
+  · trades.kind 必须有迁移条目（否则线上老库读不到这一列）。
+
+★ 关于「有没有测试放过去了」：没有 —— 因为这处豁免**零覆盖**。既没有端到端的
+  豁免测试，也没有一条断言 pos 带 kind。不是测试被骗了，是根本没人测过它，
+  所以它能安静地活到审查为止。

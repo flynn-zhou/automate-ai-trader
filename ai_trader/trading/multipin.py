@@ -99,6 +99,16 @@ class Params(NamedTuple):
     vol_base_days: int = 90          # 长期基准：N 天中位量（按日刷新，见 Context）
     vol_ratio_max: float = 0.90      # 比值上限（第一版 0.80 会拒掉标准样本 0.812）
 
+    # ---- v2：生命线计数口径（2026-12-13 用户重述）----
+    band_slope_lookback: int = 12    # 倾斜判定回看根数（12 根 = 36 分钟）
+    pin_count_trigger: int = 3       # 站上生命线之后第几次插针才做
+    atr_n: int = 14                  # ATR 周期
+    atr_max_lookback: int = 96       # 「最大 ATR」的回看窗口（96 根 = 8 小时）
+    tp_atr_mult: float = 4.0         # 止盈 = N × 最大 ATR（用户：4R）
+    #: 计数起点的状态判据。ema50_band = EMA50 穿越 144/169 通道（用户口径）；
+    #: price_band = 价格穿越通道（上一版，留作对比）。
+    regime_mode: str = "ema50_band"
+
     # ---- 出场 ----
     max_hold_bars: int = 240         # 240 根 3m = 12 小时，超时按收盘平
     order_ttl_bars: int = 48         # 挂单寿命：48 根（144 分钟）不成交作废
@@ -436,4 +446,479 @@ def detect(bars: Sequence[Bar], ctx: Context, p: Params = Params(),
             ref_pin_i=pr.prev.i, origin_i=origin_i,
             protrude=pr.cur.protrude, depth=pr.depth,
             trend_pct=ctx.trend_pct(i), vol_ratio=ratio))
+    return out
+
+# ================================================================ v2 口径
+# 2026-12-13 用户重述（这一版替换 v1 的「吞没对」触发，不删 v1，两份都留着对比）：
+#
+#   「上涨形态举例，价格要在 EMA-144 和 149 之上，EMA-144 和 149 要有倾斜方向，
+#     EMA-144 和 149 是我们的生命线，站上 EMA-144 和 149 之后，我们记录往上插针
+#     次数，达到 3 次才开始做，目标就是弱趋势上沿，止损永远是跌破 ema200 止损，
+#     止盈 3 倍最大 atr」
+#
+# 与 v1 的三处实质差别（为什么必须重跑、不能拿旧结果外推）：
+#
+#   1. **触发换成了「计数」**：v1 是「后一根针吃掉前一根」（一对就出），
+#      v2 是「站上生命线之后第 3 次向上插针才出」。样本量会掉一个量级，
+#      但每次出单前的信息更多。
+#   2. **加了「生命线」前置**：价格必须在 EMA144/169 之上，且两条线必须同向倾斜。
+#      这是 v1 完全没有的**状态闸**——v1 那 3,543 个事件里绝大多数根本没有
+#      站在生命线上方，这是 v1 期望为负的一个合理嫌疑。
+#   3. **止损这次自然变宽**：价格站在 EMA144/169 之上时，EMA200 在它们下方，
+#      所以「收盘破 EMA200」的距离不再是 v1 里那个要命的 0.09%（=1R 成本）。
+#      v1 报告第五节说的「成本 = 1R」的结构性毛病，被「必须站在生命线上方」
+#      这条前置条件在一定程度上治掉了 —— 这是本次重跑最值得期待的一点。
+#
+#   ⚠ 「149」按 EMA169 读：全文其余处都写 169，且 144/169 正是本仓「井字带」
+#     的固定口径（kbar/lines.py: EMA_PERIODS）。若你确实要 149 我改一个数即可。
+#
+#   ⚠ 「止盈 3 倍最大 atr」按「3 × 入场前 atr_max_lookback 根内的 ATR 最大值」
+#     实现。用「最大值」而不是「当前值」是用户原话，含义是止盈目标要够宽，
+#     不被入场那一刻的低波动压小；代价是它会让很多单子挂不到。
+
+SIDE_LONG = "up"
+SIDE_SHORT = "down"
+
+
+def atr_series(bars: Sequence[Bar], n: int) -> List[Optional[float]]:
+    """ATR（真实波幅的简单平均）——与 tools/backtest.py::atr 同口径。
+
+    TR 必须用**前一收盘**算：只用 high-low 会在跳空处低估波幅。
+    不足 n+1 根给 None，不许拿半截窗口充数。
+    """
+    out: List[Optional[float]] = []
+    acc: List[float] = []
+    for i, b in enumerate(bars):
+        if i == 0:
+            out.append(None)
+            acc.append(b.h - b.l)
+            continue
+        pc = bars[i - 1].c
+        tr = max(b.h - b.l, abs(b.h - pc), abs(b.l - pc))
+        acc.append(tr)
+        if i < n:
+            out.append(None)
+            continue
+        out.append(sum(acc[i - n + 1:i + 1]) / n)
+    return out
+
+
+def rolling_max(values: Sequence[Optional[float]], n: int) -> List[Optional[float]]:
+    """滚动最大值；窗口内有 None 就给 None（宁缺勿错）。"""
+    out: List[Optional[float]] = []
+    for i in range(len(values)):
+        if i + 1 < n:
+            out.append(None)
+            continue
+        seg = values[i - n + 1:i + 1]
+        out.append(None if any(v is None for v in seg) else max(seg))
+    return out
+
+
+class PinStopStrategy(NamedTuple):
+    """v2 的一次出单（字段与 v1 的 Signal 刻意分开，避免两套口径混用）。"""
+    side: str
+    regime_i: int          # 站上生命线的那根
+    pin_count: int         # 本次是站上之后第几次插针（= 触发阈值）
+    trigger_i: int         # 触发插针自己的下标
+    confirm_i: int         # 该插针被确认的下标（出单时刻）
+    order_from_i: int
+    entry_static: float    # 起涨点那根开盘价
+    entry_mid: float       # 生命线带中间价（出单时）
+    stop_line: float       # EMA200（出单时，之后逐根跟随）
+    atr_max: float         # 3×ATR 止盈用的「最大 ATR」（点数）
+    band_slope_pct: float  # 生命线倾斜度（诊断：出单时 144 与 169 的斜率差）
+    vol_ratio: float
+
+
+def detect_pin_count(bars: Sequence[Bar], ctx: "Context", p: Params = Params(),
+                     side: str = SIDE_LONG,
+                     drop: Optional[Dict[str, int]] = None) -> List[PinStopStrategy]:
+    """v2 触发：站上生命线 + 倾斜 + 第 N 次插针。
+
+    状态机（逐根，全部只用已收盘数据）：
+        ABOVE   close > max(ema144, ema169) 且 ema144、ema169 都在上行（下行镜像）
+        BELOW   close < min(ema144, ema169)
+        中间带  不改变状态（价格在两条线之间来回不算破也不算出）
+
+    ABOVE 期间每确认一根「向上插针」就 +1；到 pin_count_trigger 出单一次，
+    然后计数清零（同一段行情不会连着出两单，要等下一次重新站上）。
+
+    为什么用「站点态」而不是「逐根判定」：用户把 144/169 叫**生命线**，
+    语义是「站上去之后就在这段趋势里了」，不是每根都要重新过一遍条件。
+    """
+    out: List[PinStopStrategy] = []
+    n = len(bars)
+    if n == 0:
+        return out
+    lo_line = ctx.band_lo
+    hi_line = ctx.band_hi
+    trail = ctx.ema_trail
+    atr = atr_series(bars, p.atr_n)
+    atr_max = rolling_max(atr, p.atr_max_lookback)
+
+    want = SIDE_UP if side == "up" else SIDE_DOWN
+    above = False
+    regime_i = -1
+    count = 0
+    fired = False
+    pins = {pin.i: pin for pin in find_pins(bars, p)}
+    confirm_map: Dict[int, Pin] = {}
+    for pin in pins.values():
+        if pin.side == want:
+            confirm_map.setdefault(pin.confirm_i, pin)
+
+    for i in range(n):
+        b = bars[i]
+        up_band = max(lo_line[i], hi_line[i])
+        dn_band = min(lo_line[i], hi_line[i])
+        k = p.band_slope_lookback
+        if i >= k:
+            if side == "up":
+                slope_ok = (lo_line[i] > lo_line[i - k]) and (hi_line[i] > hi_line[i - k])
+            else:
+                slope_ok = (lo_line[i] < lo_line[i - k]) and (hi_line[i] < hi_line[i - k])
+        else:
+            slope_ok = False
+
+        # ★ 状态判据（2026-12-13 用户第二次澄清）：
+        #   「从 ema50 站上 ema144 和 169 通道开始记录针次数」
+        #   —— 计数起点是 **EMA50 与通道的穿越**，不是（上一版的）价格与通道。
+        #   这个差别不是细节：价格可以在通道上方来回穿几十次，EMA50 穿过去
+        #   只有一次，所以它把「一段趋势」切得粗得多，样本量会掉一个量级。
+        #   regime_mode="price_band" 保留旧口径，只为对比，不作默认。
+        ref = b.c if p.regime_mode == "price_band" else ctx.ema_slow[i]
+        if ref is None:
+            continue
+        if side == "up":
+            if ref < dn_band:
+                if above and drop is not None:
+                    drop["reset_below_band"] = drop.get("reset_below_band", 0) + 1
+                above = False
+            elif ref > up_band and slope_ok:
+                if not above:
+                    above = True
+                    regime_i = i
+                    count = 0
+                    fired = False
+        else:
+            if ref > up_band:
+                if above and drop is not None:
+                    drop["reset_below_band"] = drop.get("reset_below_band", 0) + 1
+                above = False
+            elif ref < dn_band and slope_ok:
+                if not above:
+                    above = True
+                    regime_i = i
+                    count = 0
+                    fired = False
+
+        if not above or fired:
+            continue
+
+        pin = confirm_map.get(i)
+        if pin is None:
+            continue
+        count += 1
+        if count < p.pin_count_trigger:
+            if drop is not None:
+                drop["wait_more_pins"] = drop.get("wait_more_pins", 0) + 1
+            continue
+        if i + 1 >= n:
+            continue
+        # 出单时的风控线必须在正确一侧，否则这笔没意义
+        line = trail[i]
+        if line is None:
+            if drop is not None:
+                drop["no_stop_line"] = drop.get("no_stop_line", 0) + 1
+            continue
+        if side == "up" and not (b.c > line):
+            if drop is not None:
+                drop["stop_wrong_side"] = drop.get("stop_wrong_side", 0) + 1
+            continue
+        if side == "down" and not (b.c < line):
+            if drop is not None:
+                drop["stop_wrong_side"] = drop.get("stop_wrong_side", 0) + 1
+            continue
+        am = atr_max[i]
+        if not am:
+            if drop is not None:
+                drop["no_atr"] = drop.get("no_atr", 0) + 1
+            continue
+        origin_i, origin_px = leg_origin(bars, pin.i, "up" if side == "up" else "down", p)
+        _, ratio = None, 0.0
+        _ok, _why, ratio = ctx.volume_gate(i, p)
+
+        if side == "up":
+            slope_pct = (lo_line[i] - lo_line[i - k]) / b.c * 100.0 if i >= k else 0.0
+        else:
+            slope_pct = (b.c and (lo_line[i - k] - lo_line[i]) / b.c * 100.0) if i >= k else 0.0
+
+        out.append(PinStopStrategy(
+            side=side, regime_i=regime_i, pin_count=count, trigger_i=pin.i,
+            confirm_i=i, order_from_i=i + 1,
+            entry_static=origin_px, entry_mid=ctx.band_mid[i],
+            stop_line=line, atr_max=am, band_slope_pct=slope_pct,
+            vol_ratio=ratio))
+        # ★ 一段「站上生命线」只出一次单（fired 标记），不是出完再数 3 根。
+        #   两种写法的差别是实测出来的：出完清零会在同一段趋势里连出 3~4 单
+        #   （12-12 06:24 那段在 12:48 / 17:33 / 21:33 各出一次，起涨点还越抬越高），
+        #   那等于把「第 3 次插针」这个条件重复消费，和用户说的「达到 3 次才开始做」
+        #   不是一回事。要复查另一种口径就把 fired 改成 False 清 count。
+        fired = True
+    return out
+
+
+# ============================================================ v3 通道内买入
+# 2026-12-13 用户第三次澄清（原话）：
+#
+#   「在一个弱趋势里，3mK线周期，在 EMA144 和 169 通道内买入，EMA144 和 169
+#     通道内移动止损，我想不到你统计数据这么大亏钱的理由」
+#
+# 与前两版的差别：**入场价和止损线都挪进通道内部**。
+#
+#   v1  起涨点静态单 / 带中间价，止损 3m 或 15m EMA200（在通道下方很远）
+#   v2  EMA50 站上通道后数第 3 根针，止损 EMA200
+#   v3  价格回踩进 144/169 通道内部买入，止损放在通道下沿（空头是上沿），
+#       止损线随通道逐根移动
+#
+# v3 在结构上是最讲究的一版：止损跟着生命线走，风险口径和趋势定义是同一个东西。
+#
+# ⚠ 但它有一个先天的算术问题，必须在跑之前就说清，否则结果一定被误读：
+#   EMA144 与 EMA169 的间距中位数只有 **0.0347%**，而往返成本是 **0.090%**。
+#   止损放在通道另一侧 => 1R ≈ 0.035% => **成本 = 2.6R**。
+#   这不是跑出来才知道的，是开跑前就能算死的。所以本工具同时跑
+#   「止损放到通道外再加 N 个 ATR」的对照，用来分离「止损太窄」与「信号没优势」。
+
+
+#: 出场原因码（tools 层与模块层共用一套字符串，不各写一套）
+EXIT_TP = "tp"
+EXIT_STOP = "stop"
+EXIT_TIME = "time"
+EXIT_CHAN = "chan"
+
+#: 时间止损的退出原因码（2026-12-13 用户裁决「采用乙」）。
+#:
+#: 规则：成交后 STALL_BARS 根（15m）收盘时若价格仍停在 144/169 通道内，
+#: 说明趋势没有推动、这笔大概率卡在横盘段 —— 市价平掉，不等通道失效。
+#:
+#: ## 为什么需要它（实测证据，不是直觉）
+#:
+#: 「成交后 6 根的顺向通道位移」几乎完全决定这笔输赢：位移最小的两档
+#: 198 笔合计 -45.6%，最大的两档 199 笔合计 +137.7%；慢组三年 t 值
+#: -5.61 / -12.49 / -15.78，快组 +1.86 / +3.08 / +3.20，无一年翻转。
+#: 该特征有未来函数（用成交后数据），不能当入场闸，只能用作出场依据。
+#:
+#: 加上本规则后（15m, wick 0.3xATR, ttl 6, 结构闸 + 最小止损 0.15%）：
+#:   基线   n=438 均 +0.1836% 总 +80.4% t=2.60
+#:   N=12   n=462 均 +0.1333% 总 +61.6% t=3.61
+#:   分年 t：1.43->1.49 / 0.79->1.79 / 2.05->3.28（三年全部改善）
+#:   N=9/10/12/15 的 t 都在 3.45~3.61，不挑点。
+#: 代价是放弃右尾一部分（总收益 +80.4%->+61.6%），换来逐年可复现。
+EXIT_TIME_STALL = "time_stall"
+
+#: 时间止损的观察窗口（根，15m）。12 根 = 3 小时 = 1 天的 1/8。
+STALL_BARS = 12
+
+
+def simulate_exit(bars, band_lo, band_hi, fill_i, entry, stop, side,
+                  stall_bars=STALL_BARS, horizon=360):
+    """按统一口径走完一笔交易的出场，返回 (exit_i, exit_px, reason)。
+
+    判定顺序（同一根内）：止损 -> 通道失效 -> 时间止损。
+    时间止损只在 fill_i + stall_bars 那一根检查一次，条件是「收盘仍在通道内」
+    —— 价格已经脱离通道就不平，让它继续走。
+    """
+    d = 1 if side == "up" else -1
+    n = len(bars)
+    end = min(fill_i + horizon, n)
+    for j in range(fill_i, end):
+        x = bars[j]
+        lo_j = band_lo[j]
+        hi_j = band_hi[j]
+        if lo_j is None or hi_j is None:
+            continue
+        if (side == "up" and x.l <= stop) or (side == "down" and x.h >= stop):
+            # 跳空时按开盘价成交（更差），否则按止损价
+            px = x.o if d * x.o < d * stop else stop
+            return (j, px, EXIT_STOP)
+        if (side == "up" and x.c < lo_j) or (side == "down" and x.c > hi_j):
+            return (j, x.c, EXIT_CHAN)
+        if stall_bars and j == fill_i + stall_bars:
+            inside = (x.c >= lo_j) if side == "up" else (x.c <= hi_j)
+            if inside:
+                return (j, x.c, EXIT_TIME_STALL)
+    j = end - 1
+    return (j, bars[j].c, EXIT_TIME)
+
+
+class BandPullback(NamedTuple):
+    """v3 的一次出单。"""
+    side: str
+    regime_i: int          # 进入弱趋势状态的那根
+    touch_i: int           # 价格回到通道内的那根
+    order_i: int           # 下单根（下一根开盘）
+    entry_px: float        # 通道内买入价（做多取通道上沿，回落即成交）
+    stop_px: float         # 通道下沿（空头为上沿）
+    band_w_pct: float      # 当时通道宽度（%），= 1R 的天然尺度
+    atr: float
+
+
+class BandTrade(NamedTuple):
+    side: str
+    entry_ts: int
+    exit_ts: int
+    entry: float
+    exit: float
+    risk0: float
+    risk0_pct: float
+    band_w_pct: float
+    exit_reason: str
+    r_gross: float
+    r_net: float
+    bars_held: int
+
+
+def detect_band_pullback(bars: Sequence[Bar], ctx: "Context", p: Params = Params(),
+                         side: str = SIDE_LONG,
+                         drop: Optional[Dict[str, int]] = None) -> List[BandPullback]:
+    """弱趋势 + 回踩通道内买入。
+
+    状态机：
+        1. 【弱趋势】ema20 与 ema50 间距在 (0, trend_max_pct] 内，方向对
+           （做多要求 ema20 > ema50 但差距 < 1%：有方向、没强度）
+        2. 【等回踩】收盘价站在通道上沿之上
+        3. 【触发】某根最低价触到通道上沿、但收盘还在通道下沿之上
+           -> 在通道上沿挂限价单买入
+        4. 【止损】通道下沿，逐根跟随；收盘跌破离场
+    """
+    out: List[BandPullback] = []
+    n = len(bars)
+    if n == 0:
+        return out
+    lo_line, hi_line = ctx.band_lo, ctx.band_hi
+    fast, slow = ctx.ema_fast, ctx.ema_slow
+    atr = atr_series(bars, p.atr_n)
+
+    armed = False
+    regime_i = -1
+    for i in range(1, n):
+        if not (lo_line[i] and hi_line[i] and fast[i] and slow[i]):
+            continue
+        b = bars[i]
+        up_band = max(lo_line[i], hi_line[i])
+        dn_band = min(lo_line[i], hi_line[i])
+        width = (up_band - dn_band) / b.c * 100.0
+        gap = (fast[i] - slow[i]) / b.c * 100.0
+
+        if side == "up":
+            if not (gap > 0 and gap <= p.trend_max_pct):
+                armed = False
+                continue
+            if b.c > up_band:
+                if not armed:
+                    armed, regime_i = True, i
+                continue
+            if not armed:
+                continue
+            if b.l <= up_band and b.c >= dn_band:
+                out.append(BandPullback(
+                    side=side, regime_i=regime_i, touch_i=i, order_i=i + 1,
+                    entry_px=up_band, stop_px=dn_band,
+                    band_w_pct=width, atr=atr[i] or 0.0))
+                armed = False
+        else:
+            if not (gap < 0 and -gap <= p.trend_max_pct):
+                armed = False
+                continue
+            if b.c < dn_band:
+                if not armed:
+                    armed, regime_i = True, i
+                continue
+            if not armed:
+                continue
+            if b.h >= dn_band and b.c <= up_band:
+                out.append(BandPullback(
+                    side=side, regime_i=regime_i, touch_i=i, order_i=i + 1,
+                    entry_px=dn_band, stop_px=up_band,
+                    band_w_pct=width, atr=atr[i] or 0.0))
+                armed = False
+    return out
+
+
+def simulate_band(bars: Sequence[Bar], ctx: "Context",
+                  sigs: Sequence[BandPullback], p: Params = Params(),
+                  stop_buf_atr: float = 0.0, tp_r: float = 4.0,
+                  tp_mode: str = "atr",
+                  skip: Optional[Dict[str, int]] = None) -> List[BandTrade]:
+    """v3 模拟。stop_buf_atr = 止损放到通道外再加几个 ATR（对照用）。
+
+    出场优先级：同一根里止损与止盈都成立时按**止损**算。
+    tp_mode="atr" -> 止盈 = tp_r × ATR；tp_mode="r" -> 止盈 = tp_r × 止损距离。
+    """
+    out: List[BandTrade] = []
+    n = len(bars)
+    lo_line, hi_line = ctx.band_lo, ctx.band_hi
+    free_from = 0
+    for s in sigs:
+        d = 1 if s.side == "up" else -1
+        if s.order_i < free_from:
+            if skip is not None:
+                skip["busy"] = skip.get("busy", 0) + 1
+            continue
+        buf = stop_buf_atr * (s.atr or 0.0)
+        fill_i = fill_px = None
+        for j in range(s.order_i, min(s.order_i + p.order_ttl_bars, n)):
+            if s.side == "up" and bars[j].l <= s.entry_px:
+                fill_i, fill_px = j, min(bars[j].o, s.entry_px)
+                break
+            if s.side == "down" and bars[j].h >= s.entry_px:
+                fill_i, fill_px = j, max(bars[j].o, s.entry_px)
+                break
+        if fill_i is None:
+            if skip is not None:
+                skip["no_fill"] = skip.get("no_fill", 0) + 1
+            free_from = min(s.order_i + p.order_ttl_bars, n)
+            continue
+
+        if s.side == "up":
+            stop0 = s.stop_px - buf
+            risk0 = fill_px - stop0
+        else:
+            stop0 = s.stop_px + buf
+            risk0 = stop0 - fill_px
+        if risk0 <= 0:
+            if skip is not None:
+                skip["stop_wrong_side"] = skip.get("stop_wrong_side", 0) + 1
+            free_from = fill_i + 1
+            continue
+        risk0_pct = risk0 / fill_px * 100.0
+        tp = fill_px + d * (tp_r * s.atr if tp_mode == "atr" else tp_r * risk0)
+
+        exit_i = exit_px = reason = None
+        for j in range(fill_i, min(fill_i + p.max_hold_bars, n)):
+            if not (lo_line[j] and hi_line[j]):
+                continue
+            line = max(lo_line[j], hi_line[j]) if s.side == "down" else min(lo_line[j], hi_line[j])
+            stop_line = line - buf if s.side == "up" else line + buf
+            if (s.side == "up" and bars[j].c < stop_line) or \
+               (s.side == "down" and bars[j].c > stop_line):
+                exit_i, exit_px, reason = j, bars[j].c, EXIT_STOP
+                break
+            if (s.side == "up" and bars[j].h >= tp) or (s.side == "down" and bars[j].l <= tp):
+                exit_i, exit_px, reason = j, tp, EXIT_TP
+                break
+        if exit_i is None:
+            j = min(fill_i + p.max_hold_bars, n) - 1
+            exit_i, exit_px, reason = j, bars[j].c, EXIT_TIME
+
+        gross = (exit_px - fill_px) * d
+        cost = fill_px * p.cost_pct / 100.0
+        out.append(BandTrade(
+            side=s.side, entry_ts=bars[fill_i].ts, exit_ts=bars[exit_i].ts,
+            entry=fill_px, exit=exit_px, risk0=risk0, risk0_pct=risk0_pct,
+            band_w_pct=s.band_w_pct, exit_reason=reason,
+            r_gross=gross / risk0, r_net=(gross - cost) / risk0,
+            bars_held=exit_i - fill_i))
+        free_from = exit_i + 1
     return out

@@ -114,6 +114,20 @@ KIND_WICKS = "下跌三引线假突破限价单"
 KIND_INVERSE_V = "下跌逆向倒V反包突破限价单"
 KIND_EMA_REJECT = "下跌中继EMA多次拒绝上引线突破限价单"
 
+#: ★★ 2026-12-13 新增第 13 条策略：多针吞没（MPIN），15m 通道回踩。
+#:
+#:   与上面三条不同，它不挂在上方、也不是单向：插针方向决定做多还是做空，
+#:   两个方向都可能，所以这里**不放进 KINDS** —— KINDS 被 mirror_kind /
+#:   _variant_name 按「下跌」前缀做镜像推导，放进去会生成一个叫
+#:   「上涨多针吞没…」的假镜像。它自带双向逻辑。
+#:
+#:   名字里必须含「多针吞没」，因为 UI 塔位（account_flow.js 的 CHANNELS）
+#:   用这个串做 match / scan 分组键。
+#:
+#:   定稿：n=459、均 +0.1407%、t=3.75、样本外 2026 t=3.20
+#:   （证据见 reports/mpin_2026-12-13.md §11）。
+KIND_MPIN = "多针吞没通道回踩限价单"
+
 KINDS = (KIND_WICKS, KIND_INVERSE_V, KIND_EMA_REJECT)
 
 #: 每条形态的方向与订单类型（用户 2026-11-17 定，别自己改）。
@@ -1277,6 +1291,35 @@ WINDOW_START_TAGS = (TAG_BREAKOUT, TAG_REVERSAL)
 #:   否则无法把"三引线变差"与"反包做空变差"分开归因。
 ENABLED_KINDS = (KIND_WICKS, KIND_INVERSE_V, KIND_EMA_REJECT)
 
+#: ★★ 2026-12-14（T261 P0 修复）：KIND_MPIN **不能**放进 ENABLED_KINDS。
+#:
+#:   原因不是「不想启用」，而是它的结构不一样：
+#:     · 它是**双向**的（探测方向 == 持仓方向），没有「基准 + 镜像」这套
+#:       PATTERN_SPEC[direction]，detect_all 第一行就 PATTERN_SPEC[kind] -> KeyError；
+#:     · 它的入场/止损/出场是独立一套（通道上方回踩 + ATR 止损 + 三条出场），
+#:       不经 detect_all 的窗口闸与 apply_range_target。
+#:
+#:   实测：把 KIND_MPIN 放进去之后 detect_all(kinds=ENABLED_KINDS) 直接抛
+#:   KeyError '多针吞没通道回踩限价单'，而 PlanSource.plans() 正是这么调的 ——
+#:   于是**整条计划源抛异常**，pending 四条形态全部停产（引擎只留一条日志 + risk_event）。
+#:   线上旧提交不含这一行，所以是「下一次部署才发病」的地雷。
+#:
+#:   将来 MPIN 走 plan_source.plans() 里的独立分支，由下面这个开关控制。
+#:
+#: ★★ 2026-12-14 用户裁定：**保持关闭**（原话「保持 MPIN_ENABLED=False」）。
+#:
+#:   关闭的理由不是代码没写完，而是入场口径根本没有可执行解 ——
+#:   文档 §1.4 要求「成交根 = 确认根」，而引擎的挂单只能在挂单那一根
+#:   **之后**成交（thesis.py:1409 那段注释就是这条物理约束）。实测三条
+#:   可执行口径（确认根收盘挂单 / 针根收盘就挂 / 确认根次根开盘市价）分别是
+#:   −0.0866%(t=−5.17) / −0.0330%(t=−2.77) / −0.1197%(t=−10.15)，
+#:   全部为负。开关打开而分支不存在 = 没有行为；但绝不能为了「先跑起来」
+#:   就把它接上 —— 那是把一个已量到负期望的入场放进实盘。
+#:
+#:   解除条件：先确定「确认根内 先触线 还是 先确认」这个事实（1m 顺序判定），
+#:   再按可执行口径重新回测通过 t>2，然后才允许置 True。
+MPIN_ENABLED = False
+
 #: ★★ 2026-12-03（第二次裁决）用户要求**三条形态全部上生产**，原话：
 #:
 #:   「不管是不是正期望，先跑着，别忘了我们的系统还没有成交过（近一周），
@@ -1338,6 +1381,11 @@ POSITION_MULT: Dict[str, float] = {
     KIND_WICKS: 0.5,
     KIND_INVERSE_V: 0.5,
     KIND_EMA_REJECT: 1.0,
+    #: MPIN v2 首段降档（用户 2026-12-14 裁决「先小额跑，跑通再加」）。
+    #: 依据：v2 文档 §3.3 成本敏感度 —— 往返成本 0.15% 时 t 已掉到 0.99、0.20% 转负；
+    #: 首段的真实滑点数据出来之前，用 0.2 倍仓位换样本，不用全额试探。
+    #: 这不是「不看好所以关掉」：ENABLED 状态没变，只是下单量乘以 0.2。
+    KIND_MPIN: 0.2,
 }
 
 
@@ -2088,16 +2136,27 @@ class Plan:
         if self.order_price <= 0:
             raise ValueError("挂单价必须为正")
 
+        # ★ 2026-12-14：target_price == 0 表示「没有固定止盈」（MPIN 用三条出场
+        #   替代止盈）。只放行 0，负数仍是错。
+        _has_tp = self.target_price > 0
         if self.direction == DOWN:
-            if not (self.stop_price > self.order_price > self.target_price):
+            if not (self.stop_price > self.order_price):
                 raise ValueError(
-                    "做空必须 止损 > 挂单 > 止盈，收到 %.2f / %.2f / %.2f"
-                    % (self.stop_price, self.order_price, self.target_price))
+                    "做空必须 止损 > 挂单，收到 %.2f / %.2f"
+                    % (self.stop_price, self.order_price))
+            if _has_tp and not (self.order_price > self.target_price):
+                raise ValueError(
+                    "做空必须 挂单 > 止盈，收到 %.2f / %.2f"
+                    % (self.order_price, self.target_price))
         else:
-            if not (self.stop_price < self.order_price < self.target_price):
+            if not (self.stop_price < self.order_price):
                 raise ValueError(
-                    "做多必须 止损 < 挂单 < 止盈，收到 %.2f / %.2f / %.2f"
-                    % (self.stop_price, self.order_price, self.target_price))
+                    "做多必须 止损 < 挂单，收到 %.2f / %.2f"
+                    % (self.stop_price, self.order_price))
+            if _has_tp and not (self.order_price < self.target_price):
+                raise ValueError(
+                    "做多必须 挂单 < 止盈，收到 %.2f / %.2f"
+                    % (self.order_price, self.target_price))
 
         if ref_price is not None:
             falls = self.triggers_when_price_falls
@@ -3912,6 +3971,16 @@ def to_thesis(plan: Plan, thesis_id: str = "",
                   chase_base_price=(float(plan.order_price) if _chase_step > 0
                                     else 0.0),
                   chase_every_bars=int(getattr(plan, "chase_every_bars", 1) or 1),
+                  # ★★ 2026-12-14：平仓后两条规则的参数从计划透传（0 = 不启用）。
+                  #   放在 evidence 里而不是新增 Plan 字段：这两个是**形态自己
+                  #   算出来的数**（通道线在哪、等几根），跟着证据走才不会和
+                  #   证据里的其他价位分叉。
+                  invalid_close_price=float(
+                      (getattr(plan, "evidence", None) or {}).get(
+                          "invalid_close_price", 0.0) or 0.0),
+                  postfill_stall_bars=int(
+                      (getattr(plan, "evidence", None) or {}).get(
+                          "postfill_stall_bars", 0) or 0),
                   # ★ HORIZON-1：新行只写分钟口径；`horizon_bars` 留给
                   #   2026-12-02 之前落库的老行退回旧语义（见 Thesis 注释）。
                   horizon_min=int(params.horizon_min),

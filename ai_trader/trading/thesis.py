@@ -188,6 +188,12 @@ CLOSED_THESIS = "CLOSED_THESIS"
 #: 而没有人会发现 —— 这正是项目禁的「静默归档」。
 CLOSED_BREAKEVEN = "CLOSED_BREAKEVEN"
 
+#: ★★ 2026-12-14（MPIN v2 §5-5）：成交后收盘仍在通道外 → 立即市价平。
+#: 用户点名要这个字符串：归因（按 close_reason 聚合滑点与笔数）全靠它。
+VOID_CLOSE_REASON = "mpin_void_close"
+#: ★★ 2026-12-14（MPIN v2 §5-6）：成交后 N 根没走出来 → 时间止损。
+STALL_REASON = "mpin_time_stall"
+
 # ════════════════════════════════════════════════════════════════════
 # ★★★ state 与 net_r 是两个轴，不是一个（T246，2026-12-12 定死）
 #
@@ -395,6 +401,25 @@ class Thesis:
     #: 每几根 5m 抬一次。0 按 1 处理（_chase_price 里 max(1, ...)）。
     chase_every_bars: int = 1
 
+    # ---------------------------------------------------- 平仓后规则（与形态无关）
+    #: ★★ 2026-12-14（用户要求）：把「收盘越界即市价平」做成**通用能力**。
+    #:
+    #: 语义：这条线以下（做多）／以上（做空）收盘 = 入场前提被当场否掉 →
+    #:   不回抽、不等确认，直接市价离场。0 = 不启用（绝大多数形态都是 0）。
+    #:
+    #: ★ 为什么做成**参数**而不是按 kind 写死：按 kind 写死就得在每个消费点
+    #:   再写一遍形态名，改一处忘一处时两套规则会各说各话；而参数从计划
+    #:   一路透传，谁设了谁生效，没设的行为**逐位不变**。
+    #: ★ 判据只看收盘价：不许用本根的高低点回推「本来能在更好的位置成交」，
+    #:   那是偷价（回测虚高、实盘做不到）。
+    invalid_close_price: float = 0.0
+    #: ★★ 2026-12-14（用户要求）：成交后时间止损，单位**根**（0 = 不限）。
+    #:
+    #: 年龄从**成交根的时间戳**反推（(ts - fill_bar_ts) // bar_ms），
+    #: 不数「循环跑了几次」、也不数「内存里的 bars 计数器」——
+    #: 后两者在重启/增量推进/丢一根 K 线时都会失准，而且失准不报错。
+    postfill_stall_bars: int = 0
+
     # ------------------------------------------------------------ S5 现实跟随出场
     #: ★ **保本棘轮**：有利浮盈达到几个 R 时，把止损移到保本价。
     #:
@@ -476,14 +501,17 @@ class Thesis:
         if self.order_type not in ORDER_TYPES:
             raise ValueError("order_type 只能是 %r 或 %r，收到 %r"
                              % (ORDER_LIMIT, ORDER_STOP, self.order_type))
-        if self.order_price <= 0 or self.stop_price <= 0 or self.target_price <= 0:
-            raise ValueError("价位必须为正数")
+        # ★ 2026-12-14：target_price == 0 表示「没有固定止盈」（MPIN 就是这种：
+        #   它靠止损 / 通道失效 / 时间止损三条出场，任何固定点数止盈都在砍右尾）。
+        #   ！ 只允许 0，负数依旧是错 —— 缺省值不等于「随便填」。
+        if self.order_price <= 0 or self.stop_price <= 0 or self.target_price < 0:
+            raise ValueError("价位必须为正数（target_price=0 表示无固定止盈）")
         if self.direction == DOWN:
             if not (self.stop_price > self.order_price):
                 raise ValueError(
                     "做空：止损必须高于挂单价（%.2f vs %.2f）"
                     % (self.stop_price, self.order_price))
-            if not (self.target_price < self.order_price):
+            if self.target_price > 0 and not (self.target_price < self.order_price):
                 raise ValueError(
                     "做空：止盈必须低于挂单价（%.2f vs %.2f）"
                     % (self.target_price, self.order_price))
@@ -492,7 +520,7 @@ class Thesis:
                 raise ValueError(
                     "做多：止损必须低于挂单价（%.2f vs %.2f）"
                     % (self.stop_price, self.order_price))
-            if not (self.target_price > self.order_price):
+            if self.target_price > 0 and not (self.target_price > self.order_price):
                 raise ValueError(
                     "做多：止盈必须高于挂单价（%.2f vs %.2f）"
                     % (self.target_price, self.order_price))
@@ -514,6 +542,10 @@ class Thesis:
             raise ValueError("chase_base_price 不能为负（0 = 不抬价）")
         if self.chase_every_bars < 0:
             raise ValueError("chase_every_bars 不能为负（根）")
+        if self.invalid_close_price < 0:
+            raise ValueError("invalid_close_price 不能为负（0 = 不启用）")
+        if self.postfill_stall_bars < 0:
+            raise ValueError("postfill_stall_bars 不能为负（0 = 不限）")
 
 
 @dataclass(frozen=True)
@@ -909,6 +941,9 @@ def _stop_hit(bar: Any, thesis: Thesis) -> bool:
 
 
 def _target_hit(bar: Any, thesis: Thesis) -> bool:
+    # target_price == 0 = 没有固定止盈（MPIN），永远不算打到
+    if thesis.target_price <= 0:
+        return False
     if thesis.direction == DOWN:
         return float(bar.l) <= float(thesis.target_price)
     return float(bar.h) >= float(thesis.target_price)
@@ -1621,7 +1656,8 @@ def run(thesis: Thesis,
                         best_favorable_px=best_fav,
                         book=book,
                         close_ms=sb_ts + int(entry_interval_ms),
-                        bars5=_b5_for_read, fill_bar_ts=_fill_bar_ts)
+                        bars5=_b5_for_read, fill_bar_ts=_fill_bar_ts,
+                        bar_ms=int(entry_interval_ms))
                     if not _closed_fill:
                         best_fav = _update_best_fav(thesis, best_fav, sb)
                 continue
@@ -1638,7 +1674,8 @@ def run(thesis: Thesis,
                     best_favorable_px=best_fav,
                     book=book,
                     close_ms=sb_ts + int(entry_interval_ms),
-                    bars5=_b5_for_read, fill_bar_ts=_fill_bar_ts)
+                    bars5=_b5_for_read, fill_bar_ts=_fill_bar_ts,
+                    bar_ms=int(entry_interval_ms))
                 # ★ 更新在判定**之后** —— 不许用本根自己的最好值给自己开路（根内前视）。
                 if not _closed:
                     best_fav = _update_best_fav(thesis, best_fav, sb)
@@ -2209,7 +2246,8 @@ def _close_position(thesis: Thesis, bar: Any, verdict: str,
                     book: Any = None,
                     close_ms: Optional[int] = None,
                     bars5: Optional[Sequence] = None,
-                    fill_bar_ts: int = 0) -> bool:
+                    fill_bar_ts: int = 0,
+                    bar_ms: Optional[int] = None) -> bool:
     """持仓中：判止损 / 止盈 / 惊喜K线 / 预期失效平仓。返回是否已经平掉。
 
     `entry_ref`：**成交那一根**的实际成交价（其它根传 None）。惊喜K线判据
@@ -2312,6 +2350,51 @@ def _close_position(thesis: Thesis, bar: Any, verdict: str,
                     reason="stop", price=thesis.stop_price,
                     state_after=CLOSED_SL))
         return True
+    # ---- 收盘越界即市价平（通用：参数由计划透传，0 = 不启用）----
+    #
+    # ★★ 2026-12-14 用户要求（MPIN v2 §5-5 落成通用能力）。
+    #   入场前提是「收盘仍在通道内」。成交那根一收盘就跑到通道外，等于
+    #   入场依据当场被否 —— 不回抽、不等下一根确认，直接市价离场。
+    #   ★ 用 bar.c 判、也用 bar.c 估成交价：判据就是收盘价。不许用
+    #     本根高/低点回推「本来能成交在更好的位置」—— 那是偷价。
+    if float(thesis.invalid_close_price or 0.0) > 0:
+        _pf_long = (thesis.direction == UP)
+        _pf_c = float(bar.c)
+        _pf_void = (_pf_c < float(thesis.invalid_close_price) if _pf_long
+                    else _pf_c > float(thesis.invalid_close_price))
+        if _pf_void:
+            emit(CLOSED_THESIS, VIOLATED,
+                 "成交后收盘 %.2f 越界 %.2f（%s）→ 前提被否，立即市价平"
+                 % (_pf_c, float(thesis.invalid_close_price), thesis.side),
+                 {"bar_ts": ts, "exit_price": _pf_c,
+                  "invalid_close_price": float(thesis.invalid_close_price),
+                  "fill_bar_ts": int(fill_bar_ts or 0),
+                  "bars_held": (((int(ts) - int(fill_bar_ts)) // int(bar_ms or 0))
+                                if (fill_bar_ts and bar_ms) else None),
+                  "rule": ("入场前提是收盘仍在通道内。成交后收盘就越界 = "
+                           "前提被否，不回抽、不等确认，市价离场。")},
+                 ts,
+                 Action(kind="close", thesis_id=thesis.thesis_id,
+                        reason=VOID_CLOSE_REASON, price=_pf_c,
+                        state_after=CLOSED_THESIS))
+            return True
+    # ---- 成交后时间止损（通用：根数由计划给，年龄按成交根 ts 反推）----
+    if int(thesis.postfill_stall_bars or 0) > 0 and fill_bar_ts and bar_ms:
+        _pf_age = (int(ts) - int(fill_bar_ts)) // int(bar_ms)
+        if _pf_age >= int(thesis.postfill_stall_bars):
+            emit(CLOSED_THESIS, SATISFIED,
+                 "成交后 %d 根（约 %d 分钟）没走出来 → 时间止损"
+                 % (_pf_age, _pf_age * int(bar_ms) // 60000),
+                 {"bar_ts": ts, "exit_price": float(bar.c),
+                  "bars_held": _pf_age, "fill_bar_ts": int(fill_bar_ts),
+                  "stall_bars": int(thesis.postfill_stall_bars),
+                  "rule": ("形态的边际只在入场后 P 根内兑现，超过就按时间出场。"
+                           "年龄从成交根的时间戳反推，不数循环次数/内存计数器。")},
+                 ts,
+                 Action(kind="close", thesis_id=thesis.thesis_id,
+                        reason=STALL_REASON, price=float(bar.c),
+                        state_after=CLOSED_THESIS))
+            return True
     # ★★ EXIT-1（2026-11-25 用户口径）：「收盘跌破」与「有效跌破」。
     #
     #   用户原话：

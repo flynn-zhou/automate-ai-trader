@@ -51,13 +51,16 @@ def test_every_tower_slot_has_a_leaf():
     assert not extra, ("策略树里有 account_flow.js 根本不认的塔位：%r" % sorted(extra))
 
 
-def test_thirteen_decision_points():
-    """10 个塔位 + 3 条不进塔的执行链 = 13。"""
+def test_fourteen_decision_points():
+    """11 个塔位 + 3 条不进塔的执行链 = 14。
+
+    2026-12-13：多针吞没（MPIN）新增第 11 格塔位，13 → 14。
+    """
     towers = [l for l in S.LEAVES if l["tower"] != "—"]
     others = [l for l in S.LEAVES if l["tower"] == "—"]
-    assert len(towers) == 10, len(towers)
+    assert len(towers) == 11, len(towers)
     assert len(others) == 3, [l["alias"] for l in others]
-    assert len(S.LEAVES) == 13
+    assert len(S.LEAVES) == 14
 
 
 def test_non_tower_leaves_are_the_three_other_chains():

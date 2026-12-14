@@ -116,9 +116,9 @@
       <span class="src">文件:行号</span>。这一页是唯一口径来源 ——
       后续的可探索图谱（点击节点高亮整条路径）会用同一份节点定义，不允许分叉。</p>
 
-    <h3 id="tree">策略树（13 个决策点 · 点击点亮关联）</h3>
-    <p class="lede">左边是<b>账户流场策略塔里的 10 格</b>（名字与 <code>account_flow.js</code> 的
-      <code>CHANNELS</code> 逐字对应），加上不进塔的 3 条执行链，共 <b>13 个决策点</b>。
+    <h3 id="tree">策略树（14 个决策点 · 点击点亮关联）</h3>
+    <p class="lede">左边是<b>账户流场策略塔里的 11 格</b>（名字与 <code>account_flow.js</code> 的
+      <code>CHANNELS</code> 逐字对应），加上不进塔的 3 条执行链，共 <b>14 个决策点</b>。
       点任意一个 → 它依赖的<b>闸门 / 参数 / 背景 / 信号</b>依次点亮，无关项淡出；
       点闸门或参数 → 反查<b>哪些策略在用它</b>（反向索引是算出来的，不是第二份手写数据）。</p>
     <p class="lede">虚线框 = <b>镜像方向</b>（判据逐条镜像，仅方向相反）。
@@ -128,7 +128,7 @@
 
     <div class="sg" id="sg">
       <div class="sg-side">
-        <div class="grp">策略塔 10 格</div>
+        <div class="grp">策略塔 11 格</div>
         {% for leaf in leaves if leaf.tower != "—" %}
         <div class="nx{% if leaf.mirror %} mirror{% endif %}" data-alias="{{ leaf.alias }}"
              title="{{ leaf.alias }} · 塔位 {{ leaf.tower }}{% if leaf.note %} · {{ leaf.note }}{% endif %}">

@@ -209,6 +209,10 @@ CREATE TABLE IF NOT EXISTS trades (
     -- origin 记「谁下的单」。系统仓被接管后 open_reason 会变成接管，
     -- 但 origin 不变 —— 看板据此区分「系统·接管」与「人工·接管」。
     origin       TEXT DEFAULT '',
+    -- ★ 2026-12-14：这笔仓属于**哪条形态**。公共止盈豁免与连亏阈值覆盖都按 kind 查，
+    --   而 pos 每次重启/每 5 分钟都会从这一行重建 —— 不落库就会静默失忆
+    --   （engine 里 is_public_tp_exempt(p.get("kind")) 曾经是只有读、没有写的死代码）。
+    kind         TEXT DEFAULT '',
     -- ★ T162：出场价可信吗？0 = 价未知（按入场价占位，盈亏不可信）。
     --   默认 0 而不是 1 —— 默认值就是声明，声明必须取保守的那个。
     exit_price_known INTEGER DEFAULT 0,
@@ -700,6 +704,10 @@ class TradeDB:
     #   不迁移的话 `_pos_from_row` 读不到这一列，守卫照样失效。
     ("trades", "thesis_id",
      "ALTER TABLE trades ADD COLUMN thesis_id TEXT DEFAULT ''"),
+    # ★ 2026-12-14（MPIN v2 接入）：形态归属必须落库。
+    #   现有线上库的 trades 表早已存在，CREATE TABLE IF NOT EXISTS 不会加列。
+    ("trades", "kind",
+     "ALTER TABLE trades ADD COLUMN kind TEXT DEFAULT ''"),
 
         ("equity", "paper", "ALTER TABLE equity ADD COLUMN paper INTEGER DEFAULT 1"),
         # 第 127 轮。guard_state 是第 123 轮才建的表，线上那个库现在是【老表】，
@@ -1038,8 +1046,8 @@ class TradeDB:
                             #   而 A4 的统计过滤正是靠这一列 —— 不修这里，
                             #   所有新交易都会被判成占位行，胜率会变成 0 笔。
                             #   判据与 `_unpriced` 同源：有 exit_ts 且 exit_price>0 才算已知价。
-                            "exit_price_known,thesis_id)"
-                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "exit_price_known,thesis_id,kind)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (d["symbol"], d["side"], d["qty"], d["entry_ts"],
                              d["entry_price"], d.get("exit_ts"), d.get("exit_price"),
                              d.get("stop_price"), d.get("target_price"),
@@ -1051,7 +1059,9 @@ class TradeDB:
                              _k_ins,
                              # ★ 2026-12-08：thesis 归属必须落库，否则 pos 每 5 分钟重建一次就丢，
                              #   守卫（_thesis_in_pos）永久失效 → 同一笔成交被反复落账。
-                             str(d.get("thesis_id") or "")))
+                             str(d.get("thesis_id") or ""),
+                             # ★ 2026-12-14：形态归属（同上，按 kind 的规则全靠它）
+                             str(d.get("kind") or "")))
                         if _fk and int(cur.rowcount or 0) == 0:
                             # 拦下一次重复记账。写进 risk 表是为了**可审计**：
                             # 这是"真实成交被记了两遍"的原始证据，比日志活得更久。
@@ -1501,7 +1511,7 @@ class TradeDB:
             rows = c.execute(
                 "SELECT id,symbol,side,qty,entry_ts,entry_price,stop_price,target_price,"
                 "open_reason,paper,COALESCE(max_hold_bars,0),"
-                "COALESCE(fee,0),COALESCE(origin,'') FROM trades"
+                "COALESCE(fee,0),COALESCE(origin,''),COALESCE(kind,'') FROM trades"
                 " WHERE exit_ts IS NULL ORDER BY id DESC LIMIT ?",
                 (int(limit),)).fetchall()
         finally:
@@ -1510,7 +1520,7 @@ class TradeDB:
                  "entry_ts": r[4], "entry_price": r[5], "stop_price": r[6],
                  "target_price": r[7], "open_reason": r[8], "paper": r[9],
                  "max_hold_bars": r[10], "fee": float(r[11] or 0.0),
-                 "origin": r[12] or ""}
+                 "origin": r[12] or "", "kind": r[13] or ""}
                 for r in rows]
 
     def last_booked_fill_ts(self, symbol: str = "", paper: int = 0) -> int:

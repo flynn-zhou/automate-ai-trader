@@ -2493,6 +2493,10 @@ class DecisionEngine:
             "stop": stop,
             "target": open_trade.get("target_price") or 0.0,
             "entry_ts": open_trade.get("entry_ts"),
+            # ★ 2026-12-14：形态归属必须从账本带回来。公共止盈豁免与连亏阈值
+            #   都按 kind 查，而 pos 每次重启/每 5 分钟从这里重建 —— 不带走就会
+            #   静默失忆（同一笔仓重启前后被两套规则管理）。
+            "kind": str(open_trade.get("kind") or ""),
             # 按时间推算已走过的 3s 根数，避免重启把超时计时清零
             "bars": max(0, int((int(time.time() * 1000)
                                 - int(open_trade.get("entry_ts") or 0)) / 3000)),
@@ -7461,6 +7465,11 @@ class DecisionEngine:
         #   人工仓与系统仓共用 `position_guard.surge_tp` 一份实现。
         # ★★ 2026-12-09 用户裁决：人工仓用 900 点尺子（系统仓仍 600）。
         #   manual=True 只在**这一处**传 —— 那里是 `_adopted_close`（接管仓）。
+        # ★ 2026-12-13 复核：这条路是「接管仓」（_adopted_close）专用，
+        #   持仓来自人工下单后被系统接管，**没有 plan kind**，因此按构造
+        #   不可能出现多针吞没（MPIN）仓位 —— MPIN 是策略自建仓，走下面的
+        #   系统仓路径（本文件 16200 附近），那里已按 kind 豁免公共止盈。
+        #   所以这里不加密钥判断：给接管仓硬塞一个 kind 反而是假数据。
         _amp = _pg_surge_tp(getattr(self, "feed", None), side, entry,
                             getattr(self, "tcfg", None), manual=True)
         if _amp is not None:
@@ -10576,6 +10585,7 @@ class DecisionEngine:
                 # ★ 2026-12-08（修复 1c）：thesis 归属必须落库。只记在内存里
                 #   没用 —— pos 每 5 分钟从这行账重建一次，归属就丢了。
                 "thesis_id": str(th.thesis_id),
+                "kind": str(getattr(th, "kind", "") or ""),
                 "max_hold_bars": self.tcfg.max_hold_bars})
         except Exception as e:
             logger.error("[挂单] %s 成交落账失败：%s", th.thesis_id, e, exc_info=True)
@@ -10660,6 +10670,11 @@ class DecisionEngine:
         else:
             self.pos = {"side": side, "qty": book_qty, "entry": entry,
                         "stop": stop, "target": target, "entry_ts": now_ms,
+                        # ★ 2026-12-14：形态归属落在这里，供
+                        #   policy.is_public_tp_exempt 与连亏阈值覆盖按 kind 查。
+                        #   ★ 修复前这里没有 kind —— 读端 p.get("kind") 恒为
+                        #     None，那条豁免自写下起从未生效过。
+                        "kind": str(getattr(th, "kind", "") or ""),
                         "bars": 0, "best": entry, "worst": entry, "trade_id": None,
                         "max_hold_bars": self.tcfg.max_hold_bars,
                         "open_reason": PENDING_FILL_REASON, "paper": 0,
@@ -13564,7 +13579,9 @@ class DecisionEngine:
                     "trade_id": None, "dust": pre_dust,
                     "max_hold_bars": plan.max_hold_bars or self.tcfg.max_hold_bars,
                     "open_reason": sig["reason"], "fee": fill.fee, "signal": sig["name"],
-                    "origin": ORIGIN_SYSTEM}
+                    "origin": ORIGIN_SYSTEM,
+                    # 趋势仓没有 pending 形态归属；显式写空串，不靠缺省值猜
+                    "kind": str(sig.get("kind") or "")}
         self.db.log_trade({"symbol": self.tcfg.symbol, "side": side_txt, "qty": got_qty,
                            "entry_ts": now_ms, "entry_price": fill.price,
                            "stop_price": plan.stop, "target_price": plan.target,
@@ -16197,8 +16214,16 @@ class DecisionEngine:
         from .position_guard import surge_tp as _pg_surge_tp
         # 门槛由 `surge_tp` 内部走唯一解析器 `policy.surge_amplitude_pts`；
         # 这里把 tcfg 原样传进去即可（`surge_tp` 自己处理 None）。
-        _amp = _pg_surge_tp(getattr(self, "feed", None), p["side"], p["entry"],
-                            getattr(self, "tcfg", None))
+        #
+        # ★★ 2026-12-13（用户裁决）：多针吞没（MPIN）**豁免公共止盈**。
+        #   必须是按 kind 查，不能按方向 ——app/plan 里按方向判豁免会静默生效
+        #   且不报错（见 pending_plan.py:2871 记过的那次事故）。
+        #   实测：600 点尖峰止盈会把 t 从 1.98 打到 1.15，因为它的右尾很肥
+        #   （MFE 中位 2068 点，600 点只有中位止损 0.150% 的 4.5 倍）。
+        from .policy import is_public_tp_exempt as _tp_exempt
+        _amp = None if _tp_exempt(p.get("kind")) else _pg_surge_tp(
+            getattr(self, "feed", None), p["side"], p["entry"],
+            getattr(self, "tcfg", None))
         if _amp is not None:
             return await self._close(
                 "5m 单根顺向振幅 %.0f 点 → 立即止盈（不等收盘）" % _amp,
@@ -16484,6 +16509,27 @@ class DecisionEngine:
         if abs(sold_qty - p["qty"]) > 1e-9:
             logger.info("平仓实际成交 %.8f 与持仓 %.8f 不一致（step 取整残留 %.8f）",
                         sold_qty, p["qty"], p["qty"] - sold_qty)
+        # ★★ 2026-12-14（MPIN v2 §5-5 用户要求：越界即市价平**并计滑点**）：
+        #   这条路径是按「收盘价」判出来的（thesis.VOID_CLOSE_REASON），
+        #   真正成交却只能用市价 —— 两者之差就是这笔的滑点。
+        #   记录成 risk_event 而不是只留在 exit_px 里：
+        #     exit_px 只是**判定价**，实际成交价在 fills/trades 表；
+        #   不写这一条，事后想说清「越界平仓到底滑了多少」只能靠手工 join，
+        #   而这类「数据都在、就是拼不起来」的账在本仓库已经吃过多次亏。
+        #   符号约定：正数 = 对我们不利（做多卖低了 / 做空买高了）。
+        if "void_close" in str(reason or ""):
+            try:
+                _dir = 1 if p["side"] == "long" else -1
+                _ref = float(exit_px or 0.0)
+                if _ref > 0:
+                    _slip_pct = (_ref - float(fill.price)) / _ref * 100.0 * _dir
+                    self.db.log_risk(
+                        "mpin_void_slippage",
+                        "判定价 %.2f → 成交价 %.2f，滑点 %+.4f%%（%+.1f bp）"
+                        % (_ref, float(fill.price), _slip_pct, _slip_pct * 100.0))
+            except Exception:
+                logger.warning("越界平仓滑点记账失败（不影响平仓结论）",
+                               exc_info=True)
         # ★ 统一口径：毛/费/净走 `close_booking()`（和接管仓、挂单仓同一个公式）。
         #   这一份原本就是正确的（`p.fee + fill.fee`），保留为基准；
         #   提成纯函数的目的是让另外两条路能一起对齐，而不是三份实现各自演化。
@@ -16521,11 +16567,18 @@ class DecisionEngine:
         self.risk.day_pnl += net
         if net < 0:
             self.risk.consecutive_losses += 1
-            if self.risk.consecutive_losses >= self.tcfg.max_consecutive_losses:
+            # ★ 2026-12-14（v2 文档 §4 / §9）：阈值按 kind 覆盖，不动全局值。
+            #   零成本清：绝大多数 kind 查不到覆盖，回落到 tcfg.max_consecutive_losses，
+            #   行为与改动前逐位相同。
+            _pause_n = _POLICY.consecutive_loss_pause(
+                p.get("kind"), self.tcfg.max_consecutive_losses)
+            if self.risk.consecutive_losses >= _pause_n:
                 self.risk.cooldown_until = now_ms + self.tcfg.cooldown_min * 60000
                 self.risk.consecutive_losses = 0
-                self.db.log_risk("cooldown",
-                                 "连亏触发冷却 %d 分钟" % self.tcfg.cooldown_min)
+                self.db.log_risk(
+                    "cooldown",
+                    "连亏触发冷却 %d 分钟（kind=%s 阈值 %d）"
+                    % (self.tcfg.cooldown_min, p.get("kind") or "-", _pause_n))
         else:
             self.risk.consecutive_losses = 0
 

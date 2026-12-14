@@ -185,7 +185,61 @@ TRAIL_GIVEBACK = 0.34
 #:    保留它是因为 `trail_tp()` 作为公共函数仍支持显式百分比用法
 #:    （研究脚本、回测）。生产路径不许用它 —— 由
 #:    `tests/test_policy_single_source.py` 的 AST 检查钉住。
-TRAIL_ACTIVATE_PCT = 0.4
+#: ★★ 2026-12-13 用户裁决：「轨迹止盈 TRAIL_ACTIVATE_PCT = 0.4%，改成 1.2%，
+#:    我觉得对我现在的策略也是伤害！」—— 0.4% 是**实现者**加的常数
+#:    （见本文件开头第 3 条事故记录），它抢在 600 点尖峰之前触发，
+#:    把「等价格跑到 600 点」的利润提前截断。
+#:
+#:    改 1.2% 的算术效果（BTCUSDT，按入场价折成点）：
+#:      · 78,000 价 → 936 点 > 600 → 尖峰先触发，用户定的 600 点口径**终于可达**
+#:      · 47,000 价 → 564 点 < 600 → 仍略早于尖峰，但差距从 362 点缩到 36 点
+#:    即这次调整**同时**修掉了「600 点在实践中不可达」那条老账。
+TRAIL_ACTIVATE_PCT = 1.2
+
+#: ★★ 2026-12-13（用户裁决）：多针吞没（MPIN）豁免全部公共止盈。
+#:
+#:   豁免两类「对所有持仓一视同仁」的止盈：
+#:     · 5m 单根顺向振幅止盈（position_guard.surge_tp，系统 600 点 / 人工 1100 点）
+#:     · 轨迹止盈（position_guard.trail_tp，激活线见 TRAIL_ACTIVATE_PCT）
+#:
+#:   实测依据：给这套规则加上 600 点尖峰止盈，t 从 1.98 掉到 1.15、总收益腰斩。
+#:   原因是它的右尾很肥 —— MFE 中位 2068 点、p90 5706 点，89.5% 的单子都能走到
+#:   600 点，而 600 点只有中位止损（0.150%）的 4.5 倍。任何固定点数止盈都在砍右尾。
+#:
+#:   ★★ 必须**按 kind** 查，永远不按方向。
+#:      pending_plan.py:2871 记过一次事故：按方向判豁免会静默生效且不报错。
+#:
+#:   值的字符串必须与 pending_plan.KIND_MPIN 一致；
+#:   tests/test_mpin_plan_1213.py 有一条断言钉住这个相等关系。
+PUBLIC_TP_EXEMPT_KINDS: frozenset = frozenset({"多针吞没通道回踩限价单"})
+
+
+def is_public_tp_exempt(kind) -> bool:
+    """该 kind 是否豁免公共止盈。kind 为空（人工仓/接管仓）一律不豁免。"""
+    return bool(kind) and kind in PUBLIC_TP_EXEMPT_KINDS
+
+
+#: ★★ 2026-12-14（v2 文档 §4 / §9）：连亏冷却阈值按 kind 覆盖。
+#:
+#: 起因：连亏规则是全球单值 —— 所有形态共用一个 config.max_consecutive_losses（3 笔）。
+#: 文档 §4 要求 MPIN 的连亏暂停阈值放到 8 笔（它的胜率 44.4%，与三引线的 28.8%
+#: 完全不是一个结构；用别的策略的风险预算给 MPIN 让路是不可接受的）。
+#:
+#: ★ 所以**不能**改 config 那个全局值。这里按 kind 分流，engine 读取时先查这张表，
+#:   查不到再回落到全局值。tests 里有一条钉住「其它 kind 的阈值没有变」。
+#:
+#: ★ 文档还要求「连亏降档触发 2 → 4」。当前代码里**没有降档这个机制**
+#:   （全仓 consecutive_losses 只有一个消费者：engine 的冷却触发），
+#:   所以没有可覆盖的阈值 —— 要做得先建机制，那是新特性，不能顺手加。
+CONSECUTIVE_LOSS_PAUSE_OVERRIDE = {"多针吞没通道回踩限价单": 8}
+
+
+def consecutive_loss_pause(kind, default: int) -> int:
+    """该 kind 触发连亏冷却要几笔；没有覆盖就用全局值。"""
+    try:
+        return int(CONSECUTIVE_LOSS_PAUSE_OVERRIDE.get(kind, default))
+    except (TypeError, ValueError):
+        return int(default)
 
 
 # =============================================== 生产边界（用户裁决 11-30）

@@ -187,7 +187,12 @@ CREATE TABLE IF NOT EXISTS pending_theses (
     chase_step_pts   REAL NOT NULL DEFAULT 0,
     chase_max_pts    REAL NOT NULL DEFAULT 0,
     chase_base_price REAL NOT NULL DEFAULT 0,
-    chase_every_bars INTEGER NOT NULL DEFAULT 1
+    chase_every_bars INTEGER NOT NULL DEFAULT 1,
+    -- ★★ 2026-12-14：平仓后规则参数（0 = 不启用）。见 thesis.Thesis 上的长注释。
+    --   不落库的后果与 T189 那次一模一样：引擎每根 K 都从行重建 Thesis，
+    --   少一列就退回默认 0 —— 规则**静默失效**，不报错、不告警。
+    invalid_close_price REAL NOT NULL DEFAULT 0,
+    postfill_stall_bars INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS pending_thesis_actions (
@@ -215,7 +220,9 @@ FIELDS = ("kind", "direction", "family", "order_price", "stop_price",
           #   不报错、不告警，只是永远按原价挂着。
           #   这就是「功能实现了但没接线」的典型形态。
           "chase_step_pts", "chase_max_pts", "chase_base_price",
-          "chase_every_bars")
+          "chase_every_bars",
+          # ★★ 2026-12-14：平仓后两条规则的参数，同样必须落库（同上）。
+          "invalid_close_price", "postfill_stall_bars")
 
 
 def is_priced_row(row) -> bool:
@@ -464,7 +471,13 @@ class PendingThesisStore:
                  "chase_base_price REAL NOT NULL DEFAULT 0"),
                 ("chase_every_bars",
                  "ALTER TABLE pending_theses ADD COLUMN "
-                 "chase_every_bars INTEGER NOT NULL DEFAULT 1")):
+                 "chase_every_bars INTEGER NOT NULL DEFAULT 1"),
+                ("invalid_close_price",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "invalid_close_price REAL NOT NULL DEFAULT 0"),
+                ("postfill_stall_bars",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "postfill_stall_bars INTEGER NOT NULL DEFAULT 0")):
             if _col not in have:
                 self._conn.execute(_ddl)
                 self._conn.commit()
@@ -1340,6 +1353,11 @@ def row_of(thesis, *, state: str, next_index: int,
         "chase_max_pts": float(getattr(thesis, "chase_max_pts", 0.0) or 0.0),
         "chase_base_price": float(getattr(thesis, "chase_base_price", 0.0) or 0.0),
         "chase_every_bars": int(getattr(thesis, "chase_every_bars", 1) or 1),
+        # ★★ 2026-12-14：平仓后规则参数（0 = 不启用）
+        "invalid_close_price": float(
+            getattr(thesis, "invalid_close_price", 0.0) or 0.0),
+        "postfill_stall_bars": int(
+            getattr(thesis, "postfill_stall_bars", 0) or 0),
         "state": state, "next_index": int(next_index),
         "next_bar_ts": int(next_bar_ts or 0),
         "armed_at_bar": armed_at_bar, "armed_at_sub_ts": armed_at_sub_ts,
@@ -1370,6 +1388,9 @@ def thesis_of(row: Dict[str, Any]):
         chase_max_pts=float(row.get("chase_max_pts") or 0.0),
         chase_base_price=float(row.get("chase_base_price") or 0.0),
         chase_every_bars=int(row.get("chase_every_bars") or 1),
+        # ★★ 2026-12-14：原样重建，少接一个就退化成「规则不存在」
+        invalid_close_price=float(row.get("invalid_close_price") or 0.0),
+        postfill_stall_bars=int(row.get("postfill_stall_bars") or 0),
         family=row["family"])
 
 

@@ -39,9 +39,9 @@ def test_all_strategies_have_unique_ids_and_full_fields():
     """
     ctx = S.build_context()
     sts = ctx["strategies"]
-    assert len(sts) == 9, [s["id"] for s in sts]
+    assert len(sts) == 10, [s["id"] for s in sts]
     ids = [s["id"] for s in sts]
-    assert len(set(ids)) == 9, ids
+    assert len(set(ids)) == 10, ids
     for s in sts:
         for key in ("name", "short", "dir_text", "order_type", "clock",
                     "family", "src", "one_line", "sections", "gates",

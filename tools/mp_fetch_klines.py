@@ -45,7 +45,8 @@ BASE = "https://data.binance.vision/data/futures/um/monthly/klines"
 FAPI = "https://fapi.binance.com/fapi/v1/klines"
 SYMBOL = "BTCUSDT"
 DEFAULT_DB = os.path.join("data", "mp_klines.db")
-INTERVAL_MS = {"3m": 180_000, "15m": 900_000, "1h": 3_600_000}
+INTERVAL_MS = {"3m": 180_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000,
+               "1h": 3_600_000, "4h": 14_400_000}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS klines (

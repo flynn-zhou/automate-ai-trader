@@ -56,17 +56,31 @@ def build_plan(side: str, entry: float, stop_hint: float, equity: float,
     gates: List[dict] = []
     direction = 1 if side == "long" else -1
 
-    # ---- 1) 止损距离：结构位 + 波动下限 ----
+    # ---- 1) 止损距离：结构位 + 波动尺度（**没有固定的最小止损**）----
+    #
+    # ★★ 2026-12-14 用户裁决：「最小止损这个参数从全系统删除！！！！」
+    #
+    #   这里曾有一项「入场价 x 固定下限%」（最后是 0.8%）把止损
+    #   抬到固定下限之上。它把结构止损（实测 0.21%~0.79%）全部顶平，
+    #   于是每笔止损恒等于 0.8%、杠杆恒等于 25x —— 杠杆退化成常数。
+    #   用户原话：「20%÷0.8% 是什么鬼？25x 一看就是错的，风险定杠杆去哪儿了？」
+    #             「没有安全天花板一说，永远只有单笔最大风险一说」
+    #
+    #   ★ 保留的 `atr_floor` **不是**口径下限，而是**波动尺度**：
+    #     它由当根实测的 σ3 / ATR3s 乘出来（3σ、3×ATR3s），逐笔随波动变化 ——
+    #     正是用户要的「波动多大就多宽」。写死的百分比下限才是被删掉的东西。
     sig_floor = entry * (features.get("sigma3_pct", 0.0) * cfg.stop_sigma_mult) / 100.0
     atr_floor = max(entry * (features.get("atr3s_pct", 0.0) * 3.0) / 100.0, sig_floor)
-    stop_dist = abs(entry - stop_hint)
-    stop_dist = max(stop_dist, atr_floor, entry * cfg.min_stop_pct / 100.0)
+    stop_dist = max(abs(entry - stop_hint), atr_floor)
     stop = entry - direction * stop_dist
     stop_pct = stop_dist / entry * 100.0
 
-    ok_stop = cfg.min_stop_pct <= stop_pct <= cfg.max_stop_pct
+    # ★ 只保留**上界**（max_stop_pct：止损太宽则爆仓先于止损）。
+    #   下界不存在了：止损距离只由结构 + 波动决定。
+    #   `stop_pct > 0` 不是下限，是有效性（距离 0 = 入场价即止损价，不可交易）。
+    ok_stop = 0.0 < stop_pct <= cfg.max_stop_pct
     gates.append({"gate": "止损距离", "ok": ok_stop,
-                  "detail": "%.3f%% (允许 %.2f%%~%.2f%%)" % (stop_pct, cfg.min_stop_pct, cfg.max_stop_pct)})
+                  "detail": "%.3f%% (不超过 %.2f%%)" % (stop_pct, cfg.max_stop_pct)})
 
     tp_dist = stop_dist * cfg.rr_target
     tp_pct = tp_dist / entry * 100.0

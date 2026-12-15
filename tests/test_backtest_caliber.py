@@ -38,18 +38,26 @@ def _src(rel):
 # ------------------------------------------------- 1. 挂单参数
 
 def test_bt_params_用的是生产公式而不是硬编码():
-    """`max_stop_pct` 必须从 `sizing.derive()` 算出来。
+    """`max_stop_pct` 必须从 `sizing.derive()` 算出来（不是硬编码）。
 
-    杠杆 22x、维持保证金率 0.5%、安全倍数 2.5
-      → 爆仓距离 (1/22 − 0.005) × 100 = 4.045%
-      → 上限 4.045 / 2.5 = 1.618%
+    ★ 2026-12-14：杠杆上限缺省 22 → 100 → **90**（用户同日定稿的硬上限），
+      这一行随之变成
+        爆仓距离 (1/90 − 0.005) × 100 = 0.6111%
+        上限 0.6111 / 2.5 = **0.2444%**
+      它和 `sizing.derive(SizingConfig(leverage=100))` 是同一个来源，所以
+      下面钉的是「与 derive() 逐位相等」而不是某个手抄的数字。
     """
     import bt_params as B
+    from ai_trader.trading.sizing import SizingConfig, derive
 
     pct = B.prod_max_stop_pct()
-    assert abs(pct - 1.6182) < 0.01, (
-        "生产 max_stop_pct 应为 1.618%% 一带，实际 %r —— 若这里变了，"
-        "所有回测 R 数字都要重算" % (pct,))
+    expected = derive(SizingConfig()).max_stop_distance_pct
+    assert pct == pytest.approx(expected), (
+        "工具算出来的止损上限 %r 与 sizing.derive() 的 %r 不一致 —— "
+        "两边又各算一份了" % (pct, expected))
+    assert abs(pct - 0.2444) < 0.01, (
+        "生产 max_stop_pct 应为 0.2444%% 一带（90X 缺省硬上限），实际 %r —— "
+        "若这里变了，所有回测 R 数字都要重算" % (pct,))
 
 
 def test_回测参数带上了_max_stop_pct():
@@ -57,9 +65,12 @@ def test_回测参数带上了_max_stop_pct():
     import bt_params as B
 
     p = B.prod_pending_params()
-    assert float(p.max_stop_pct) > 1.0, (
-        "回测用的 PendingParams 必须带 max_stop_pct，否则止损会落回"
-        "振幅规则（max_stop_pct=%r）" % (p.max_stop_pct,))
+    # ★ 2026-12-14：不再写「> 1.0」（那是 22x 时代的 1.618 留下的阈值），
+    #   改成**与公式逐位相等** —— 既跟着值走，又比大小比较更严格。
+    assert float(p.max_stop_pct) > 0
+    assert float(p.max_stop_pct) == pytest.approx(B.prod_max_stop_pct()), (
+        "回测用的 PendingParams 必须带 max_stop_pct（= 公式口径），否则止损会"
+        "落回振幅规则（max_stop_pct=%r）" % (p.max_stop_pct,))
 
 
 @pytest.mark.parametrize("rel", [

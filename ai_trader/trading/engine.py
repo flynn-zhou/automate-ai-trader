@@ -97,7 +97,7 @@ from .policy import (  # noqa: E402  （放在常量区，与上面的说明成�
     #   为什么必须引用而不是在这里写 0.002：这个数的语义是「止损再窄
     #   就付不起手续费、保证金也不可行」，是全项目唯一的可行性下限。
     #   在这里写一份字面量，就等于让「能不能安全开仓」有了两个答案。
-    MIN_STOP_PCT_ENGULF as POLICY_MIN_STOP_PCT_ENGULF,
+    ENGULF_MARGIN_FLOOR_PCT as POLICY_ENGULF_MARGIN_FLOOR_PCT,
     # ★ 2026-12-04：挂单路径的杠杆上限只夹**交易所物理上限**，不再用
     #   `sizing.leverage`（那个数会让「止损 = 上限允许值」变成恒等式）。
     EXCHANGE_MAX_LEVERAGE as _EXCHANGE_MAX_LEVERAGE,
@@ -783,6 +783,34 @@ def pending_client_id(thesis_id) -> str:
 _CHASE_PRICE_TOL = 1e-9
 
 
+def _reprice_enabled(thesis_obj) -> bool:
+    """这条 thesis 的挂单价该不该「每根收盘重算」。**唯一判定处**。
+
+    两个来源，各有各的时钟：
+
+      · **三引线抬价**（T189）：`chase_step_pts > 0` 且 `chase_base_price > 0`
+        —— 每过 N 根 5m 朝成交方向让固定点数，有上限。
+      · **15m回调通道多**（T266）：kind 对就重算 —— 每根 15m 收盘按新通道
+        （ema144/ema169 的 60% 分位）给下一根定价；重算价失效时状态机自己
+        发 cancel（`chan_buy_point_gone`），不走这里。
+
+    ★ 为什么用 kind 而不是参数：这条策略的重算没有开关参数（它是策略定义的
+      一部分），用一个「恒为真」的参数当开关只会让人以为能关掉。
+
+    ★ 为什么是**模块级函数**而不是 DecisionEngine 的 staticmethod：
+      `tests/test_three_wick_chase_engine_2026_12_08.py` 用
+      `SimpleNamespace` 当 `self`、直接调 `DecisionEngine._pending_chase_reprice`
+      —— 木桩上没有实例方法。写成 staticmethod 会让 11 个既有测试 AttributeError
+      （实测）。纯判据本来就不该挂在类上：它不读 self 的任何东西。
+    """
+    from . import thesis as _T
+
+    if (float(getattr(thesis_obj, "chase_step_pts", 0.0) or 0.0) > 0
+            and float(getattr(thesis_obj, "chase_base_price", 0.0) or 0.0) > 0):
+        return True
+    return bool(_T.is_chan_pb(thesis_obj))
+
+
 def _order_still_working(order) -> bool:
     """这张单**还挂着、还能成交**吗（NEW / PARTIALLY_FILLED）。
 
@@ -1120,6 +1148,14 @@ _DELTA_EPS = 1e-9
 #:   那个越滚越多的循环。
 _RESTORE_OPEN_LIMIT = 200
 
+#: 接管仓归因时，一次往下翻多少条计划记录去找 thesis_id。
+#:
+#: ★ 为什么需要这个上界：`_kind_of_client_id()` 只能靠「把 pending_client_id()
+#:   对已知计划算一遍再比」反推 thesis_id（sha1 不可逆），而 `recent()`
+#:   是带 LIMIT 的读口。翻不到就返回空串（人工仓口径、不豁免），**不猜**。
+#:   200 条覆盖生产单日量级（`reports/` 里 12-13 那天 87 条）。
+_ADOPTED_KIND_SCAN_LIMIT = 200
+
 
 def _fmt_ms(ms) -> str:
     """毫秒时间戳 → ``MM-DD HH:MM UTC``。只是日志/通知里的人读格式。
@@ -1360,6 +1396,80 @@ def _fill_is_ours(client_id, is_ours) -> bool:
             logger.error("[归属] is_ours 抛异常，退回前缀判定：%s", cid,
                          exc_info=True)
     return cid.startswith(AI_CLIENT_PREFIX)
+
+
+def _slot_kind(slot) -> str:
+    """从持仓槽里取 kind —— **dict 与对象两种形状都兼容**，取不到返回空串。
+
+    ★ 为什么两种形状都要兼容：`_adopted_slot()`（engine.py:6281）返回的
+      可能是生产里那个 dict，也可能是测试替身/旧状态里的对象。取 kind 时
+      写死任一种，另一种上就是 AttributeError 或静默空串 ——
+      而空串在本仓库的语义是「人工仓、不豁免」，失效方向恰好是**多平一笔仓**
+      （见 policy.is_public_tp_exempt：如果 kind 为空就返回 False）。
+
+    ★ 空 kind 一律原样返回空串，**绝不 falsy 时编一个默认值**：
+      给人工单补一个 kind 等于把它伪装成策略仓（公共止盈豁免 + 连亏阈值全都跟着变）。
+    """
+    if slot is None:
+        return ""
+    if isinstance(slot, dict):
+        v = slot.get("kind")
+    else:
+        v = getattr(slot, "kind", None)
+    try:
+        return str(v or "")
+    except Exception:                                    # noqa: BLE001
+        return ""
+
+
+def _adopted_kind_apply(slot, kind) -> str:
+    """把「归因到的 kind」写进接管仓槽，返回写完之后的 kind。
+
+    ★ 归不出来（空 kind）时**什么都不写**：人工单必须保持空 kind。
+      这是本函数唯一的安全方向 —— 「没有证据」不等于「默认是策略仓」。
+    """
+    k = str(kind or "").strip()
+    if not k:
+        return _slot_kind(slot)
+    if slot is None:
+        return ""
+    try:
+        if isinstance(slot, dict):
+            slot["kind"] = k
+        else:
+            setattr(slot, "kind", k)
+    except (TypeError, AttributeError):
+        logger.warning("[对账] 接管仓 kind 写入失败（槽形状不支持）：%r", k)
+        return _slot_kind(slot)
+    return k
+
+
+def _kind_from_fill_client_ids(used, kind_of_client_id) -> str:
+    """从「解释差额的那几笔成交」里取形态 kind；取不到返回空串。
+
+    ★ 为什么不按 AI- 前缀猜：前缀只回答「是不是我们发的」，
+      不回答「属于哪条形态」。前缀猜出来的 kind 一旦落到接管仓上，
+      公共止盈豁免/连亏阈值就会按一个**没根据的形态**生效。
+
+    ★ 翻译 action 由调用方注入（生产是 DecisionEngine._kind_of_client_id：
+      用 pending_client_id() 精确反推 thesis_id，再读那条计划的 kind）。
+      注入而不是在这里读库：这段是纯逻辑，喂反例才不需要起库。
+    """
+    for f in (used or ()):
+        try:
+            cid = (f or {}).get("client_id")
+        except AttributeError:
+            cid = getattr(f, "client_id", None)
+        if not cid:
+            continue
+        try:
+            k = kind_of_client_id(str(cid))
+        except Exception as e:                            # noqa: BLE001
+            logger.warning("[对账] 成交 %s 的形态归属查询失败：%s", cid, e)
+            continue
+        if k:
+            return str(k)
+    return ""
 
 
 # ----------------------------------------------------------------------
@@ -2186,7 +2296,11 @@ class DecisionEngine:
         """爆仓距离（价格 %）。算不出返回 0。
 
         公式与配置页同源：`sizing.derive().liq_distance_pct`。
-        22x + 维持保证金 0.5% -> (1/22 - 0.005)*100 = 4.045%
+        维持保证金 0.5% 时：(1/L - 0.005)*100。
+        ★ 2026-12-14：配置缺省杠杆上限改成 100X（`trading/constants.py`），
+          于是这条**推算**从 22x 的 4.045% 变成 0.500%。它只是"查不到真实
+          杠杆时"的兜底估算 —— 真实值优先（见 `_resolve_liq`）。
+          旧注释在这里写着「22x -> 4.045%」，值一改就成了错的口径。
         """
         params = self._sizing_params()
         if params is None:
@@ -3451,6 +3565,47 @@ class DecisionEngine:
                 return tid
         return ""
 
+    def _kind_of_client_id(self, cid: str) -> str:
+        """clientOrderId → 那条计划的形态 kind；归不出来返回空串（**不许猜**）。
+
+        ★ 为什么要这把尺子（2026-12-15）：接管仓路径（engine.py:7505 附近）的
+          5m 振幅止盈一直按 manual=True（1100 点）执行，而且**不查 kind**。
+          本策略（15m回调通道多）的右尾会被它砍掉 —— 正是 policy.py:249
+          那段裁决要防的失效，只是换了个入口（接管仓）。
+
+        ★ 为什么扫 `recent()` 而不是 `live()`：差额被接管时那条计划通常
+          已经成交/终止（FILLED 属于终态），`live()` 看不见它 ——
+          只查 live 会让本函数恒返回空串，kind 又一次「读端在、写端不在」。
+          `recent()` 按 updated_ts 倒序，刚成交的那条排在最前。
+
+        ★ 只认 `pending_client_id()` 的**精确推导值**：不按前缀/子串猜归属
+          （理由与 _thesis_of_client_id 同一套）。归不出来就返回空串 ——
+          空串在 policy.is_public_tp_exempt 里等于「不豁免」，人工单行为不变。
+        """
+        c = str(cid or "")
+        if not c:
+            return ""
+        store = getattr(self, "pending", None)
+        fn = getattr(store, "recent", None) if store is not None else None
+        if fn is None:
+            return ""
+        try:
+            rows = fn(limit=_ADOPTED_KIND_SCAN_LIMIT) or []
+        except Exception as e:                       # noqa: BLE001
+            logger.warning("[对账] 按 client_id 反查形态 kind 失败：%s", e)
+            return ""
+        for row in rows:
+            tid = str((row or {}).get("thesis_id") or "")
+            if not tid:
+                continue
+            try:
+                if pending_client_id(tid) != c:
+                    continue
+            except Exception:                        # noqa: BLE001
+                continue
+            return str((row or {}).get("kind") or "")
+        return ""
+
     def _settle_pending_thesis(self, tid: str, state: str, why: str) -> bool:
         """按**外部事实**把一条计划推进终态。同步：**不碰交易所**。
 
@@ -4528,8 +4683,9 @@ class DecisionEngine:
                 #   来源只能问交易所：差额是否由我方 AI- 前缀单解释。
                 #   查不清就写 unknown，绝不猜（标错了，"策略到底赚不赚钱"
                 #   这个结论就整个不可信）。
+                _used_k = ()
                 try:
-                    _prov, _ = await self._classify_position_delta(delta)
+                    _prov, _used_k = await self._classify_position_delta(delta)
                 except Exception as e:                       # noqa: BLE001
                     logger.warning("[对账] 判定持仓来源失败，记 unknown：%s", e)
                     _prov = PROV_UNKNOWN
@@ -4542,6 +4698,38 @@ class DecisionEngine:
                 #   又按 open_reason=='实盘对账接管' 判成"接管"。
                 #   也就是说 ERM-A4 对系统仓**从未真正生效过**。
                 _org = _prov_to_origin(_prov)
+                # ★★ 2026-12-15：把**形态归属**带进接管仓 —— 只有能归因到我们
+                #   自己的计划时才带，归不出来一律空串（人工单不许被伪装成策略单）。
+                #
+                #   为什么必须做（缺陷取证，别再被那段旧注释骗了）：
+                #     `_step_adopted_exit` 里那处接管仓的 5m 振幅止盈（原 7505 行）
+                #     按 manual=True 算（policy.SURGE_AMPLITUDE_PTS_MANUAL = 1100 点），
+                #     而且**不查 kind**。「接管仓按构造不可能是策略仓」这个假设
+                #     已经被本仓库自己的记录推翻：原文 engine.py:4557-4559
+                #     「实测 18 笔 donchian 系统仓就是这么被误标成人工的」、
+                #     engine.py:4262「11-20 自检单成交没落账，就是这么被接管的」。
+                #     于是策略仓一旦被接管，就会按人工尺子被公共止盈砍掉右尾 ——
+                #     policy.py:249 那类失效换了入口。
+                #
+                #   来源优先级（归不出就留空，**不许填默认值**）：
+                #     ① 成交的 client_id → pending_client_id() 精确反推 thesis_id
+                #        → 那条计划记录里的 kind（pending_theses.kind 是落库真相）；
+                #     ② 任何一步查不到 → ""。
+                #   `used` 用的是**这一次**归因实际用到的那几笔成交（同一份证据），
+                #   不用更早那次归因的结果：两次之间成交历史可能已经变了。
+                _adopted_kind = (_kind_from_fill_client_ids(_used_k, self._kind_of_client_id)
+                                 if _org == ORIGIN_SYSTEM else "")
+                # ★ 落库那一列用「本次归因到的」或「槽里已经知道的」：
+                #   trades 一行 = 一个 lot，重启时 `_pos_from_row` 取的是
+                #   **最新那一行**的 kind（engine.py:2522 `pos = dict(newest)`）。
+                #   所以后续某次加仓若这次归不出来（写成空串），
+                #   它会把先前落库的真 kind 在重启后抹掉 —— 那不是「不猜」，
+                #   那是**丢证据**。人工仓本来就没有 kind，这里仍然留空。
+                _kind_persist = _adopted_kind or _slot_kind(
+                    getattr(self, "adopted_pos", None))
+                if _adopted_kind:
+                    logger.warning("[对账] 这笔接管差额归因到我们自己的计划：kind=%s"
+                                   "（公共止盈豁免按它查）", _adopted_kind)
                 self.db.log_trade({
                     "symbol": self.tcfg.symbol, "side": side, "qty": qty_delta,
                     "entry_ts": _now, "entry_price": entry,
@@ -4549,6 +4737,10 @@ class DecisionEngine:
                     "open_reason": ADOPT_REASON, "paper": 0,
                     "strategy": self.tcfg.strategy,
                     "origin": _org,
+                    # ★ 落库也要带 kind：`_pos_from_row` 重启时按这一列还原接管仓，
+                    #   不写的话「本次豁免」会在下一次重启后静默消失 ——
+                    #   而失忆的方向是多平一笔仓（见 _pos_from_row 的 2026-12-14 注释）。
+                    "kind": _kind_persist,
                     "max_hold_bars": 10 ** 9 if self._is_chan()
                     else self.tcfg.max_hold_bars})
                 # ★ 注意：`_now` 在上面（log_trade 之前）就取好了，
@@ -4563,6 +4755,12 @@ class DecisionEngine:
                     #   现在 lot 列表是唯一口径：qty/entry/fee 全由它汇总。
                     self._push_lot(self.adopted_pos, qty_delta, entry, _now,
                                    fee=0.0)
+                    # ★ 2026-12-15：这一次差额能归因到我们的计划时，把 kind 补进槽里。
+                    #   为什么加在「合并」这条路上：认领/记账失败往往要过几轮对账才
+                    #   补得回成交证据，第一次接管时 kind 可能还是空串。空串在接管仓那条
+                    #   路径上等于「按人工仓 1100 点尺子平仓」—— 补不回就等于没修。
+                    #   归不出来时 _adopted_kind_apply 什么都不写（人工单保持空 kind）。
+                    _adopted_kind_apply(self.adopted_pos, _adopted_kind)
                     logger.warning("[对账] 人工仓加仓：%.6f @ %.2f → 合计 %.6f，"
                                    "均价 %.2f（%d 个 lot）",
                                    qty_delta, entry, self.adopted_pos["qty"],
@@ -4584,6 +4782,11 @@ class DecisionEngine:
                         #   变成空串，看板又退回按 open_reason 猜来源，
                         #   ERM-A4 在最需要的场景（接管仓）下等于没修。
                         "origin": _org,
+                        # ★★ 2026-12-15：形态归属跟着持仓对象走（与 origin 同一个理由）。
+                        #   能归因到我们自己的计划时填那条计划的 kind，归不出来就是空串。
+                        #   消费方是 7505 那条 5m 振幅止盈：空 kind → 不豁免 →
+                        #   仍然按人工仓 1100 点执行（人工单行为**一点没变**）。
+                        "kind": _adopted_kind,
                         # 接管的仓位是交易所上本来就有的，它的开仓手续费
                         # 我们客观上不知道（可能是人工买的、或早于本系统上线）。
                         # 记 0 是诚实的下界，不是漏写——但代价是这笔的盈亏
@@ -7463,15 +7666,36 @@ class DecisionEngine:
         #   「一到 600 点就平仓，别等收盘」——所以放在守卫判定**之前**：
         #   它比 P0/P2/P3 都更需要抢时间，晚一个 tick 就是几十点。
         #   人工仓与系统仓共用 `position_guard.surge_tp` 一份实现。
-        # ★★ 2026-12-09 用户裁决：人工仓用 900 点尺子（系统仓仍 600）。
+        # ★★ 2026-12-09 用户裁决：人工仓用 1100 点尺子（系统仓仍 600）。
         #   manual=True 只在**这一处**传 —— 那里是 `_adopted_close`（接管仓）。
-        # ★ 2026-12-13 复核：这条路是「接管仓」（_adopted_close）专用，
-        #   持仓来自人工下单后被系统接管，**没有 plan kind**，因此按构造
-        #   不可能出现多针吞没（MPIN）仓位 —— MPIN 是策略自建仓，走下面的
-        #   系统仓路径（本文件 16200 附近），那里已按 kind 豁免公共止盈。
-        #   所以这里不加密钥判断：给接管仓硬塞一个 kind 反而是假数据。
-        _amp = _pg_surge_tp(getattr(self, "feed", None), side, entry,
-                            getattr(self, "tcfg", None), manual=True)
+        #
+        # ★★ 2026-12-15 缺陷修复：这里**必须**按 kind 问豁免。
+        #
+        #   这一段以前写的是「这条路持仓来自人工下单，没有 plan kind，
+        #   因此按构造不可能出现 MPIN 仓位，所以不加密钥判断」——**这个前提是错的**，
+        #   而且是本仓库自己记录推翻过的：
+        #     · engine.py:4557-4559「接管之后 open_reason 一律是 ADOPT_REASON，
+        #       光看它分不出人工手动开的和系统开的、只是被重新接管了一次 ——
+        #       实测 18 笔 donchian 系统仓就是这么被误标成人工的」；
+        #     · engine.py:4262「交易所有仓、本地账不一致 …… 11-20 自检单成交
+        #       没落账，就是这么被接管的」。
+        #   也就是说：策略仓只要经历一次记账失败/认领失败/来源判不出，
+        #   就会以「接管仓」的身份走进这里，然后被 1100 点这把**人工尺子**平掉。
+        #   这正是「公共止盈砍掉右尾」那一类失效，只是换了个入口
+        #   （policy.py:249 那段裁决针对的正是它，原来只堵了系统仓这条路）。
+        #
+        #   所以现在：接管仓的 kind 由对账时**归因**得到（见 `_reconcile_positions`
+        #   里「把形态归属带进接管仓」那一段）。
+        #   归出了策略 kind → 走豁免（不平）；归不出来（真·人工单）→ kind 为空串，
+        #   `policy.is_public_tp_exempt("")` 返回 False → 照旧按 1100 点平仓。
+        #   人工单的行为**一点没变**，变的只是「其实是策略仓、被误接管」那一类。
+        from .policy import is_public_tp_exempt as _tp_exempt
+        #   ★ 取 kind 走 `_slot_kind()`：`_adopted_slot()` 可能给回 dict，
+        #     也可能给回对象（`_adopted_slot()` 注释里写的是 Optional[dict]，
+        #     但测试替身 / 跨版本恢复的旧状态里的槽是对象），两种形状都要能读。
+        _amp = None if _tp_exempt(_slot_kind(pos)) else _pg_surge_tp(
+            getattr(self, "feed", None), side, entry,
+            getattr(self, "tcfg", None), manual=True)
         if _amp is not None:
             logger.warning("[接管] 5m 单根顺向振幅 %.0f 点 → 立即止盈（不等收盘）",
                            _amp)
@@ -7557,8 +7781,35 @@ class DecisionEngine:
             #   位置：守卫说"继续持有"之后。守卫看的是爆仓距离/结构，
             #   它不管"止盈预期还现不现实"；保护位管的正是后者。
             #   两者不冲突：守卫要出场就直接出场，守卫不动时才轮到我们。
+            #
+            # ★★ 2026-12-15 用户裁决（方案 A）：接管仓的 ERM 保护位**按 kind 豁免**。
+            #
+            #   用户口径：「新策略止盈时只能用它自己的专属出场」。
+            #
+            #   ERM 严格说**不是止盈**，是「保护位」（见 `_erm_protect_should_exit`
+            #   的 docstring：激活后把出场价定在「极值 ∓ GIVEBACK×R」）。但用户这条
+            #   裁决落到它身上是同一件事：**它会替策略自己的专属出场做决定**，
+            #   而那条策略的利润恰恰来自专属出场放走的右尾。
+            #
+            #   ★ 所以这里**复用同一个 `_tp_exempt`**（本函数 7692 行已
+            #     `from .policy import is_public_tp_exempt as _tp_exempt`，同一作用域
+            #     直接可用），**不新开第二个判定函数** —— 两份判定必然漂移，
+            #     本仓库已经因为「同一件事两个来源」出过事故（policy.py 开头第 3 条）。
+            #     于是「公共盈利出场」（surge_tp / trail_tp / ERM 保护位）
+            #     只有 `policy.is_public_tp_exempt` 一个判定入口。
+            #
+            #   ★ 短路顺序是刻意的：**先查 kind**（便宜、纯内存），再跑 ERM 计算
+            #     （要读 best、算 R 长度、命中时还要打日志）。与上面 surge_tp 那处同形。
+            #     查不到 kind（真·人工单）→ 不豁免 → 行为与裁决前**完全一致**。
+            #
+            #   ✅ 系统仓路径（`_manage` 的 ERM 保护位）已补上同构守卫
+            #     （2026-12-15 第二轮，用 `p.get("kind")`）：至此公共盈利出场
+            #     （surge_tp / trail_tp / ERM 保护位）在两条路径上都只问同一个
+            #     `is_public_tp_exempt`。守门：T7/T8（接管仓）、T10/T11（系统仓）。
             try:
-                if await self._erm_protect_should_exit(pos, bars_by_iv, price):
+                if (not _tp_exempt(_slot_kind(pos))
+                        and await self._erm_protect_should_exit(
+                            pos, bars_by_iv, price)):
                     await self._adopted_close(
                         qty, side, entry,
                         pos.get("_erm_reason") or expectation.PROTECT_REASON)
@@ -8592,6 +8843,19 @@ class DecisionEngine:
         #   「同一件事两个来源」。
         b5 = self._to_pending_bars(raw5)
         b15 = self._to_pending_bars((bars_by_iv or {}).get(900000))
+        #: ★★ T266：「15m回调通道多」的通道取值回调（本 tick 一份，**懒算**）。
+        #:
+        #:   给 `thesis.run()` 的 `chan_band` 用：它按某根 15m 的开盘时刻返回
+        #:   那根**收盘之后**的 (下沿, band60, 上沿)。
+        #:   只有 chan_pb 的推进真的会调到它 —— 其它形态一次 ema 都不算，
+        #:   所以这条特性的影响面正好等于它的动机（T189 的同一套接线纪律）。
+        #:
+        #:   ★ `getattr` 兜底不是防御式编程：这条路径在测试里会跑在
+        #:     `SimpleNamespace` 桩上（只实现被调用的那几个方法）。桩上没有
+        #:     这个函数 → 传 None → 状态机退回「按计划价挂单」，与接线之前一致；
+        #:     少了这层兜底，十几个既有测试会 AttributeError（实测 34 个红）。
+        _chan_band_mk = getattr(self, "_pending_chan_band_fn", None)
+        _chan_band_lazy = _chan_band_mk(b15) if callable(_chan_band_mk) else None
         try:
             book = self.pending_lines() if self.pending_lines else None
         except Exception as e:
@@ -8932,7 +9196,7 @@ class DecisionEngine:
                         _stop_px = float(getattr(th, "stop_price", 0.0) or 0.0)
                         _stop_dist = abs(price - _stop_px)
                         _stop_pct = (_stop_dist / price) if price > 0 else 0.0
-                        _floor = float(POLICY_MIN_STOP_PCT_ENGULF)
+                        _floor = float(POLICY_ENGULF_MARGIN_FLOOR_PCT)
                         # ★★ REPRICE-1（2026-12-03）：判定收进 `reprice_verdict()`
                         #   这个纯函数，**不再在这里手写几何**。
                         #
@@ -9164,7 +9428,15 @@ class DecisionEngine:
                                     #   赢不了「猜测值」，补了列也白补。
                                     #   现在 0 值（未成交/老行）才退回推断。
                                     fill_bar_ts=(int(prog.get("fill_bar_ts") or 0)
-                                                 or self._pending_fill_bar_ts(tid)))
+                                                 or self._pending_fill_bar_ts(tid)),
+                                    # ★★ T266：「15m回调通道多」每根 15m 收盘
+                                    #   要按新通道重算挂单价 → 状态机需要一个
+                                    #   「取某根 15m 收盘时的通道三值」的回调。
+                                    #
+                                    #   ★ 惰性：只有状态机真的用到时才现算，
+                                    #     别的形态一次都不算 —— 这条策略之外的
+                                    #     行为逐位不变。
+                                    chan_band=_chan_band_lazy)
             except Exception as e:
                 logger.error("[挂单] 推进 %s 失败：%s", tid, e, exc_info=True)
                 self.db.log_risk("pending_step_error", "%s: %s" % (tid, str(e)[:200]))
@@ -9354,9 +9626,14 @@ class DecisionEngine:
                     and str(row.get("state") or "") == _T.ARMED):
                 try:
                     if await _chase_fn(tid, th, _want_px, ts, _chase_cache):
-                        # 记进 `placed`：落库的 note 列要能看出「这一根抬过价」，
+                        # 记进 `placed`：落库的 note 列要能看出「这一根重挂过」，
                         # 否则事后翻库只看到「什么都没做」。
-                        placed.append("chase_reprice")
+                        #
+                        # ★★ T266：chan_pb 走的是**同一条**实现，但归因不能混 ——
+                        #   事后翻 note 必须能分出「三引线抬价」和「通道重算」
+                        #   （两者的时钟一个是 5m 根数、一个是 15m 收盘）。
+                        placed.append("chan_reprice" if _T.is_chan_pb(th)
+                                      else "chase_reprice")
                 except Exception as e:                # noqa: BLE001
                     # ★ 抬价失败不许冒到外面把整轮推进搞崩：那会连带吞掉
                     #   本轮的成交落账/出场判决（外面的 except 只记一条 ERROR）。
@@ -9694,6 +9971,13 @@ class DecisionEngine:
                     #   推断当成了事实，正是死循环的燃料。
                     fill_bar_ts=_p_fill_ts,
                     armed_ref_close=_p_ref,
+                    # ★★ T266：「15m回调通道多」的三条运行时状态**必须落库**，
+                    #   而且必须写**本轮算出来的**（newp），不能从 th 上读 ——
+                    #   th 是上一轮重建出来的对象，从它读等于每轮写回旧值：
+                    #   破位止损永远挂不上、确认根数永远是 0，且不报错。
+                    chan_stop_price=newp.get("chan_stop_price"),
+                    chan_break_ts=newp.get("chan_break_ts"),
+                    chan_confirm_ts=newp.get("chan_confirm_ts"),
                     bar_ts=ts, ambiguous=bool(res.ambiguous),
                     # ★★ T223（2026-12-12）：优先写原因。
                     #   `place_failed` 只是「失败了」三个字，路由层明明给了
@@ -10749,6 +11033,79 @@ class DecisionEngine:
             else:
                 out.append(_Bar(b[0], b[1], b[2], b[3], b[4]))
         return out
+
+    @staticmethod
+    def _pending_chan_band_fn(b15):
+        """给「15m回调通道多」的**通道重算**提供取值回调（T266）。
+
+        返回 `fn(bar_ts) -> (band_lo, band60, band_hi) | None`：
+        bar_ts 是某根 15m 的**开盘时刻**，返回那根**收盘之后**的三条值。
+
+        口径（与 `multipin_plan.entry_line_at` / `MpinSeries.build` 同源）：
+
+            e144 = ema(close@15m, 144)      e169 = ema(close@15m, 169)
+            band_lo  = min(e144, e169)      band_hi = max(e144, e169)
+            band60   = band_lo + 0.60 * (band_hi - band_lo)
+
+        ★ 为什么用 `multipin.ema` 而不是在这里另写一遍：那是全仓唯一的 EMA
+          实现（α=2/(N+1)，种子=序列第一根，与 kbar/lines.py 逐位一致）。
+          第二份实现迟早会差几十点，而「谁在谁上方」就会判反 —— 不报错。
+        ★ 为什么 LOOKBACK 是 60%：这是 A/B 选出来的定稿值（band60 +0.3918%
+          > ema144 +0.2780% > band40 +0.1716%），见
+          reports/chan_pb_long_params_2026-12-14.md §1.2。改它 = 换一条策略。
+
+        ★ 惰性：回调第一次被调用时才现算 ema，并把「ts -> 三值」做成表。
+          这条策略之外的形态一次都不会触发它（状态机只在 chan_pb 的
+          ARMED / 成交判定里调）。
+
+        ★ 已知近似（写在这里，别让它变成沉默的假设）：
+          ema 的种子是**这段缓冲的第一根**，而生产缓冲是 deque(maxlen=400)。
+          缓冲一滚，同一个 ts 算出来的 ema 会差一丁点（ema169 在 400 根后
+          衰减到 1e-3 量级以下）。它只影响「重算价差几分钱」，不影响通道
+          方向；要消掉它得把长历史 ema 落库，那是另一件事（见交接 T266）。
+        """
+        bars = list(b15 or ())
+        if len(bars) < 2:
+            return None
+        table = {}
+
+        def _build():
+            from .multipin import ema
+            closes = [float(b.c) for b in bars]
+            e144 = ema(closes, 144)
+            e169 = ema(closes, 169)
+            for _k, _b in enumerate(bars):
+                _hi = max(e144[_k], e169[_k])
+                _lo = min(e144[_k], e169[_k])
+                # ★★ 2026-12-15：这里原来写的是 `b`（本函数里不存在，
+                #   只有上面那个推导式的循环变量叫 b）→ NameError → 被下面
+                #   的 except 吞成 warning → 回调恒返回 None →「每根 15m
+                #   撤单重挂 / 买点失效作废 / 按新通道成交」三条规则静默
+                #   关闭，成交价退回计划价。变量名必须与 enumerate 的目标
+                #   (_k, _b) 一致。
+                table[int(_b.ts)] = (_lo, _lo + 0.60 * (_hi - _lo), _hi)
+            return table
+
+        def _fn(bar_ts):
+            if not table:
+                try:
+                    _build()
+                except Exception as e:            # noqa: BLE001
+                    # ★★ 2026-12-15：这里原来是 warning。它吞掉过一个真实
+                    #   NameError（table[int(b.ts)] 的 b 在本函数里不存在），
+                    #   后果是**三条规则静默关闭**：每根 15m 收盘撤单重挂、
+                    #   买点失效作废、按新通道成交 —— 成交价退回计划价。
+                    #   而日志里只有一行「本轮不重算」，读起来像一次偶发
+                    #   抖动。通道重算失败 = 这条策略退回「挂在过期价上」，
+                    #   属于执行语义失效，必须在 ERROR 可见，不许降级。
+                    logger.error(
+                        "[挂单] 通道重算失败：15m回调通道多的「撤单重挂 / "
+                        "买点失效作废 / 按新通道成交」三条规则本轮全部失效，"
+                        "成交价将退回计划价：%s", e)
+                    return None
+            return table.get(int(bar_ts or 0))
+
+        return _fn
 
     async def _apply_pending_action(self, act, thesis_obj, bar_ts: int) -> bool:
         """把一条动作真正落地。返回 True = 已执行（或已按 dry-run 记账）。
@@ -12570,6 +12927,7 @@ class DecisionEngine:
             return None
         return o if _order_still_working(o) else None
 
+
     async def _pending_chase_reprice(self, tid: str, thesis_obj,
                                      want_price: float, bar_ts: int,
                                      cache=None) -> bool:
@@ -12623,12 +12981,10 @@ class DecisionEngine:
         want = float(want_price or 0.0)
         if not (want > 0):
             return False
-        # ★ 抬价没启用 → 一个请求都不发（老行 / 其它形态行为逐字不变）。
-        #   判据与 `_chase_price()` 的前置条件同源：**它不抬价的情况，
-        #   这里也不许动单子**，否则这条新路会顺手替别的形态重挂。
-        if not (float(getattr(thesis_obj, "chase_step_pts", 0.0) or 0.0) > 0
-                and float(getattr(thesis_obj, "chase_base_price",
-                                 0.0) or 0.0) > 0):
+        # ★ 没配「重算挂单价」的形态 → 一个请求都不发（老行行为逐字不变）。
+        #   判据收在 `_reprice_enabled()` 一处：两处各写一份时，一处放宽另一处
+        #   没放宽 = 「撤了旧的不挂新的」或「挂了新的没撤旧的」。
+        if not _reprice_enabled(thesis_obj):
             return False
 
         # ★ 幂等前置闸：同一根 K 上已经登记过 cancel 动作 = 这条已经处理过
@@ -12677,6 +13033,11 @@ class DecisionEngine:
             return False
 
         # ② 先撤旧单（复用既有 cancel 路径 + 既有幂等键）
+        #
+        #   ★ reason 沿用 "thesis_chase"（两条重算路径共用）：`_cancel_says_filled`
+        #     用它区分「这是重挂，不是终态撤单」—— 换一个新字符串就必须同步改
+        #     那里，否则「撤单被拒但已成交」会被当成普通撤单失败重试（同一笔
+        #     风险挂两次）。字符串是**契约**，不是文案。
         _cancel = _T.Action(kind="cancel", thesis_id=tid,
                             reason="thesis_chase", state_after=_T.ARMED)
         if not await self._apply_pending_action(_cancel, thesis_obj, int(bar_ts)):
@@ -12732,16 +13093,21 @@ class DecisionEngine:
                 pass
             return False
 
+        # ★★ T266：这条日志/风险事件现在服务**两条**重算路径（三引线抬价、
+        #   chan_pb 每根 15m 收盘按通道重算），所以文案按 kind 区分 —— 否则
+        #   事后翻日志会以为通道重算也是「抬价」，两种归因混在一起。
+        _why_rp = ("通道重算（15m回调通道多）" if _T.is_chan_pb(thesis_obj)
+                   else "抬价")
         logger.warning(
-            "[挂单] %s 抬价：挂单价 %.2f → %.2f（止损 %.2f / 止盈 %.2f 不动）",
-            tid, actual, want_q,
+            "[挂单] %s %s：挂单价 %.2f → %.2f（止损 %.2f / 止盈 %.2f 不动）",
+            tid, _why_rp, actual, want_q,
             float(getattr(thesis_obj, "stop_price", 0.0) or 0.0),
             float(getattr(thesis_obj, "target_price", 0.0) or 0.0))
         try:
             self.db.log_risk(
                 "pending_chase_repriced",
                 "%s: 挂单价 %.2f → %.2f（%s）"
-                % (tid, actual, want_q, "抬价"))
+                % (tid, actual, want_q, _why_rp))
         except Exception:                            # noqa: BLE001
             pass
         return True
@@ -13355,12 +13721,18 @@ class DecisionEngine:
         """止损距离上限 = 爆仓距离 / 安全倍数。
 
         纯公式，由 4 个仓位参数推出来，不依赖任何策略：
-            杠杆 22x、维持保证金率 0.5%、安全倍数 2.5
-            -> 爆仓距离 (1/22 - 0.005) x 100 = 4.045%
-            -> 上限 4.045 / 2.5 = 1.618%
+            爆仓距离 = (1/杠杆 - 维持保证金率) x 100
+            上限     = 爆仓距离 / 安全倍数
 
-        它和配置页显示的那个 1.618% 必须是同一个来源（sizing.derive()），
+        它和配置页显示的那个数必须是同一个来源（sizing.derive()），
         否则页面写一个数、闸门用另一个数，用户会以为闸门坏了。
+
+        ★ 2026-12-14：本函数在**空配置**上返回 0.2% 一带（(1/L - 0.5%) / 2.5）。
+          这里曾经写着「它比最小止损 0.8% 还窄，是口径矛盾」—— 那个矛盾的
+          另一侧已被删除（用户裁决「最小止损从全系统删除」），现在只剩单侧
+          上界：止损不许宽于本值，没有下界。
+          当前它只喂 `PendingParams.max_stop_pct`，而那个字段**只被
+          legacy 定价分支消费**（structural 分支由结构位定 R）。
         """
         try:
             from .sizing import SizingConfig, derive
@@ -16237,7 +16609,32 @@ class DecisionEngine:
         # ★ ERM-B（2026-11-27 上线）：预期现实管理 · 三次警惕。
         #   参数来自回测：MFE 激活 1.0R、站回窗口 N=1（0.8R 已证伪）。
         #   放在止损/止盈/超时之后：那三个是硬规则，优先级更高。
-        if await self._erm_protect_should_exit(p, bars_by_iv, price):
+        #
+        # ★★ 2026-12-15 用户裁决（方案 A）：**系统仓**的 ERM 保护位也按 kind 豁免。
+        #
+        #   用户口径：「新策略止盈时只能用它自己的专属出场」。
+        #
+        #   这一处是这条裁决的**最后一处缺口**：接管仓路径（engine.py:7810）上一轮
+        #   已经补上同构的守卫，而系统仓路径一直是裸的 —— 于是 chan_pb / MPIN 这类
+        #   由 thesis 管、却仍会经由 `_manage` 被管的仓，依旧被公共保护位替它们
+        #   自己的专属出场做了决定（不报错、不告警，只是右尾被砍掉）。
+        #
+        #   ★ 复用同一个 `_tp_exempt`（本函数 16580 行已
+        #     `from .policy import is_public_tp_exempt as _tp_exempt`，同一作用域直接可用），
+        #     **不新开第二个判定函数** —— 两份判定必然漂移，本仓库已经因为
+        #     「同一件事两个来源」出过事故（policy.py 开头第 3 条）。
+        #     至此 surge_tp / trail_tp / ERM 保护位**全部**走
+        #     `policy.is_public_tp_exempt` 同一个入口。
+        #
+        #   ★ 短路顺序是刻意的：**先查 kind**（便宜、纯内存），再跑 ERM 计算
+        #     （要读 best、算 R 长度、命中时还要打日志）—— 与上面振幅止盈那处同形。
+        #     查不到 kind（真·人工单 / 未归因）→ 不豁免 → 行为与裁决前**完全一致**。
+        #
+        #   ⚠ 这里是**系统仓**，持仓是 dict `p`，所以用 `p.get("kind")`；
+        #     接管仓那条路径传的是槽 `pos`，才用 `_slot_kind(pos)` —— 两种形状，
+        #     不要互相套用（套错了就是静默的「豁免永远不生效」）。
+        if (not _tp_exempt(p.get("kind"))
+                and await self._erm_protect_should_exit(p, bars_by_iv, price)):
             return await self._close(
                 p.get("_erm_reason") or expectation.PROTECT_REASON,
                 price, price, bars_by_iv)

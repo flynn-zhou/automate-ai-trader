@@ -476,6 +476,22 @@ def _run_check_on_copy(mutate):
 
     为什么用复制：体检工具要对着真库才有意义（表大小、指纹、分布都要真），
     而被测的是「它能不能发现异常」，所以异常得造在副本上。
+
+    ★★ 子进程必须**显式**跑在 UTF-8 上（`PYTHONIOENCODING`），否则这些测试
+    在中文 Windows 上会全体变红，而红的原因跟体检结论毫无关系：
+
+        · 子进程的 stdout 是**管道**，Python 对管道用
+          `locale.getpreferredencoding()` —— 中文 Windows 是 cp936(GBK)，
+          于是它把中文按 GBK 写进管道；
+        · 这里按 utf-8 解码 → 每个汉字变成 `\ufffd`，
+          「表 5 与表 1 等长」「口径」「指纹」「无」「裸」全都匹配不上；
+        · 更糟的是 `tools/check_kbar_pipeline.py` 会 `print("  ⚠ ...")`，
+          `⚠`(U+26A0) 在 GBK 里**无法编码** → 子进程抛 UnicodeEncodeError
+          直接中止（退出码 1），后面的检查项一个都没跑。
+          于是「正常库必须绿(rc==0)」那条被一个**解码事故**判成红。
+
+    所以这里把编码当成被测工具的**输入约定**固定下来（工具自身输出就是 UTF-8），
+    断言的语义一个字没改：正常库必须 rc==0、造坏必须 rc!=0 且说出是哪个问题。
     """
     import os
     import shutil
@@ -496,9 +512,11 @@ def _run_check_on_copy(mutate):
         con.commit()
     finally:
         con.close()
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
     try:
         p = subprocess.run([sys.executable, "tools/check_kbar_pipeline.py",
-                            "--kbar-db", tmp], cwd=root,
+                            "--kbar-db", tmp], cwd=root, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         out = p.stdout.decode("utf-8", "replace")
     finally:

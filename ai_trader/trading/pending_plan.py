@@ -128,6 +128,23 @@ KIND_EMA_REJECT = "下跌中继EMA多次拒绝上引线突破限价单"
 #:   （证据见 reports/mpin_2026-12-13.md §11）。
 KIND_MPIN = "多针吞没通道回踩限价单"
 
+#: ★★ 2026-12-14 新增：**15m回调通道多** —— MPIN 的**只做多**生产形态。
+#:
+#:   研究 2026-12-14 收敛出一组参数（107 笔 / 净 +0.4285% / t=1.68；
+#:   拆方向：做多 +0.851% vs 做空 −0.002%），固化成这条策略，kind 由用户指定为
+#:   「15m回调通道多」。参数的唯一载体是 `chan_pb_long.production_params()`，
+#:   报告是 `reports/chan_pb_long_params_2026-12-14.md`。
+#:
+#:   ★ 与 MPIN 同理**不进 `KINDS` / `ENABLED_KINDS`**：它没有 PATTERN_SPEC、
+#:     没有「基准/镜像」两套名字，入场（通道 band60 限价）、止损（通道下沿外）、
+#:     出场（有效跌破 + 破位最低价止损 + 48h 熔断）全是独立一套。
+#:     塞进 `ENABLED_KINDS` 就是 T261 那个 KeyError（整条计划源停产）的形状。
+#:     它的启用状态见 `CHAN_PB_ENABLED` + `STANDALONE_KINDS`。
+#:
+#:   值的字符串必须与 `chan_pb_long.KIND` 一致；
+#:   `tests/test_chan_pb_long_1214.py` 有一条断言钉住这个相等关系。
+KIND_CHAN_PB = "15m回调通道多"
+
 KINDS = (KIND_WICKS, KIND_INVERSE_V, KIND_EMA_REJECT)
 
 #: 每条形态的方向与订单类型（用户 2026-11-17 定，别自己改）。
@@ -1320,6 +1337,55 @@ ENABLED_KINDS = (KIND_WICKS, KIND_INVERSE_V, KIND_EMA_REJECT)
 #:   再按可执行口径重新回测通过 t>2，然后才允许置 True。
 MPIN_ENABLED = False
 
+#: ★★ 2026-12-14：「15m回调通道多」的生产开关（用户口径「新增开关 CHAN_PB_ENABLED = True」）。
+#:
+#:   ⚠ 与 `MPIN_ENABLED` 一样，**开关本身不是接线**：它只回答「这条策略允许启用吗」，
+#:     真正产单的分支在 `plan_source.PlanSource._chan_pb_plans()`（2026-12-14 已接通，
+#:     受本开关 + `standalone_enabled()` 双闸）。置 True 会**真的产出限价计划**。
+#:     ⚠ 但「产单 + 止损」只是执行语义的一半：出场侧（5m 三根确认 / low_stop / 48h）
+#:     由 thesis 的 T266 分支负责，接通与否以 thesis.py 的 `is_chan_pb` 分支为准。
+#:     这不影响本文件里那些「按 kind 生效」的规则 —— 它们只在真有持仓时才被查。
+#:
+#:   解除条件（接通之前必须逐条落地，见 `reports/chan_pb_long_params_2026-12-14.md` §接线缺口）：
+#:     ① thesis 侧要能表达「有效跌破用 5m 确认 3 根」；
+#:     ② 破位后「挂破位当根最低价止损」的括号单要能执行（`chan_exit_mode="low_stop"`）；
+#:     ③ 48 小时时间上限（horizon=192 根 15m）要能到期市价平；
+#:     ④ 挂单每根收盘按新通道重定价（撤单重挂）。
+CHAN_PB_ENABLED = True
+
+#: ★★ 2026-12-14：**独立通道形态**的启用白名单（不进 `detect_all`）。
+#:
+#:   `ENABLED_KINDS` 是「`detect_all` 按 `PATTERN_SPEC` 跑的那几条」的启用集合。
+#:   而 MPIN / 15m回调通道多 没有 `PATTERN_SPEC`、没有基准/镜像两套名字，
+#:   入场止损出场都是独立一套，所以「启用」这件事必须有**另一个载体**
+#:   —— 把 kind 塞进 `ENABLED_KINDS` 会让 `detect_all` 第一行
+#:   `PATTERN_SPEC[kind]` KeyError（见上面 T261 那段实测量级：整条计划源停产）。
+#:
+#:   两道闸必须**一起查**：本元组（它属于独立通道）+ `standalone_enabled()`（开关）。
+#:   只查开关 = 没登记的 kind 也能启用；只查白名单 = 已下线的形态还在名单上。
+STANDALONE_KINDS: tuple = (KIND_MPIN, KIND_CHAN_PB)
+
+
+def standalone_enabled(kind: Any) -> bool:
+    """该**独立通道**形态当前是否真的启用（白名单 + 开关，双闸）。
+
+    Args:
+        kind: 形态名。不在 `STANDALONE_KINDS` 里的一律 False。
+
+    Returns:
+        bool。★ 未登记的 kind 返回 False，**不抛异常** —— 这个函数会被
+        观测面按任意 kind 轮询，抛异常会把统计整轮打掉（本项目有先例）。
+    """
+    k = str(kind or "")
+    if k not in STANDALONE_KINDS:
+        return False
+    if k == KIND_MPIN:
+        return bool(MPIN_ENABLED)
+    if k == KIND_CHAN_PB:
+        return bool(CHAN_PB_ENABLED)
+    return False
+
+
 #: ★★ 2026-12-03（第二次裁决）用户要求**三条形态全部上生产**，原话：
 #:
 #:   「不管是不是正期望，先跑着，别忘了我们的系统还没有成交过（近一周），
@@ -1386,6 +1452,24 @@ POSITION_MULT: Dict[str, float] = {
     #: 首段的真实滑点数据出来之前，用 0.2 倍仓位换样本，不用全额试探。
     #: 这不是「不看好所以关掉」：ENABLED 状态没变，只是下单量乘以 0.2。
     KIND_MPIN: 0.2,
+    #: ★★ 2026-12-15 **用户裁决：取消「15m回调通道多」的 0.2 倍首段仓位**
+    #:
+    #:   用户原话：「我要真实上线，该多少仓位就多少仓位！」
+    #:
+    #:   → 所以本表**故意不登记 `KIND_CHAN_PB`**。这个「没有条目」就是裁决本身：
+    #:     `position_mult_for()` 的口径是「无条目 = 1.0（全额）」
+    #:     （本函数末尾 `POSITION_MULT.get(base, 1.0)`），
+    #:     **不要**为了「看得见」在这里补一行 `KIND_CHAN_PB: 1.0` ——
+    #:     那会凭空造出一个可以被「顺手改小」的旋钮，而「无条目 = 全额」
+    #:     只允许一种改法（改规则），改不动单独一条策略。
+    #:
+    #:   留痕（**旧裁决，已被上面的裁决覆盖**，不许当成待办复活）：
+    #:     2026-12-14 用户口径「研究期建议 0.2，与 MPIN 一致」；
+    #:     当时依据：研究 t=1.68、去最大三笔 t=0.65，正收益集中在少数右尾，
+    #:     没有余量承受首段的真实滑点 —— 先用 0.2 倍攒执行样本、跑通再加。
+    #:
+    #:   ⚠ 与 MPIN **无关**：上面的 `KIND_MPIN: 0.2` 是另一条策略、另一次裁决
+    #:     （2026-12-14「先小额跑，跑通再加」），**仍然有效，不许跟着一起删**。
 }
 
 
@@ -3962,6 +4046,29 @@ def to_thesis(plan: Plan, thesis_id: str = "",
     #   基准价取 plan.order_price 本身（= 真正挂出去的那一价），不另存一份；
     #   不启用（step<=0）时写 0 = 哨兵值，thesis._chase_price 会直接原样返回。
     _chase_step = float(getattr(plan, "chase_step_pts", 0.0) or 0.0)
+    # ★★ 2026-12-15（接线）：**通道线单独一个字段**，不复用 invalid_close_price。
+    #
+    #   plan_source 把通道下沿写进 evidence['invalid_price']，它刻意**不写**
+    #   invalid_close_price（那个键在 thesis 里执行的是「单根 15m 收盘越界即平」，
+    #   而本策略要的是「15m 收盘越界 + 3 根 5m 仍在外」）。两边各自都对，
+    #   接口却从来没接上：thesis 只读 invalid_close_price → _chan_level 恒 0 →
+    #   chan_effective_break / chan_break_low_stop 两条出场**永不成立**
+    #   （实测 29 条候选 0 次触发），而失败的表现是「什么都没发生」。
+    #
+    #   ★ 守卫：chan_pb 的计划**必须**有通道线。0 不是「不启用」，是「相位没接上」
+    #     —— 静默放过就等于再犯一次同样的错，所以这里直接 raise。别的 kind
+    #     传 0 是正常的（它们根本没有通道线），不拦。
+    _ev = getattr(plan, "evidence", None) or {}
+    _chan_level = float(_ev.get("invalid_price", 0.0) or 0.0)
+    if _chan_level < 0:
+        raise ValueError(
+            "计划 evidence['invalid_price'] 不能为负：%.4f" % _chan_level)
+    if str(plan.kind or "") == T.CHAN_PB_KIND and _chan_level <= 0:
+        raise ValueError(
+            "%s 的计划有通道线，但没传到 thesis：evidence['invalid_price']"
+            " = %.4f（应 > 0）。放过它会让「3 根 5m 确认有效跌破」和"
+            "「low_stop 破位止损」两条出场永不成立，且不报错。"
+            % (plan.kind, _chan_level))
     th = T.Thesis(thesis_id=tid, kind=plan.kind, direction=plan.direction,
                   order_price=plan.order_price, stop_price=plan.stop_price,
                   target_price=plan.target_price,
@@ -3976,8 +4083,9 @@ def to_thesis(plan: Plan, thesis_id: str = "",
                   #   算出来的数**（通道线在哪、等几根），跟着证据走才不会和
                   #   证据里的其他价位分叉。
                   invalid_close_price=float(
-                      (getattr(plan, "evidence", None) or {}).get(
-                          "invalid_close_price", 0.0) or 0.0),
+                      _ev.get("invalid_close_price", 0.0) or 0.0),
+                  # ★★ 通道线（chan_pb 的「3 根 5m 确认」用它，见 Thesis 注释）。
+                  chan_level=_chan_level,
                   postfill_stall_bars=int(
                       (getattr(plan, "evidence", None) or {}).get(
                           "postfill_stall_bars", 0) or 0),

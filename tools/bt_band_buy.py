@@ -41,6 +41,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from bt_wick_break import Level, build, find_wicks, load  # noqa: E402
+# ★★ 2026-12-15：成交判定只有一份实现（`thesis.fill_allowed()`）。
+#   本文件原来自己写了一套，而且是从**确认根自己**（`range(ci, ...)`）开始扫的
+#   —— 那等于把「确认根收盘之后才知道的挂单价」拿去成交「确认根自己的
+#   h/l」，也就是那一根收盘之前的价格。生产侧（`thesis.run()`）一直是
+#   严格晚于挂单锚点，所以这 29 条「成交根 == 确认根」的信号在生产里永远
+#   进不来（回测 29 笔可成交、生产 19 笔）。
+from ai_trader.trading.thesis import (  # noqa: E402
+    ORDER_LIMIT, fill_allowed, fill_anchor_ok, side_of_direction,
+)
 
 LOCAL = dt.timedelta(hours=8)
 
@@ -128,7 +137,7 @@ def prev_pullback_extreme(events: Sequence[Tuple[int, int, float]],
 
 
 def resolve_stop(entry: float, side: str, prev_ext: Optional[float],
-                 atr_max: float, min_stop_pct: float = 0.21,
+                 atr_max: float,
                  require_structure: bool = True) -> Tuple[float, bool, str]:
     """按用户口径定止损，返回 (stop, ok, why)。
 
@@ -136,8 +145,9 @@ def resolve_stop(entry: float, side: str, prev_ext: Optional[float],
       1) 止损位 = 上一次回踩通道的极值（做多取最低价，做空取最高价）
       2) **结构闸**：若买点已经越过该极值 -> 结构已破，这笔不接（why=structure_broken）
          —— 这是 147 笔「成交当根就出场」的根因
-      3) **最小止损距离 0.21%**：结构离买点太近时把止损推到 0.21% 之外，
-         否则一根 K 线的正常影线就扫掉了（用户：否则稍微波动下就完蛋）
+    ★★ 2026-12-14 用户裁决：原来还有第 3 条「最小止损距离 0.21%」—— 它把
+       结构止损顶平、让杠杆退化成常数，已从全系统删除（概念删除，不是改 0）。
+       现在止损距离 = |买点 − 结构极值|，没有下限兜底。
     """
     d = 1 if side == "up" else -1
     if prev_ext is not None and require_structure:
@@ -146,9 +156,6 @@ def resolve_stop(entry: float, side: str, prev_ext: Optional[float],
         if side == "down" and entry >= prev_ext:
             return (entry, False, "structure_broken")
     dist = abs(entry - prev_ext) if prev_ext is not None else abs(atr_max)
-    floor = entry * min_stop_pct / 100.0
-    if dist < floor:
-        dist = floor
     if dist <= 0:
         return (entry, False, "no_stop")
     return (entry - d * dist, True, "ok")
@@ -157,7 +164,7 @@ def resolve_stop(entry: float, side: str, prev_ext: Optional[float],
 def detect(lv: Level, side: str = "up", wick_pct: float = 0.60, wick_pts: float = 40.0,
            confirm_bars: int = 48, ttl: int = 48, weak_gap_max: float = 1.0,
            entry_at: str = "hi", require_close_in_band: bool = True,
-           min_stop_pct: float = 0.21, require_structure: bool = True,
+           require_structure: bool = True,
            drop: Optional[Dict[str, int]] = None) -> List[Sig]:
     """S1-S4。注意：成交价来自「回落到通道内」，不是引线高点。"""
     out: List[Sig] = []
@@ -193,6 +200,11 @@ def detect(lv: Level, side: str = "up", wick_pct: float = 0.60, wick_pts: float 
             i += 1
             continue
         # S3 确认后等价格回落到通道内
+        # ★★ 2026-12-15：判据换成 `thesis.fill_allowed()`（成交判定的唯一实现）。
+        #   挂单锚点 = **确认根**（`ci`）的开盘时刻：S2 在它收盘后才成立，
+        #   所以它自己的 h/l 属于过去，不许拿来判成交。起点仍从 `ci` 开始 ——
+        #   让判据自己挡掉那一根（而不是靠「起点记得 +1」这种约定）。
+        armed_ts = int(bars[ci].ts)
         fill_i = fill_px = None
         for j in range(ci, min(ci + ttl, n)):
             if lv.e144[j] is None or lv.e169[j] is None:
@@ -200,17 +212,34 @@ def detect(lv: Level, side: str = "up", wick_pct: float = 0.60, wick_pts: float 
             lo_b = min(lv.e144[j], lv.e169[j])
             hi_b = max(lv.e144[j], lv.e169[j])
             px = (lo_b + hi_b) / 2.0 if entry_at == "mid" else hi_b
+            if side != "up":
+                px = (lo_b + hi_b) / 2.0 if entry_at == "mid" else lo_b
+            got = fill_allowed(
+                side_of_direction(side), ORDER_LIMIT, float(px),
+                armed_ts, int(bars[j].ts),
+                float(bars[j].o), float(bars[j].h), float(bars[j].l))
+            if got is None:
+                continue
             # ★ 入场确认（用户 2026-12-13）：成交那根的收盘必须仍在通道内，
             #   否则这笔不认（那种成交等于在「通道已破」的位置买入，实测必亏）。
-            if side == "up":
-                if bars[j].l <= px and (not require_close_in_band or bars[j].c >= lo_b):
-                    fill_i, fill_px = j, min(bars[j].o, px)
-                    break
-            else:
-                px = (lo_b + hi_b) / 2.0 if entry_at == "mid" else lo_b
-                if bars[j].h >= px and (not require_close_in_band or bars[j].c <= hi_b):
-                    fill_i, fill_px = j, max(bars[j].o, px)
-                    break
+            #   ★ 这条是**本策略自己的形态闸**，不是成交口径，所以留在本地、
+            #     不进 fill_allowed（否则别的策略会被它连坐）。
+            if require_close_in_band:
+                if side == "up" and bars[j].c < lo_b:
+                    continue
+                if side != "up" and bars[j].c > hi_b:
+                    continue
+            fill_i, fill_px = j, got
+            break
+        # ★★ 硬闸（不是 warning）：成交根必须**严格晚于**确认根。
+        if fill_i is not None and not fill_anchor_ok(armed_ts,
+                                                    int(bars[fill_i].ts)):
+            raise ValueError(
+                "成交根必须严格晚于确认根，否则就是把收盘后才知道的挂单价，"
+                "去成交收盘前的价格：fill_i=%d ts=%s <= confirm_i=%d ts=%s"
+                "（side=%s entry_at=%s）"
+                % (fill_i, _ts(int(bars[fill_i].ts)), int(ci), _ts(armed_ts),
+                   side, entry_at))
         if fill_i is None:
             if drop is not None:
                 drop["no_pullback"] = drop.get("no_pullback", 0) + 1
@@ -222,7 +251,7 @@ def detect(lv: Level, side: str = "up", wick_pct: float = 0.60, wick_pts: float 
             continue
         prev_ext = prev_pullback_extreme(events, fill_i)
         stop, ok, why = resolve_stop(fill_px, side, prev_ext, atr_max,
-                                     min_stop_pct, require_structure)
+                                     require_structure)
         if not ok:
             if drop is not None:
                 drop[why] = drop.get(why, 0) + 1

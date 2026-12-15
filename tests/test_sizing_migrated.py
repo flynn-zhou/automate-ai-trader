@@ -21,40 +21,57 @@ from ai_trader.trading.sizing import (
     session_label,
 )
 
-CFG = SizingConfig()   # 默认 100U / 5% / 22x
+#: ★ 默认值来自唯一真源 `ai_trader/trading/constants.py`：100U / 20% / 100X
+#: （2026-12-14 用户裁决）。下面的期望值是按这组输入算出来的。
+CFG = SizingConfig()   # 默认 100U / 20% / 100x
+
+#: 逐笔推导的杠杆（引擎 `_pending_size` 用的就是这个，不是配置上限）。
+#: 100X 只是**报单上限**；实际杠杆 = min(上限, 1/(2.5 x 止损% + 0.5%))。
+def _lev_for(stop_pct):
+    from ai_trader.trading.sizing import max_leverage_for_stop
+    return max_leverage_for_stop(stop_pct)
 
 
 # ------------------------------------------------------------------ 四行派生
 def test_derive_defaults_match_documented_values():
     """文档 §3 的四行必须与代码逐位一致，否则配置页显示的就是假数字。"""
     d = derive(CFG)
-    assert d.risk_per_trade == 5.0
-    assert abs(d.liq_distance_pct - 4.045) < 1e-3
-    assert abs(d.max_stop_distance_pct - 1.618) < 1e-3
+    # 100U x 20% = 20U；90x（2026-12-14 用户定稿的硬上限）的爆仓距离
+    # = (1/90 - 0.005) x 100 = 0.6111%，止损上限 = 0.6111 / 2.5 = 0.2444%；
+    # 生命数 = floor(100/20) = 5。
+    assert d.risk_per_trade == 20.0
+    assert abs(d.liq_distance_pct - 0.6111) < 1e-3
+    assert abs(d.max_stop_distance_pct - 0.2444) < 1e-3
     # ★★ 2026-12-03（SIZE-CAP）：40.0 → 90.0。完整推导见
     #   `test_sizing_display.py::test_derive_numbers_match_documented_formula`：
     #   40% 上限与「最小手数兜底」在 22x 下数学互斥（兜底手数就要占本金
     #   63.8%，且该比值与本金大小无关），所以这一项的语义是「不额外截断」，
     #   真正管住能不能开的是可用保证金闸。要「别开太大」请动 risk_pct。
     assert d.margin_cap_amount == 90.0
-    assert d.lives == 20
+    assert d.lives == 5
 
 
 def test_risk_is_floored_not_rounded():
-    """『向下取整』：110U x 5% = 5.5 -> 5，不是 6（多给风险就是多亏钱）。"""
-    assert derive(SizingConfig(capital=110.0)).risk_per_trade == 5.0
-    assert derive(SizingConfig(capital=119.9)).risk_per_trade == 5.0
-    assert derive(SizingConfig(capital=120.0)).risk_per_trade == 6.0
+    """『向下取整』：110U x 20% = 22 -> 22，119.9U x 20% = 23.98 -> 23。"""
+    assert derive(SizingConfig(capital=110.0)).risk_per_trade == 22.0
+    assert derive(SizingConfig(capital=119.9)).risk_per_trade == 23.0
+    assert derive(SizingConfig(capital=120.0)).risk_per_trade == 24.0
 
 
 def test_changing_leverage_updates_all_three_rows():
-    """改杠杆必须同时改变爆仓距离与止损上限——这是配置页实时反馈的核心。"""
+    """改杠杆必须同时改变爆仓距离与止损上限——这是配置页实时反馈的核心。
+
+    ★ 2026-12-14：比较对象改成**两个显式杠杆**（22x vs 30x），不再拿默认值
+      当基准 —— 默认值现在是「100X 上限」，而 30 < 100，方向会反过来，
+      那样这条测试断言的就不再是「杠杆升高压缩止损」。
+    """
+    d22 = derive(SizingConfig(leverage=22.0))
     d30 = derive(SizingConfig(leverage=30.0))
     assert abs(d30.liq_distance_pct - 2.8333) < 1e-3
     assert abs(d30.max_stop_distance_pct - 1.1333) < 1e-3
     # 杠杆升高 -> R 不变，但可承受的止损被压缩
-    assert d30.risk_per_trade == 5.0
-    assert d30.max_stop_distance_pct < derive(CFG).max_stop_distance_pct
+    assert d30.risk_per_trade == 20.0
+    assert d30.max_stop_distance_pct < d22.max_stop_distance_pct
 
 
 def test_leverage_above_ceiling_raises():
@@ -88,19 +105,24 @@ def test_as_rows_returns_four_labelled_rows():
     assert len(rows) == 4
     labels = [r["label"] for r in rows]
     assert labels == ["每笔风险 R", "爆仓距离", "止损距离上限", "单笔保证金上限"]
-    assert rows[0]["value"] == "5 U"
-    assert rows[1]["value"] == "4.045%"
+    assert rows[0]["value"] == "20 U"
+    assert rows[1]["value"] == "0.611%"
 
 
 # ------------------------------------------------------------------ 风险定仓
 def test_plan_position_uses_risk_based_sizing():
-    """止损 1.2% -> 名义 = 5/1.2% = 417U，保证金 = 417/22 = 18.9U。"""
-    p = plan_position(CFG, 1.2)
+    """止损 1.2% -> 名义 = 20/1.2% = 1666.7U，保证金 = 1666.7/28.57 = 58.3U。
+
+    ★ 2026-12-14：杠杆必须传**由止损推导的**那一个（引擎就是这么做的），
+      不能拿配置上限 100X 当实际杠杆：100X 下 1.2% 止损的爆仓距离只有 0.5%，
+      管线会（正确地）判「止损超过上限」。上限只是报单上限。
+    """
+    p = plan_position(SizingConfig(leverage=_lev_for(1.2)), 1.2)
     assert p.ok, p.reasons
-    assert abs(p.notional - 416.67) < 0.5
-    assert abs(p.margin - 18.94) < 0.1
-    assert abs(p.liq_buffer - 3.37) < 0.02
-    assert p.margin_pct_of_capital < 20
+    assert abs(p.notional - 1666.67) < 0.5
+    assert abs(p.margin - 58.33) < 0.1
+    assert abs(p.liq_buffer - 2.5) < 1e-6
+    assert p.margin_pct_of_capital < 90
 
 
 def test_stop_beyond_cap_is_refused():
@@ -111,26 +133,46 @@ def test_stop_beyond_cap_is_refused():
 
 
 def test_stop_at_exactly_the_cap_passes():
-    d = derive(CFG)
-    p = plan_position(CFG, d.max_stop_distance_pct)
+    """止损恰好等于上限时必须放行（浮点容差，不许多拒）。
+
+    ★ 用「由止损推导的杠杆」构造：配置上限 100X 自己算出来的上限是 0.2%，
+      而 0.2% 止损在该杠杆下保证金 100U > 上限 90U，会撞保证金闸 ——
+      那是「上限 x 安全倍数」交叉的独立口径问题（见报告），不是这条要测的。
+    """
+    cfg = SizingConfig(leverage=_lev_for(1.2))
+    d = derive(cfg)
+    p = plan_position(cfg, d.max_stop_distance_pct)
     assert p.ok, p.reasons
     assert abs(p.liq_buffer - 2.5) < 1e-6
 
 
 def test_margin_cap_is_enforced():
-    """高风险比例 + 紧止损 -> 保证金会冲破上限 40U。"""
+    """高风险比例 + 紧止损 -> 保证金会冲破上限 90U。
+
+    ★ 2026-12-14：止损改成该杠杆下允许的最宽值（0.2%，= 上限）。
+      风险 50% = 50U、名义 = 50/0.2% = 25000U、保证金 = 25000/100 = 250U
+      —— 250 > 90，保证金闸必须拒。原来写 1.0% 在新上限下会先被
+      「止损超过上限」拦掉，那样这条测试就不测保证金了。
+    """
     big = SizingConfig(capital=100.0, risk_pct=50.0)   # R = 50U
-    p = plan_position(big, 1.0)                        # 名义 5000U -> 保证金 227U
+    p = plan_position(big, derive(big).max_stop_distance_pct)
     assert not p.ok
     assert any("保证金" in r and "上限" in r for r in p.reasons)
 
 
 def test_margin_cap_never_binds_in_practical_stop_range():
-    """文档 §3.1 的断言：止损 0.8-1.6% 时保证金自动落在 14-29%，40% 上限永不触发。"""
+    """文档 §3.1 的断言：日常止损区间里**保证金上限永不触发**。
+
+    ★ 2026-12-14：新增的两个输入变化——风险 5% -> 20%、杠杆上限 22 -> 100——
+      都让「保证金占本金」变大：0.8% 止损、40x（由止损推导）、20U 风险时
+      保证金 62.5U = 62.5%，已经越过了旧的 40% 天花板，所以那条
+      「< 40%」的旧断言随之失效；现行上限是 90%（`DEFAULT_MARGIN_CAP_PCT`），
+      这条测试钉的**关系**不变：上限在日常区间不触发。
+    """
     for stop in (0.8, 1.0, 1.2, 1.5, 1.6):
-        p = plan_position(CFG, stop)
+        p = plan_position(SizingConfig(leverage=_lev_for(stop)), stop)
         assert p.ok, (stop, p.reasons)
-        assert p.margin_pct_of_capital < 40.0
+        assert p.margin_pct_of_capital < 90.0
 
 
 def test_zero_or_negative_stop_raises():

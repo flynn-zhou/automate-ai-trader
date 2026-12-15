@@ -10,8 +10,11 @@
     入场 B  mid     EMA144/169 中间价逐根跟随（被下穿即成交）
 
     止损 V1  ema200_3m          收盘跌破 3m EMA200 就走（用户 2026-12-12 指定口径）
-    止损 V2  ema200_3m_minstop  同上，但止损距离 < 0.40% 的单直接不做（成本闸）
-    止损 V3  ema200_15m         同一套「收盘破线」，线换成 15m EMA200（更宽）
+    止损 V2  ema200_15m         同一套「收盘破线」，线换成 15m EMA200（更宽）
+
+    ★★ 2026-12-14 用户裁决：原来还有一个 ema200_3m_minstop 变体（止损距离
+       < 0.40% 的单直接不做）。那是「最小止损」这个概念的又一处分身，已随
+       全系统的删除一起消失 —— 现在只剩两种止损口径，没有最小距离闸。
 
     止盈 T1  pin  最近一根针的极值
     止盈 T2  none 不设固定止盈，只跟移动止损（让赢家跑）
@@ -51,6 +54,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ai_trader.trading.multipin import (  # noqa: E402
     Bar, Context, Params, Signal, detect,
+)
+# ★★ 2026-12-15：成交判定**不再有第二份实现**。
+#   以前这里自己写了一套（`bars[j].l <= px` + `min(bars[j].o, px)`），
+#   和 `thesis.run()` 里那套是两份可以各自漂开的判据 —— 而它确实漂了：
+#   自己这份只判「价格走到没」，**没有挂单锚点闸**（挂单发生在确认根收盘
+#   之后，那根及更早的 h/l 属于过去）。所以成交判定的口径只有
+#   `thesis.fill_allowed()` 一份：锚点闸 + 方向触发 + 成交价全在里面。
+from ai_trader.trading.thesis import (  # noqa: E402
+    ORDER_LIMIT, fill_allowed, fill_anchor_ok, side_of_direction,
 )
 
 DB = os.path.join("data", "mp_klines.db")
@@ -111,20 +123,47 @@ def simulate(bars: Sequence[Bar], ctx: Context, sigs: Sequence[Signal], p: Param
             continue
 
         # ---- 挂单阶段 ----
+        # ★★ 2026-12-15：判据从「这里自己写的那套」换成 `thesis.fill_allowed()`。
+        #
+        #   挂单**锚点** = 确认根的开盘时刻（`confirm_i` 那根）：出单发生在
+        #   它的收盘之后，所以那根及更早的 h/l 属于过去，不许拿来判成交。
+        #   `s.order_from_i` 目前恰好等于 `confirm_i + 1`（见 multipin.detect），
+        #   也就是说这条闸在这份工具上**本来就成立** —— 但那是「检测器恰好
+        #   这么实现」，不是判据；换个检测器（例如 `multipin_plan._fill_scan`
+        #   从 `ci` 自己开始扫）就会当场变成偷未来。所以闸放在判据里，
+        #   不放在「希望调用方起点是对的」里。
+        armed_ts = int(bars[s.confirm_i].ts)
         fill_i = None
         fill_px = None
         for j in range(s.order_from_i, min(s.order_from_i + p.order_ttl_bars, n)):
             px = s.entry_static if entry_mode == "static" else ctx.band_mid[j - 1]
             if px is None:
                 continue
-            if s.side == "up":
-                if bars[j].l <= px:
-                    fill_i, fill_px = j, min(bars[j].o, px)
-                    break
-            else:
-                if bars[j].h >= px:
-                    fill_i, fill_px = j, max(bars[j].o, px)
-                    break
+            # 入场一律是**限价**单（static = 起涨点开盘价，mid = 通道中间价），
+            # 方向由 Signal.side（= thesis 的 UP/DOWN 字面值）折成 buy/sell。
+            got = fill_allowed(
+                side_of_direction(s.side), ORDER_LIMIT, float(px),
+                armed_ts, int(bars[j].ts),
+                float(bars[j].o), float(bars[j].h), float(bars[j].l))
+            if got is None:
+                continue
+            fill_i, fill_px = j, got
+            break
+        # ★★ 硬闸（不是 warning）：成交根必须**严格晚于**确认根。
+        #
+        #   偷未来在这个工具里的形状就是「用收盘之后才知道的挂单价，去成交
+        #   收盘之前的价格」。这类错不会崩、不会报警，只会让回测多出几笔
+        #   生产里永远进不来的单（实测：15m回调通道多 29 条候选里 10 条
+        #   是这种，其中一笔 +1525U 是唯一的大赢家）。所以这里直接 raise ——
+        #   宁可跑不完，也不要跑出一个偏乐观的曲线。
+        if fill_i is not None and not fill_anchor_ok(armed_ts,
+                                                    int(bars[fill_i].ts)):
+            raise ValueError(
+                "成交根必须严格晚于确认根，否则就是把收盘后才知道的挂单价，"
+                "去成交收盘前的价格：fill_i=%d ts=%s <= confirm_i=%d ts=%s"
+                "（side=%s entry_mode=%s px=%.4f）"
+                % (fill_i, _ts(int(bars[fill_i].ts)), int(s.confirm_i),
+                   _ts(armed_ts), s.side, entry_mode, float(fill_px or 0.0)))
         if fill_i is None:
             if skip_reasons is not None:
                 skip_reasons["no_fill"] = skip_reasons.get("no_fill", 0) + 1
@@ -139,17 +178,17 @@ def simulate(bars: Sequence[Bar], ctx: Context, sigs: Sequence[Signal], p: Param
             free_from = fill_i + 1
             continue
         risk0 = (fill_px - stop_line) if s.side == "up" else (stop_line - fill_px)
+        # ★ 2026-12-14：删除止损下限时这里丢了这个赋值（贸易记账用，不是定仓参数）。
+        #   口径与 bt_mpin3.py:153 一致：初始风险占成交价的百分比。
+        risk0_pct = risk0 / fill_px * 100.0 if fill_px else 0.0
         if risk0 <= 0:
             if skip_reasons is not None:
                 skip_reasons["stop_wrong_side"] = skip_reasons.get("stop_wrong_side", 0) + 1
             free_from = fill_i + 1
             continue
-        risk0_pct = risk0 / fill_px * 100.0
-        if stop_mode == "ema200_3m_minstop" and risk0_pct < p.min_stop_pct:
-            if skip_reasons is not None:
-                skip_reasons["stop_too_tight"] = skip_reasons.get("stop_too_tight", 0) + 1
-            free_from = fill_i + 1
-            continue
+        # ★★ 2026-12-14 用户裁决：原来的「止损距离 < 下限就跳过」
+        #   （stop_too_tight 那一支）随「最小止损」概念一起删除。
+        #   窄止损现在照常成交 —— 止损只由结构决定，杠杆 = 风险 ÷ 止损距离。
 
         # ---- 止盈价 ----
         if tp_mode == "pin":
@@ -262,11 +301,23 @@ def forward_diag(bars: Sequence[Bar], ctx: Context, sigs: Sequence[Signal]) -> N
         out = []
         for s in rows:
             px = s.entry_static
+            armed_ts = int(bars[s.confirm_i].ts)
             fill = None
             for j in range(s.order_from_i, min(s.order_from_i + 48, len(bars))):
-                if (s.side == "up" and bars[j].l <= px) or (s.side == "down" and bars[j].h >= px):
-                    fill = j
-                    break
+                # ★ 同一份判据：成交判定只有 thesis.fill_allowed() 一处
+                #   （这里以前也是自己写的一套价格判据，同样漏了锚点闸）。
+                if fill_allowed(
+                        side_of_direction(s.side), ORDER_LIMIT, float(px),
+                        armed_ts, int(bars[j].ts), float(bars[j].o),
+                        float(bars[j].h), float(bars[j].l)) is None:
+                    continue
+                if not fill_anchor_ok(armed_ts, int(bars[j].ts)):
+                    raise ValueError(
+                        "成交根必须严格晚于确认根，否则就是把收盘后才知道的"
+                        "挂单价，去成交收盘前的价格：fill_i=%d <= confirm_i=%d"
+                        % (j, int(s.confirm_i)))
+                fill = j
+                break
             if fill is not None and fill + h < len(bars):
                 out.append((bars[fill + h].c / px - 1.0) * 100.0 * DIR[s.side])
         return out
@@ -354,7 +405,7 @@ def main(argv=None) -> int:
             pp = p._replace(vol_ratio_max=(v if v is not None else 9.99))
             cache[v] = detect(b3, ctx, pp, {})
         for entry_mode in ("static", "mid"):
-            for stop_mode in ("ema200_3m", "ema200_3m_minstop", "ema200_15m"):
+            for stop_mode in ("ema200_3m", "ema200_15m"):
                 for tp_mode in ("pin", "none", "2r"):
                     row = "%-9s %-7s %-6s" % (entry_mode, stop_mode.replace("ema200_", ""), tp_mode)
                     for v in vols:
@@ -368,7 +419,7 @@ def main(argv=None) -> int:
     print("\n== 主矩阵 ==")
     results = {}
     for entry_mode in ("static", "mid"):
-        for stop_mode in ("ema200_3m", "ema200_3m_minstop", "ema200_15m"):
+        for stop_mode in ("ema200_3m", "ema200_15m"):
             for tp_mode in ("pin", "none", "2r"):
                 skip: Dict[str, int] = {}
                 tr = simulate(b3, ctx, sigs, p, entry_mode, stop_mode, tp_mode, skip)

@@ -54,6 +54,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
+from .constants import (DEFAULT_CAPITAL_U, DEFAULT_MAX_LEVERAGE,
+                        DEFAULT_RISK_PCT)
 from .policy import SAFETY_MULTIPLE
 
 # 用户口径时区：北京时间 UTC+8（固定偏移，无夏令时，故不用 zoneinfo 依赖）
@@ -105,6 +107,10 @@ DEFAULT_SAFETY_MULTIPLE = SAFETY_MULTIPLE
 #:     用保证金上限去管大小会连带把最小手数一起掐掉。
 #:
 #: ★★ 2026-12-03（用户裁决）：定 **90%**，并同步把单笔兜底降到 0.020 BTC。
+#:   ★ 下面这些 22x / 83x / 50U 的算式是**当时的裁决记录**（历史），不是现行
+#:     口径：现行缺省是 100U / 20% / 100x（见 `trading/constants.py`）。
+#:     保留它们是为了留住「为什么是这个数」的推理链，不要在别处**引用**它们
+#:     去推算预算 —— 那会得到一个早已失效的数。
 #:   这两个数是**一起**给的，必须一起看，否则又会互斥：
 #:       兜底 0.020 × 价格 51727 ÷ 83x = 12.46U 保证金 = 本金的 12.5%
 #:   12.5% 远在 90% 以内，所以「最小手数兜底」与「保证金上限」不再打架。
@@ -130,7 +136,10 @@ DEFAULT_MARGIN_CAP_PCT = 90.0
 #:
 #: ★★ 兜底不能无条件生效 —— 它会与两个硬约束打架，见 `min_order_qty()`
 #:    的文档与 `engine._pending_size()` 的处理：
-#:      · 保证金上限（22x / 100U 本金只撑得起约 0.0366 BTC）
+#:      · 保证金上限（本金 x 杠杆上限 决定「撑得起多少手」；22x 时代是
+#:        0.0366 BTC / 100U，100x 上限下这个数放大 4.5 倍 —— 但**实际杠杆
+#:        逐笔推导**，真正卡住的是 `plan_position()` 收到的那个 `leverage`，
+#:        不是 `constants.DEFAULT_MAX_LEVERAGE`）
 #:      · 单笔风险 R（手数变大 = 真亏更多）
 MIN_QTY_PER_100U = 0.010
 #: 不分档（单笔一次挂出）时的兜底，同样按每 100U 本金算。
@@ -151,7 +160,14 @@ MIN_QTY_SINGLE_PER_100U = 0.020
 #:    没有这道闸，「最多丢 20U」就成了一句假的承诺。
 #:
 #: 与手数兜底一样按本金比例跟随（200U 本金 → 40U）。
-MAX_RISK_PER_SIGNAL_PER_100U = 20.0
+#:
+#: ★★ 2026-12-14：这个数**就是单笔风险预算**（20% x 100U = 20U），所以直接
+#:   引用唯一真源，不再写一个独立的 20.0。用户同一轮的口径是
+#:   「没有安全天花板一说，永远只有单笔最大风险一说」——
+#:   「单笔最大风险」= `sizing.risk_pct`，不存在比它更大的第二个上限。
+#:   ★ 两个来源时它们会分叉：risk_pct 改成 20 而这里还写着 20U，在 100U 上
+#:     看不出差别，本金一变 300U 就差 3 倍（60U vs 20U）。
+MAX_RISK_PER_SIGNAL_PER_100U = float(DEFAULT_RISK_PCT)
 
 
 def max_risk_usd(capital: float) -> float:
@@ -206,11 +222,18 @@ def min_order_qty(capital: float, tranches: int = 1) -> float:
 
 @dataclass(frozen=True)
 class SizingConfig:
-    """三个可配置输入 + 两个物理常数。Web 配置页将来编辑的就是前三个。"""
+    """三个可配置输入 + 两个物理常数。Web 配置页编辑的就是前三个。
 
-    capital: float = 100.0          # 账户本金 U
-    risk_pct: float = 5.0           # 每笔风险占本金 %
-    leverage: float = 22.0          # 交易所杠杆
+    ★★ 三个缺省值**只引用唯一真源**（`trading/constants.py`），不许写字面量：
+      以前这里写着 100.0 / 5.0 / 22.0，而 `config.TradingCfg` 写着
+      50.0 / 5.0 / 22.0、`settings.DEFAULTS` 又写着 50.0 / 5.0 / 22.0 ——
+      同一件事三个来源，改一处不改另一处就是「页面显示 A、实际按 B 下单」。
+      守门测试：`tests/test_sizing_single_source_1214.py`。
+    """
+
+    capital: float = DEFAULT_CAPITAL_U     # 账户本金 U
+    risk_pct: float = DEFAULT_RISK_PCT     # 每笔风险占本金 %（不是 U）
+    leverage: float = DEFAULT_MAX_LEVERAGE  # 杠杆**上限**（实际杠杆逐笔推导）
     margin_cap_pct: float = DEFAULT_MARGIN_CAP_PCT  # 单笔保证金占本金上限 %
     maintenance_margin_rate: float = DEFAULT_MAINTENANCE_MARGIN_RATE
     safety_multiple: float = DEFAULT_SAFETY_MULTIPLE
@@ -256,7 +279,29 @@ class Derived:
 
 
 def derive(cfg: SizingConfig) -> Derived:
-    """把配置算成四行派生结果。改任何输入都会立刻反映到这里。"""
+    """把配置算成四行派生结果。改任何输入都会立刻反映到这里。
+
+    ★★ 口径边界（2026-12-14 **已定案**：最小止损概念已从全系统删除）：
+
+      `max_stop_distance_pct = (1/L - mmr) / safety_multiple`。若直接拿
+      `constants.DEFAULT_MAX_LEVERAGE` 当 L 代进来，得到
+
+          爆仓距离 = 1/L - 0.5%
+          止损上限 = 爆仓距离 / 2.5
+
+      ★ 这里曾写着一个「0.2% 上限 与 0.8% 最小止损交叉」的矛盾 —— 那个矛盾的
+        **另一侧已经不存在了**（用户 2026-12-14 裁决「最小止损从全系统删除」，
+        删的是概念，不是改 0）。现在只剩单侧上界：
+
+          · 止损**不许宽于**本上限（否则爆仓先于止损触发）；
+          · 没有下界 —— 结构说多宽就多宽，杠杆随之变化。
+
+      本值对挂单链路仍然只是一个**配置页展示值**：引擎传进去的是逐笔推导的
+      **实际**杠杆（`resolve_leverage()`），所以展示值与实际下单不会打架。
+
+      ★ 没有顺手把 `safety_multiple` 调小或删掉这道闸：那会改「止损必须先于
+        爆仓」这条物理不变式，属于新口径，必须由用户裁决。
+    """
     R = math.floor(cfg.capital * cfg.risk_pct / 100.0)
     if R < 1:
         R = 0  # 本金太小，连 1U 风险都分不出来 -> 0 表示不可交易

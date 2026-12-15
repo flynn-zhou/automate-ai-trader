@@ -19,11 +19,12 @@ import pytest
 def test_defaults_match_the_trading_cfg(tmp_path):
     """库空时的回落值必须等于 `TradingCfg` 的默认值。
 
-    ★ 2026-11-17：本金从 100U 改为 **50U**（用户裁决）。这里曾经硬写 100.0，
+    ★ 2026-11-17：本金曾从 100U 改为 50U（用户裁决）。这里曾经硬写 100.0，
       而 `config.paper_balance` 已经是 50.0 —— 两个来源。后果是“页面显示 50U、
       库空时按 100U 算仓位”，而且不会报错。
 
-    所以这条测试不再钉“100/5/22”这三个数，它钉的是**两个来源不分叉**。
+    所以这条测试钉的是**两个来源不分叉**；具体数值只作为「真源是哪一组」的
+    锚点（2026-12-14 用户裁决：100U / 20% / 100X / min_stop 0.8%）。
     """
     from ai_trader.config import AppCfg
     from ai_trader.settings import SettingsStore, K_CAPITAL, K_RISK, K_LEVERAGE
@@ -31,7 +32,7 @@ def test_defaults_match_the_trading_cfg(tmp_path):
     live = AppCfg().trading
     with SettingsStore(str(tmp_path / "s.db")) as st:
         s = st.sizing()
-    assert s[K_CAPITAL] == live.paper_balance == 50.0, (
+    assert s[K_CAPITAL] == live.paper_balance == 100.0, (
         "库空回落与 TradingCfg 不一致：%r vs %r" % (s[K_CAPITAL], live.paper_balance))
     assert s[K_RISK] == live.risk_pct
     assert s[K_LEVERAGE] == live.max_leverage
@@ -259,7 +260,7 @@ def test_config_get_returns_defaults_and_four_rows(tmp_path):
     app, _cfg, _r, _s = _app(tmp_path)
     d = app.test_client().get("/api/config/sizing").get_json()
     assert d["ok"]
-    assert d["sizing"]["sizing.risk_pct"] == 5.0
+    assert d["sizing"]["sizing.risk_pct"] == 20.0
     assert len(d["derived"]["rows"]) == 4
 
 

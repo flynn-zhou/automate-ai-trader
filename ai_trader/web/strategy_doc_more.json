@@ -200,7 +200,7 @@
         ],
         [
           "两条信号的真实判据",
-          "<p><b>S1 突破跟随</b>（<code>ai_trader/trading/signals.py:32</code>）：</p><pre>price &gt; 前20根3m高   且  vol_z_3m ≥ breakout_vol_z(1.0)  → 做多price &lt; 前20根3m低   且  vol_z_3m ≥ breakout_vol_z(1.0)  → 做空</pre><p><b>S3 3s 微型动量</b>（<code>:62</code>）：</p><pre>|6根3s位移| ≥ micro_sigma(3.0)σ   且 量能 ≥ micro_vol_x(0.9)x并且 价格站上 swing_high_3s（做多）/ 跌破 swing_low_3s（做空）</pre><p>止损：</p><pre>做多 stop = min(swing_low_3s × (1 − stop_buffer_pct%),                price × (1 − σ × stop_mult%))stop_mult = max(stop_sigma_mult(4.0), min_stop_pct(0.40)/σ)   ← σ 越大要求越宽</pre><p class=\"note\">★ 尺度自适应：噪声大时要求更大的位移，噪声小时自然更容易触发 —— 用<b>自身 σ</b> 作单位，不是写死百分比。</p>"
+          "<p><b>S1 突破跟随</b>（<code>ai_trader/trading/signals.py:32</code>）：</p><pre>price &gt; 前20根3m高   且  vol_z_3m ≥ breakout_vol_z(1.0)  → 做多price &lt; 前20根3m低   且  vol_z_3m ≥ breakout_vol_z(1.0)  → 做空</pre><p><b>S3 3s 微型动量</b>（<code>:62</code>）：</p><pre>|6根3s位移| ≥ micro_sigma(3.0)σ   且 量能 ≥ micro_vol_x(0.9)x并且 价格站上 swing_high_3s（做多）/ 跌破 swing_low_3s（做空）</pre><p>止损：</p><pre>做多 stop = min(swing_low_3s × (1 − stop_buffer_pct%),                price × (1 − σ × stop_mult%))stop_mult = stop_sigma_mult(4.0)   止损宽度由自身 3σ 决定，无固定下限</pre><p class=\"note\">★ 尺度自适应：噪声大时要求更大的位移，噪声小时自然更容易触发 —— 用<b>自身 σ</b> 作单位，不是写死百分比。</p>"
         ]
       ],
       "gates": {
@@ -391,6 +391,15 @@
       "detail": "mpin",
       "dir": "双向",
       "note": "15m 通道回踩，不设止盈"
+    },
+    {
+      "alias": "S-CHANPB",
+      "name": "15m回调通道多",
+      "tower": "chan_pb",
+      "parent": "S-CHANPB",
+      "detail": "chan_pb",
+      "dir": "只做多",
+      "note": "15m 通道回踩·入场确认跑在 5m 网格·只做多·不设固定止盈（塔位由 account_flow.js 的 CHANNELS 认）"
     }
   ],
   "backgrounds": [
@@ -518,8 +527,7 @@
     "唐奇安 出场通道 donchian_exit": "P-DON-EXIT",
     "剥头皮 突破量能 z breakout_vol_z": "P-SC-VOLZ",
     "剥头皮 3s 动量倍数 micro_vol_x": "P-SC-VOLX",
-    "剥头皮 动量阈值 micro_sigma": "P-SC-SIGMA",
-    "最小止损 min_stop_pct": "P-MINSTOP"
+    "剥头皮 动量阈值 micro_sigma": "P-SC-SIGMA"
   },
   "links": {
     "S-WICKS": {
@@ -763,8 +771,7 @@
       "params": [
         "P-SC-VOLZ",
         "P-SC-VOLX",
-        "P-SC-SIGMA",
-        "P-MINSTOP"
+        "P-SC-SIGMA"
       ],
       "backgrounds": [
         "B-3S-MICRO"

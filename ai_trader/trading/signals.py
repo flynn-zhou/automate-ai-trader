@@ -36,8 +36,10 @@ def detect(features: dict, bars_by_iv: dict, cfg) -> Optional[dict]:
                 "reason": "3m 收盘 %.1f 突破前 20 根高点 %.1f（量能 z=%.2f）"
                           % (price, prev_hi, features["vol_z_3m"]),
                 "ref_price": prev_hi,
-                "hint_stop": max(features["swing_low_3m"],
-                                 price * (1 - cfg.min_stop_pct / 100.0)),
+                # ★ 止损 = 结构低点本身（2026-12-14 用户裁决：不再与
+                #   固定的最小止损取大 —— 那个固定下界把结构止损顶平、
+                #   让杠杆退化成常数，已从全系统删除）。
+                "hint_stop": features["swing_low_3m"],
             }
         if price < prev_lo and features["vol_z_3m"] >= cfg.breakout_vol_z:
             return {
@@ -46,8 +48,7 @@ def detect(features: dict, bars_by_iv: dict, cfg) -> Optional[dict]:
                 "reason": "3m 收盘 %.1f 跌破前 20 根低点 %.1f（量能 z=%.2f）"
                           % (price, prev_lo, features["vol_z_3m"]),
                 "ref_price": prev_lo,
-                "hint_stop": min(features["swing_high_3m"],
-                                 price * (1 + cfg.min_stop_pct / 100.0)),
+                "hint_stop": features["swing_high_3m"],
             }
 
     # ---- S3 3s 微型动量：短窗口冲击 + 量能放大，止损放到 20 根 3s 的结构外 ----
@@ -58,7 +59,10 @@ def detect(features: dict, bars_by_iv: dict, cfg) -> Optional[dict]:
     ms = abs(features.get("move_sigma", 0.0))
     sig3 = features.get("sigma3_pct", 0.0)
     # 噪声大的时候要求更大的位移，噪声小的时候自然更容易触发——尺度自适应的
-    stop_mult = max(cfg.stop_sigma_mult, cfg.min_stop_pct / sig3) if sig3 > 0 else cfg.stop_sigma_mult
+    # ★ 2026-12-14：原来还有个 max(..., 最小止损/sig3) 把 σ 倍数顶到某个
+    #   固定百分比对应的倍数。那个下限已从全系统删除：倍数只由 stop_sigma_mult 决定，
+    #   止损宽度自然会随 sig3（当根波动）缩放 —— 噪声大时止损自然更宽。
+    stop_mult = cfg.stop_sigma_mult
     if vx >= cfg.micro_vol_x and ms >= cfg.micro_sigma and w_hi and w_lo and sig3 > 0:
         if imp > 0 and price > w_hi:
             stop = min(w_lo * (1 - cfg.stop_buffer_pct / 100.0),

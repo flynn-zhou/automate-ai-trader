@@ -39,9 +39,10 @@ def test_all_strategies_have_unique_ids_and_full_fields():
     """
     ctx = S.build_context()
     sts = ctx["strategies"]
-    assert len(sts) == 10, [s["id"] for s in sts]
+    #: ★ 2026-12-14：10 → 11（新增「15m回调通道多」正文 / 第 15 个决策点）。
+    assert len(sts) == 11, [s["id"] for s in sts]
     ids = [s["id"] for s in sts]
-    assert len(set(ids)) == 10, ids
+    assert len(set(ids)) == 11, ids
     for s in sts:
         for key in ("name", "short", "dir_text", "order_type", "clock",
                     "family", "src", "one_line", "sections", "gates",

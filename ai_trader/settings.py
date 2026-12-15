@@ -39,6 +39,9 @@ from .dbutil import synchronized
 from typing import Any, Dict, Optional, Tuple
 
 from .config import DEFAULT_SURPRISE_PTS
+# ★★ 仓位三参数的缺省值**只从唯一真源来**（见 `trading/constants.py`）。
+from .trading.constants import (DEFAULT_CAPITAL_U, DEFAULT_MAX_LEVERAGE,
+                                DEFAULT_RISK_PCT)
 from .trading.sizing import SizingConfig, derive
 
 logger = logging.getLogger(__name__)
@@ -99,10 +102,20 @@ DEFAULT_SAMPLE_VOL_MULT = 1.0
 #:   「500 会调整的，放在 web 配置里面」。
 K_SURPRISE = "strategy.surprise_pts"
 
-# 缺省值必须与 TradingCfg 保持一致。
-# ★ 2026-11-17：本金从 100.0 改成 50.0 —— 这里曾经跟不上 `config.paper_balance`，
-#   结果是“页面显示 50U、库空时按 100U 算仓位”。两个来源 ≈ 必定分叉。
-DEFAULTS = {K_CAPITAL: 50.0, K_RISK: 5.0, K_LEVERAGE: 22.0,
+# ★★ 2026-12-14 用户裁决：缺省值**不再写字面量**，直接从唯一真源组装。
+#
+#   以前这里是 {50.0, 5.0, 22.0} 的**第二份字面量**，上面的注释自己都写着
+#   「缺省值必须与 TradingCfg 保持一致」—— 那就等于承认它在靠人肉同步。
+#   以前确实分叉过：config.paper_balance 改成 50.0 而那之后这里还是 100.0，
+#   结果是「页面显示 50U、库空时按 100U 算仓位」，且不报错。
+#
+#   现在三个数只在 `ai_trader/trading/constants.py` 定义一次，
+#   本文件只做「键 -> 常量」的映射：改值不可能只改到一半。
+#   守门测试：`tests/test_sizing_single_source_1214.py`
+#   （AST 扫描本文件的 DEFAULTS，任何数字字面量都会让它变红）。
+DEFAULTS = {K_CAPITAL: DEFAULT_CAPITAL_U,
+            K_RISK: DEFAULT_RISK_PCT,
+            K_LEVERAGE: DEFAULT_MAX_LEVERAGE,
             K_RISK_ENGULF: 0.0,
             K_SURPRISE: DEFAULT_SURPRISE_PTS}
 
@@ -165,8 +178,8 @@ class SettingsStore:
         """首次启动时，把 env/yaml 里的值写进库，作为**初始值**。
 
         为什么必须有这一步（这不是可有可无的便利）：
-        如果省略它，空库时 sizing() 会回落到硬编码的 DEFAULTS(100/5/22)，
-        于是 env 里写的 AI_PAPER_BALANCE=300 会被静默忽略，
+        如果省略它，空库时 sizing() 会回落到常量缺省值（`trading/constants.py`
+        里的 100U / 20% / 100x），于是 env 里写的 AI_PAPER_BALANCE=300 会被静默忽略，
         系统拿着 100U 去算仓位——**用户以为自己配的是 300**。
         这就是「数据库唯一权威」与「env 只是初始值」之间的那条缝。
 

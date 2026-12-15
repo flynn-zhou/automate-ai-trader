@@ -2,6 +2,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ai_trader.config import TradingCfg  # noqa: E402
@@ -42,11 +44,30 @@ def test_liquidation_gate_caps_leverage():
     assert liq and not liq[0]["ok"], "被拒绝的原因必须是强平距离，实际 gates=%s" % wide.gates
 
 
-def test_tight_stop_is_widened_not_used():
-    """止损比下限还紧时，必须被抬到 min_stop_pct，而不是照单执行。"""
+def test_tight_stop_is_no_longer_widened():
+    """★★ 2026-12-14 用户裁决：止损**只由结构决定**，窄止损不许被抬宽。
+
+    本用例原来叫 `test_tight_stop_is_widened_not_used`，断言「比
+    min_stop_pct 还紧的止损必须被抬到 0.8%」。那个下限已从全系统删除
+    （概念删除，不是改 0）：0.1% 的结构止损就按 0.1% 执行，
+    于是杠杆被算到 20% ÷ 0.1% = 200x —— 由**报单上限/强平距离门**去拦，
+    而不是偷偷把止损改宽（那会让杠杆退化成常数）。
+    """
     cfg = TradingCfg()
+    assert not hasattr(cfg, "min_stop_pct"), (
+        "min_stop_pct 又回到 TradingCfg 上了 —— 用户 2026-12-14 裁决已删除该概念")
     plan = build_plan("long", 80000.0, 80000.0 * (1 - 0.001), 100.0, cfg, FEAT)
-    assert plan.stop_pct >= cfg.min_stop_pct - 1e-9
+    # 波动尺度（3 x atr3s = 0.03% / 4σ = 0.08%）比结构止损窄，所以止损 = 结构值 0.1%
+    assert plan.stop_pct == pytest.approx(0.1), plan.stop_pct
+    stop_gate = [g for g in plan.gates if g["gate"] == "止损距离"][0]
+    assert stop_gate["ok"], "0.1%% 的结构止损被止损距离门拒了：%s" % (stop_gate,)
+    # 窄止损把杠杆算到了报单上限（手数取整后 89.6x，上限 90x），于是被强平距离门
+    # 拒绝 —— 这是正确的那道闸：拦仓位，不改止损
+    assert plan.leverage > 0.99 * cfg.max_leverage, plan.leverage
+    assert plan.leverage <= cfg.max_leverage + 1e-9, plan.leverage
+    assert not plan.ok
+    assert any(g["gate"] == "强平距离" and not g["ok"] for g in plan.gates), (
+        "0.1%% 止损应当由强平距离门拒绝，实际 gates=%s" % (plan.gates,))
 
 
 def test_reachability_rejects_unreachable_target():

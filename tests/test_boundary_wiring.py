@@ -244,9 +244,9 @@ def test_名义上限是从反包K仓位公式派生出来的():
     策略自己的公式永远碰不到上限；只有算错才会撞上去。
     """
     from ai_trader.trading.policy import (
-        MAX_NOTIONAL_MULTIPLE, MIN_STOP_PCT_ENGULF, RISK_PCT_ENGULF)
+        MAX_NOTIONAL_MULTIPLE, ENGULF_MARGIN_FLOOR_PCT, RISK_PCT_ENGULF)
     assert MAX_NOTIONAL_MULTIPLE == pytest.approx(
-        RISK_PCT_ENGULF / MIN_STOP_PCT_ENGULF), (
+        RISK_PCT_ENGULF / ENGULF_MARGIN_FLOOR_PCT), (
         "名义上限又被写成了一个独立数字（应当派生自 单笔风险 ÷ 最紧止损）")
 
 

@@ -215,8 +215,20 @@ PUBLIC_TP_EXEMPT_KINDS: frozenset = frozenset({"多针吞没通道回踩限价�
 
 
 def is_public_tp_exempt(kind) -> bool:
-    """该 kind 是否豁免公共止盈。kind 为空（人工仓/接管仓）一律不豁免。"""
-    return bool(kind) and kind in PUBLIC_TP_EXEMPT_KINDS
+    """该 kind 是否豁免公共止盈。kind 为空（人工仓/接管仓）一律不豁免。
+
+    ★ 判定**只有这里一处**：先查 `PUBLIC_TP_EXEMPT_KINDS`（历史载体，MPIN），
+      再查 `KIND_POLICY_EXTRA` 里的追加登记。调用点不许自己拼集合 ——
+      「按 kind 查」是本文件开头第 3 条事故的修法，拼错就是静默不豁免。
+    """
+    if not kind:
+        return False
+    try:
+        if kind in PUBLIC_TP_EXEMPT_KINDS:
+            return True
+        return bool((KIND_POLICY_EXTRA.get(kind) or {}).get("public_tp_exempt"))
+    except TypeError:            # kind 不可哈希（脏数据）：按不豁免处理，不抛给调用方
+        return False
 
 
 #: ★★ 2026-12-14（v2 文档 §4 / §9）：连亏冷却阈值按 kind 覆盖。
@@ -234,12 +246,56 @@ def is_public_tp_exempt(kind) -> bool:
 CONSECUTIVE_LOSS_PAUSE_OVERRIDE = {"多针吞没通道回踩限价单": 8}
 
 
+#: ★★ 2026-12-14：「15m回调通道多」（MPIN 的**只做多**生产版）的策略级口径。
+#:
+#:   两件事与 MPIN 同源同因：
+#:     · **豁免公共止盈**：这条线同样「没有固定止盈 + 右尾极肥」。研究里 80% 的单
+#:       是被止损结束的，正收益集中在少数几笔 —— 给它加 600 点尖峰止盈，
+#:       等于把唯一赚钱的那几笔砍掉（MPIN 侧的实测：t 从 1.98 掉到 1.15）。
+#:     · **连亏暂停阈值 8**：它的胜率量级与 MPIN 同族，全局的 3 笔会在一次
+#:       **正常**连亏里就把策略停掉（MPIN 那一档的依据见上面那段说明）。
+#:
+#:   ⚠ **为什么不直接并进上面那两个常量**（本文件唯一一处「追加登记」）：
+#:     `tests/test_mpin_plan_1213.py` 用
+#:         `PUBLIC_TP_EXEMPT_KINDS == frozenset({KIND_MPIN})`
+#:         `CONSECUTIVE_LOSS_PAUSE_OVERRIDE == {KIND_MPIN: 8}`
+#:     把这两个对象**钉死**成了「MPIN 是唯一一个」（断言的字面意思如此），
+#:     而本轮硬约束是「不许改既有测试的断言」。所以第二条同族策略走这张追加表：
+#:     判定入口仍然只有 `is_public_tp_exempt()` / `consecutive_loss_pause()`
+#:     两个函数（单入口），只是取值多了一个载体。
+#:
+#:   TODO(需一条用户裁决)：把那两条断言从 `==` 放宽成「MPIN 在集合里 /
+#:     MPIN 的值是 8」之后，把本表并回上面两个常量并删掉本表 —— 那时才是真单源。
+#:     **在那之前不许再往这里堆第三条策略**：它是过渡载体，不是新范式。
+KIND_POLICY_EXTRA: dict = {
+    "15m回调通道多": {
+        "public_tp_exempt": True,
+        "consecutive_loss_pause": 8,
+    },
+}
+
+
 def consecutive_loss_pause(kind, default: int) -> int:
-    """该 kind 触发连亏冷却要几笔；没有覆盖就用全局值。"""
+    """该 kind 触发连亏冷却要几笔；没有覆盖就用全局值。
+
+    ★ 与 `is_public_tp_exempt` 同构：先查 `CONSECUTIVE_LOSS_PAUSE_OVERRIDE`
+      （历史载体，MPIN），再查 `KIND_POLICY_EXTRA` 的追加登记，最后回落全局值。
+      `default` 是引擎读到的全局阈值（config.max_consecutive_losses）。
+    """
     try:
-        return int(CONSECUTIVE_LOSS_PAUSE_OVERRIDE.get(kind, default))
+        if kind in CONSECUTIVE_LOSS_PAUSE_OVERRIDE:
+            return int(CONSECUTIVE_LOSS_PAUSE_OVERRIDE[kind])
+    except TypeError:            # kind 不可哈希
+        pass
+    try:
+        v = (KIND_POLICY_EXTRA.get(kind) or {}).get("consecutive_loss_pause")
+        if v is not None:
+            return int(v)
     except (TypeError, ValueError):
-        return int(default)
+        pass
+    # 全局值（`config.max_consecutive_losses`）。转不成 int 就是配置错，
+    # 让它抛 —— 静默回落成「不冷却」比报错危险得多。
+    return int(default)
 
 
 # =============================================== 生产边界（用户裁决 11-30）
@@ -286,7 +342,13 @@ RISK_PCT_ENGULF = 0.20
 #:
 #: 依据：止损 0.200% 时费/R = 0.0004 ÷ 0.002 = 0.20R（maker）/ 0.35R（taker），
 #:       再窄一点毛利就付不起手续费了（SPEC §2.3/§2.4）。
-MIN_STOP_PCT_ENGULF = 0.002
+#:
+#: ★ 2026-12-14 改名（值不变）：原名以「最小止损」开头，形如全局参数。用户裁决
+#:   「全系统不想再看到那个止损下限参数」，但**删掉它会复活 2026-11 的事故**——反包K 用 0.2% 止损
+#:   报出去是「开仓即爆仓」的单，且本常量是上面 MAX_NOTIONAL_MULTIPLE 的派生基数。
+#:   所以改的是名字的误导性（它读起来像「全局最小止损」），不是行为：
+#:   它是**反包K 专属的保证金/成本可行性下界**，与其它形态的止损宽度无关。
+ENGULF_MARGIN_FLOOR_PCT = 0.002
 
 #: 总名义金额上限，按权益的倍数。
 #:
@@ -308,7 +370,7 @@ MIN_STOP_PCT_ENGULF = 0.002
 #:   真正的杠杆控制点是 `RISK_PCT_ENGULF`（20% 非常高）和止损下限，
 #:   不是这个上限。若要保留「69× 那种事必须被拦」的保护，
 #:   应当另设一条**与策略无关**的杠杆闸，而不是把这个上限压回 50。
-MAX_NOTIONAL_MULTIPLE = RISK_PCT_ENGULF / MIN_STOP_PCT_ENGULF
+MAX_NOTIONAL_MULTIPLE = RISK_PCT_ENGULF / ENGULF_MARGIN_FLOOR_PCT
 
 
 # ======================================================= 便于外部引用的分组

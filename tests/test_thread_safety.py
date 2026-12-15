@@ -47,7 +47,8 @@ def test_settings_store_cross_thread(tmp_path):
     st = SettingsStore(path)                        # 主线程建连接
     try:
         got = _run_in_thread(lambda: st.sizing())   # 另一线程读
-        assert got["sizing.risk_pct"] == 5.0
+        # 2026-12-14 用户裁决：单笔风险 5% -> 20%（唯一真源 constants.py）。
+        assert got["sizing.risk_pct"] == 20.0
         assert _run_in_thread(lambda: st.set_sizing(200.0, 3.0, 15.0))[0]
         assert _run_in_thread(lambda: st.sizing())["sizing.capital"] == 200.0
     finally:

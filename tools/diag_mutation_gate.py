@@ -636,7 +636,7 @@ MUTATIONS = [
     (
         "名义上限又写回死数字",
         "ai_trader/trading/policy.py",
-        "MAX_NOTIONAL_MULTIPLE = RISK_PCT_ENGULF / MIN_STOP_PCT_ENGULF\n",
+        "MAX_NOTIONAL_MULTIPLE = RISK_PCT_ENGULF / ENGULF_MARGIN_FLOOR_PCT\n",
         "MAX_NOTIONAL_MULTIPLE = 50.0\n",
         "上限退回写死的 50× → 又一次与反包K 的仓位公式（59.4×）打架，"
         "实盘 4/5 条计划会被自己的保护闸拦掉。用户 12-01 的裁决是"

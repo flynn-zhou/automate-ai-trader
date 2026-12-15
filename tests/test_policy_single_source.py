@@ -58,7 +58,7 @@ POLICY_VALUES = {
     "max_daily_loss_pct": policy.MAX_DAILY_LOSS_PCT,
     "max_notional_multiple": policy.MAX_NOTIONAL_MULTIPLE,
     "risk_pct_engulf": policy.RISK_PCT_ENGULF,
-    "min_stop_pct_engulf": policy.MIN_STOP_PCT_ENGULF,
+    "min_stop_pct_engulf": policy.ENGULF_MARGIN_FLOOR_PCT,
 }
 
 #: 这些参数名一旦在**非 policy.py** 里被赋予数值字面量，就是「第二份定义」。

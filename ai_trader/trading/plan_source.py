@@ -489,6 +489,332 @@ class PlanSource:
             logger.warning("连赢影子拦截观测异常：%s", str(_e)[:120])
         return out
 
+    # --------------------------------- 15m回调通道多（独立通道形态，已接线）
+
+    #: ★★ 2026-12-14（T265）：「15m回调通道多」的产单适配器 —— **已接线**。
+    #:
+    #:   ## 状态
+    #:
+    #:   `plans()` 里有调用点，受 `pending_plan.CHAN_PB_ENABLED` 控制
+    #:   （经 `standalone_enabled()` 双闸：白名单 `STANDALONE_KINDS` + 开关）。
+    #:   此前这里只是**骨架**：开关 True、代码在跑，而一张单都不产生 ——
+    #:   那和「策略没信号」在观测面上完全同形，是本仓库反复吃亏的形状，
+    #:   所以本轮把它接上了。
+    #:
+    #:   ★ 接线 ≠ 口径完整：产单那一侧是研究口径，**执行侧还缺三条出场**
+    #:     （见下面「引擎侧待支持」）。缺的部分不假装接好。
+    #:
+    #:   ## 数据契约（引擎消费方按这个形状读）
+    #:
+    #:   · `order_price` = `sig.entry`（band60 = 通道 60% 分位）。
+    #:     `fill_at_limit_price=True` 保证 `entry == entry_line`
+    #:     —— 限价单不会比自己的挂单价成交得更好，这是守约假设；
+    #:   · `stop_price`  = `sig.stop`（通道下沿外 buffer / 近 10 根最大振幅 /
+    #:     上一次买点极值 三者取**最远**，**没有下限兜底**，见
+    #:     `multipin_plan.resolve_stop` —— 2026-12-14 用户裁决删掉了
+    #:     「最小止损」这个概念，止损只由结构决定）。
+    #:     这一腿**可执行**：引擎按 stop_price 挂结构化止损；
+    #:   · `target_price` = **0** = 没有固定止盈。这是**已支持**的语义
+    #:     （不是缺口）：`pending_plan.Plan.validate` 放行 0、
+    #:     `thesis._hit_target` 对 <=0 恒返回假、engine 在 target<=0 时不下
+    #:     止盈单；公共止盈再按 kind 豁免（`policy.is_public_tp_exempt`）；
+    #:   · `claim_ts` = 确认根 ts —— 决策时刻就是那根收盘，不提前、不推后；
+    #:   · `kind` = `chan_pb_long.KIND`（= `pending_plan.KIND_CHAN_PB`）；
+    #:   · `direction` 恒 `UP`：只做多，方向被 `allow_short=False` 焊死。
+    #:
+    #:   ## 引擎侧待支持（**一条都没接**，逐条列清楚）
+    #:
+    #:   ① 引擎侧待支持：有效跌破 = 收盘破通道下沿 + **3 根 5m 确认**。
+    #:      `thesis` 只有 `invalid_close_price`（**单根**收盘越界即市价平），
+    #:      没有「等 3 根 5m 确认」这种表达。所以这里**故意不写**
+    #:      `evidence["invalid_close_price"]` —— 写进去就是拿单根口径冒充
+    #:      研究口径（两者不是一回事：越界当根就砸收盘会多吃两根的亏损，
+    #:      见 `multipin_plan.exit_of` 里「成交当根破位」那段）。
+    #:   ② 引擎侧待支持：破位后 `chan_exit_mode="low_stop"` 的括号单 ——
+    #:      研究口径是**不砸收盘**，改挂「破位当根最低价」止损、触到才市价平
+    #:      （同根同时触及止损与保本单时按止损先成交，不做有利假设）。
+    #:      引擎目前没有这条，也没有 `chan_exit_be`。
+    #:   ③ 引擎侧待支持：**48 小时**时间上限（horizon=192 根 15m）到期市价平。
+    #:      `thesis.horizon_min` 只管**挂单存活**（PENDING 超期撤单），成交之后
+    #:      没有任何持仓时长上限；`postfill_stall_bars` 也**不写** —— 那是另一条
+    #:      口径（形态边际在 N 根内兑现），与研究口径的 48h 不是一回事，
+    #:      填进去等于换一条策略。
+    #:   ④ 引擎侧待支持：每根收盘**撤单重挂** + 买点有效性。
+    #:      研究侧每根按 j-1 的通道重算挂单价；生产挂单是「挂出就不动」。
+    #:      不重挂 = 跑的是另一条规格（实测：ema144 上移后那条线早就不是买点了，
+    #:      却还挂在簿上）。买点有效性也只在 `entry_mode="ema144"` 下生效
+    #:      （见 `multipin_plan._fill_scan`），band60 没有对应判据。
+    #:   ⑤ 引擎侧待支持：真实费率。研究用 0.07%（maker 进 0.02 + taker 出 0.05），
+    #:      生产要走真实费率 —— 这条线对成本极敏感
+    #:      （见 `reports/chan_pb_long_params_2026-12-14.md` §成本）。
+    #:
+    #:   ★ 结论：在上述落地之前，**能执行的只有「挂限价单 + 结构化止损」这一半**。
+    #:     成交后若既不破止损、也不回抽到止损，仓位会一直挂着（没有通道出场、
+    #:     没有 48h 上限）。这不是「差不多能用」，是必须写进报告的缺口。
+    #:
+    #:   ## 互斥占位（同一时间只允许一笔）
+    #:
+    #:   研究/回测是**串行**模拟（`free_from` 写法：挂单中或持仓中都算占用，
+    #:   见 `tools/bt_multipin.py::simulate` 的「同一时间只允许一单」）。
+    #:   计划源只看得到「计划」，看不到成交与持仓，所以只占**能看见的那一段**：
+    #:
+    #:     · 一轮里最多一笔（`fresh` 只取「确认桶 == 最后一根已收盘 15m」，
+    #:       判据用时间戳 `bucket_ts`）；
+    #:     · 跨轮用水位线 `_chan_pb_busy_until_ts`：产出一笔后在 `ttl` 根 15m
+    #:       （= 挂单存活窗）内不再产出新的。
+    #:
+    #:   ★ 局限（写在这里，不许当成已解决）：水位线是**进程内**的，重启即失忆；
+    #:     而且它只覆盖「挂单存活窗」这一段 —— 成交之后的「同时只持一笔」由
+    #:     引擎保证（`engine.pos` 是单个仓位，系统本来就不能同时持两笔）。
+    #:     研究口径里「持仓期间也不许开新仓」需要持仓侧信息，计划源拿不到，
+    #:     这里**不假装**拿到了。
+
+    #: 「15m回调通道多」的 claim 时钟步长：15m 一根（互斥占位的换算用它）。
+    CHAN_PB_BAR_MS: int = 900_000
+
+    def _chan_pb_plans(self, ctx, params=None):
+        """把「15m回调通道多」的信号翻成计划（`plans()` 的追加分支）。
+
+        Args:
+            ctx: `PlanContext`。只读 `bars15` / `bars5`，**不碰库、不碰网络**。
+            params: `MpinParams`；默认 `chan_pb_long.production_params()`。
+
+        Returns:
+            `(plans, stats)`。`stats` 的键是 `「kind:原因」`，与 `detect_all`
+            同风格。★ 每一条被跳过的信号都必须留下计数 —— 静默过滤是本项目
+            最贵的一类 bug（少了一千条没人知道，比报错难查得多）。
+
+        ★★ claim 时钟：为什么 `claim_ts` 是**确认所在的 15m 桶**，不是 5m 确认时刻
+        ------------------------------------------------------------------
+        2026-12-15 入场确认改到 **5m** 网格（见 `multipin_plan` 模块 docstring）。
+        「事件什么时候被观测到」因此精确到 5 分钟，但**下单时刻**受两条硬约束：
+
+          ① `thesis` 只在**粗周期收盘**时把计划变成 ARMED（`thesis.run` 的
+             「预期成立」两处发射点：子根路径与粗周期路径），
+          ② 引擎的待挂单游标起点 = `bisect_left(15m 开盘序列, claim_ts)`
+             （`engine._pending_start_index`），它只能落在 **15m 的开盘时刻**上。
+
+        把 `claim_ts` 设成 5m 确认时刻的后果（已实测，不是推测）：当确认落在桶内
+        第 2/3 根 5m 时，`bisect_left` 会指向**下一个桶**，状态机从那里才开始走，
+        于是 ARMED 被推迟**整整一根 15m（15 分钟）**；若把 `claim_on_entry` 打开
+        改成 5m 时钟，这类信号又会被 `lag > step(300s)` 判成「时钟偏移」直接丢弃。
+        两条路都比现状差 —— 而 engine.py 本次不在可改范围内。
+
+        所以这里取：**事件在 5m 上观测（`confirm_ts`/`bar_ts` 都是 5m 时间戳，
+        进 evidence 可核对），下单锚点用事件所在的 15m 桶（`bucket_ts`）**。
+        结论：改造前后**决策逐条一致**（实测 47/47 的 wick/锚点/成交根/挂单价完全相同），
+        差别只是「我们多早**知道**」——这也是这次改动的真实收益，不许吹成「更早下单」。
+        真要更早下单，必须先让 thesis/engine 支持子根 ARMED（不在本次范围）。
+        """
+        from . import chan_pb_long as CH
+        # 拒单/降级计数键的**唯一来源**在 multipin_plan（不在这里重写字符串）。
+        from . import multipin_plan as MP
+
+        plans: List[P.Plan] = []
+        stats: Dict[str, int] = {}
+        # ★ 双闸：白名单（STANDALONE_KINDS）+ 开关（CHAN_PB_ENABLED）。
+        #   走 `standalone_enabled()` 而不是直接读布尔：那条路径同时挡掉
+        #   「没登记的 kind」，判据只有一份实现。
+        if not P.standalone_enabled(CH.KIND):
+            stats["%s:未启用" % CH.KIND] = 1
+            return plans, stats
+        # ★ 一律 getattr：本方法是 `plans()` 的**追加分支**，而大量既有用例
+        #   （反包开关 / kind 接线 / 离线回放）构造的 ctx 只有 `bars15=[]`
+        #   或压根没有 `bars5`。缺属性必须退化成「本轮没数据」，绝不许把整条
+        #   计划源打掉 —— 一次 AttributeError 会让四条既有形态一起停产，
+        #   而它在日志里只是一行「计划源出错」。
+        bars = list(getattr(ctx, "bars15", ()) or ())
+        fine5 = list(getattr(ctx, "bars5", ()) or ())
+        if len(bars) < 2:
+            stats["%s:no_bars" % CH.KIND] = 1
+            return plans, stats
+        prm = CH.production_params() if params is None else params
+        # ★ 探测侧的计数容器（拒单原因 + 「确认退回 15m」降级次数）。必须传：
+        #   降级不报错、只把口径悄悄变宽，只有计数器能看出来。
+        _drop: Dict[str, int] = {}
+        try:
+            sigs = CH.detect_long(bars, fine5=fine5 or None, params=prm,
+                                  drop=_drop)
+        except Exception as e:          # 探测失败不许把整轮计划打掉
+            logger.warning("15m回调通道多 探测异常，本轮跳过：%s", str(e)[:120])
+            stats["%s:detect_failed" % CH.KIND] = 1
+            return plans, stats
+        stats["%s:扫描总数" % CH.KIND] = len(sigs)
+        # ★★ 确认**降级到 15m**的次数（只有本轮没有 5m 数据时才会 > 0）。
+        #   它是「口径变了」的唯一信号 —— 静默降级是本仓最贵的一类 bug。
+        _fb = int(_drop.get(MP.REJECT_CONFIRM_FALLBACK_15M, 0) or 0)
+        if _fb:
+            stats["%s:确认退回15m" % CH.KIND] = _fb
+        # ★ 只把「刚收盘那根上刚成立」的信号翻成计划：更早的信号在实盘里
+        #   早就过了挂单窗口（ttl=6 根），把它们也交上去 = 让「已过期」变成
+        #   「刚生成」（`break_support` 侧踩过同一个坑，见那里的注释）。
+        #   引擎那一侧只收 `claim_ts` 落后一个周期以内的计划 —— 那个宽限是
+        #   给调度迟到的，不是给历史信号的。
+        last = len(bars) - 1
+        # ★ 「本根刚成立」的判据用**时间戳**：`bucket_ts` = 确认事件所在的 15m 桶
+        #   的开盘时刻；它等于最后一根已收盘 15m 的开盘时刻 ⇔ 本根刚成立。
+        #   ★ 值上等价于旧的 `confirm_i == last`（arm_i 就是那个桶的下标），
+        #     但生产判定不再经过「下标」这个中间量 —— 确认改到 5m 网格之后，
+        #     「下标」有两个位数不同的候选空间，让它退出生产路径是这次改动的
+        #     语义目标之一（见 multipin_plan.MpinSignal 的字段注释）。
+        _last_ts = int(bars[last].ts)
+        fresh = [s for s in sigs if int(s.bucket_ts) == _last_ts]
+        stats["%s:本根候选" % CH.KIND] = len(fresh)
+        _stale = len(sigs) - len(fresh)
+        if _stale:
+            stats["%s:非本根(已过期)" % CH.KIND] = _stale
+        # ★★ 待成交候选（2026-12-16）：这是本分支**真正**要产出的那一种。
+        #
+        #   改造前这里每一轮都是 0（扫描 30 / 本根候选 0 / 非本根 30）：
+        #   `detect()` 只在成交之后吐信号，而成交根恒晚于锚点桶，两者互斥。
+        #   现在 `detect()` 在锚点桶收盘那一轮额外产出 `pending=True` 的候选，
+        #   它们的 `bucket_ts` 必然等于最后一根已收盘 15m —— 也就是这里的 fresh。
+        #
+        #   ★ 两个计数必须分开报：「本轮没有候选」与「本轮有候选但已成交」
+        #     在观测面上是完全不同的两件事，混成一个数字就再也查不出来。
+        _pend = [s for s in fresh if bool(getattr(s, "pending", False))]
+        stats["%s:待成交候选" % CH.KIND] = len(_pend)
+        _fresh_filled = len(fresh) - len(_pend)
+        if _fresh_filled:
+            # ★ 理论上恒为 0：本根候选意味着「成交根还没发生」，而 fill 了的信号
+            #   必然带一个晚于锚点的成交根。真出现就是判据分叉，必须响。
+            stats["%s:本根候选却已成交" % CH.KIND] = _fresh_filled
+        # ---- 互斥占位：同一时间只允许一笔（见上面「互斥占位」那段）----
+        # `ttl` 根 15m = 挂单存活窗。窗内再出单 = 同一段回踩挂两次限价单。
+        _busy_until = int(getattr(self, "_chan_pb_busy_until_ts", 0) or 0)
+        _busy_span = max(1, int(getattr(prm, "ttl", 1) or 1)) * self.CHAN_PB_BAR_MS
+        #: 指标序列**懒建一次**：只有真要产单的那一轮才付这份钱。
+        #: 每轮无条件 build 一遍在 7 万根历史上是 O(n)/轮的常数税，而本分支
+        #: 绝大多数轮次一张单都不产（实测 47 笔 / 2 年），不值得。
+        _series = None
+        for s in fresh:
+            ci = int(s.confirm_i)              # 只用于 Plan.bar_index（同一条 15m 序列）
+            claim_ts = int(s.bucket_ts)        # ★ 生产判定只用时间戳
+            # ★ 一致性守卫（不变量）：时间戳与下标记的必须是**同一个 15m 桶**。
+            #   两者一旦分叉，就说明「同一字段两个下标空间」已经发生 ——
+            #   宁可当轮不产单并计数，也不许拿错的时间去挂单。
+            if claim_ts <= 0 or claim_ts != int(bars[ci].ts):
+                _k = "%s:时间戳与下标不一致" % CH.KIND
+                stats[_k] = stats.get(_k, 0) + 1
+                continue
+            if claim_ts < _busy_until:
+                _k = "%s:占用中跳过" % CH.KIND
+                stats[_k] = stats.get(_k, 0) + 1
+                continue
+            # ★★ 2026-12-15：这里**删掉**了「成交根必须等于确认根，否则丢弃」
+            #   那条判据（连同它那个 kind:成交根不等于确认根 的计数器）。
+            #
+            #   为什么删：`_fill_scan` 现在从 `ci + 1` 扫到 `ci + ttl - 1`
+            #   （挂单在确认根收盘之后才存在），所以 `fill_i > ci` 是**常态**，
+            #   不是异常。真正的成交时点由 `thesis` 的 armed 锚点 +
+            #   `fill_allowed()` 判（唯一实现），plan_source 不在这里做第二次判定。
+            #
+            #   ★ 它以前从不命中，不是因为它对，而是因为它与 `_fill_scan` 里
+            #     「从 ci 起扫」互为前提：截断到确认根时扫描窗只剩 ci 一根，
+            #     于是「fresh 信号」**必然**满足 fill_i == ci。两处一起改才是
+            #     去掉同一对前视；只改一处会让这一分支要么恒真丢弃、要么恒假空转。
+            # ★★ 2026-12-16：挂单价按**待成交候选**的口径从已收盘 15m 重算一遍。
+            #
+            #   为什么不在 detect() 里算完直接搬过来：挂单价是这张单**唯一**
+            #   会被交易所执行的价格，它必须只由「此刻已收盘的 15m」决定。
+            #   在这里独立算一遍 + 与信号自带的数**逐位对账**，等于把
+            #   「探测器读了下标 ci+1 之后的数据」这种失效变成一条可见的统计，
+            #   而不是一张价格错位的单。
+            #
+            #   已成交的信号（pending=False）走 else 分支，用信号自己的成交价 ——
+            #   那种信号的挂单价定义在**成交根**上（每根收盘撤单重挂），
+            #   与本轮已收盘的 15m 无关，重算没有意义。
+            if bool(getattr(s, "pending", False)):
+                # ★★ 不许读未收盘的 15m：只有 ci 就是最后一根时，
+                #   `entry_line_at(series, ci + 1, ...)` 用到的 e144[ci] /
+                #   bars[..ci+1] 才全是已收盘的量。这里显式断言一次，
+                #   而不是指望上面那条「时间戳与下标一致」的守卫顺带保证。
+                if ci != last:
+                    _k = "%s:锚点不是最后收盘的15m" % CH.KIND
+                    stats[_k] = stats.get(_k, 0) + 1
+                    logger.warning(
+                        "15m回调通道多 待成交候选的锚点不是最后一根已收盘 15m"
+                        "（ci=%d / last=%d），本轮不产单以免前视", ci, last)
+                    continue
+                if _series is None:
+                    _series = MP.MpinSeries.build(bars, prm)
+                _line = MP.entry_line_at(_series, ci + 1, MP.SIDE_UP, prm, bars)
+                if _line is None:
+                    _k = "%s:挂单价算不出" % CH.KIND
+                    stats[_k] = stats.get(_k, 0) + 1
+                    continue
+                if abs(float(_line) - float(s.entry_line)) > 1e-9:
+                    # ★ 分叉就是缺陷：同一个量两个来源。宁可本轮不产单也不许
+                    #   拿一个来源不明的价挂出去（挂错价不会报错，只会成交在
+                    #   一个没人算过的位置）。
+                    _k = "%s:挂单价与信号不一致" % CH.KIND
+                    stats[_k] = stats.get(_k, 0) + 1
+                    logger.warning(
+                        "15m回调通道多 挂单价分叉：产单侧 %.6f vs 信号 %.6f"
+                        "（本轮不产单）", float(_line), float(s.entry_line))
+                    continue
+                order_price = float(_line)
+            else:
+                # ★ 已成交信号：挂单价 = 成交价（band60 线）。这类信号里
+                #   `entry == entry_line`（fill_at_limit_price=True）。
+                order_price = float(s.entry)
+            plan = P.Plan(
+                kind=CH.KIND, direction=P.UP, order_type=T.ORDER_LIMIT,
+                bar_index=ci, bar_ts=claim_ts,
+                order_price=order_price,
+                stop_price=float(s.stop),
+                target_price=0.0,                  # 0 = 无固定止盈（见上）
+                bar_space="15m",
+                evidence=s.evidence({
+                    "detector": "chan_pb_long.detect_long",
+                    # ★★ 止损/通道线的**取值时刻**（2026-12-16）。
+                    #   "prefill_anchor" = 方案 A：锚点桶收盘那一刻算定，
+                    #       窗口是 `bars[ci+1-stop_range_n : ci+1]`，通道线是
+                    #       e144/e169[ci]。挂单那一刻就能确定，所以这是生产
+                    #       **唯一可执行**的口径。
+                    #   "fill_bar"       = 方案 B（研究口径）：窗口右端换成
+                    #       成交根 fk，通道线取 e144/e169[fk]。挂单时 fk 还不知道。
+                    #   两个口径的逐笔差见 reports/prefill_plan_ab_1216.md。
+                    "stop_caliber": ("prefill_anchor"
+                                     if bool(getattr(s, "pending", False))
+                                     else "fill_bar"),
+                    # ★ 研究口径的出场参数**放进 evidence**（不是 thesis 字段）：
+                    #   引擎还消费不了它们，但接线时不用再翻参数表，也不会与
+                    #   「计划上真正生效的」价位分叉。
+                    #   注意键名**不是** `invalid_close_price` /
+                    #   `postfill_stall_bars` —— 那两个是 thesis 会**真的执行**
+                    #   的规则（单根收盘越界 / N 根后时间止损），与本策略的
+                    #   「3 根 5m 确认」+「low_stop 括号单」+「48h」不是一回事。
+                    "invalid_price": round(float(s.invalid_price), 4),
+                    "band_lo": round(float(s.band_lo), 4),
+                    "band_hi": round(float(s.band_hi), 4),
+                    "chan_exit_mode": str(prm.chan_exit_mode),
+                    "chan_exit_be": str(prm.chan_exit_be),
+                    "exit_cross_mode": str(prm.exit_cross_mode),
+                    "break_confirm_bars": int(prm.break_confirm_bars),
+                    "break_confirm_ms": int(prm.break_confirm_ms),
+                    "horizon_bars": int(prm.horizon),
+                    "horizon_min_research": int(prm.horizon) * 15,
+                    "cost_pct": float(prm.cost_pct),
+                    "engine_exit_supported": False,
+                }),
+                claim_ts=claim_ts, claim_on_entry=False,
+                family=T.FAMILY_TREND)
+            try:
+                plan.validate(ref_price=None)
+            except ValueError as e:
+                _k = "%s:invalid_price" % CH.KIND
+                stats[_k] = stats.get(_k, 0) + 1
+                logger.warning("15m回调通道多 计划价位不自洽，丢弃：%s",
+                               str(e)[:120])
+                continue
+            plans.append(plan)
+            # 占位到「这一笔的挂单窗结束」为止。用 claim_ts 而不是 now：
+            # 重放/回放时行为必须与实盘一致。
+            self._chan_pb_busy_until_ts = claim_ts + _busy_span
+        stats["%s:产出" % CH.KIND] = len(plans)
+        return plans, stats
+
     # ------------------------------------------------------------ 产出
 
     def plans(self, params: Optional[P.PendingParams] = None,
@@ -511,6 +837,34 @@ class PlanSource:
         #   这里补一条，策略塔就能显示「已下线」而不是「空转」。
         for _k in P.RETIRED_KINDS:
             stats["%s:已下线" % _k] = 1
+        # ---- 15m回调通道多（独立通道形态：不进 detect_all、不过窗口闸）----
+        #
+        # ★★ 2026-12-14（T265）：**已接线**。此前这里只写了一条
+        #   `stats["…:未接线"]=1` 的可见统计 —— 那种状态最坏：开关 True、
+        #   代码在跑、而一张单都不产生，并且与「策略没信号」在观测面上同形。
+        #
+        # ★ 为什么是**追加**而不是塞进 `detect_all`：
+        #   ① 它没有 `PATTERN_SPEC` / `DETECTORS` 条目，进去第一行就
+        #      KeyError（T261 实测：整条计划源停产，四条既有形态全部哑火）；
+        #   ② 它是**独立一套**入场/止损/出场，入场定义在 15m 通道上，而
+        #      `detect_all` 的循环里 `apply_range_target(plan, ctx.book)` 会把
+        #      target 覆盖成区间线价 —— 这条线的 target 必须是 0（无固定止盈）。
+        # ★ 开关只在 `_chan_pb_plans()` 里查（`standalone_enabled()` 双闸：
+        #   白名单 + CHAN_PB_ENABLED）。这里不再判一次布尔：同一事实两个来源，
+        #   改一处忘一处不会报错，只会让「关掉了却还在出单」永远查不出来。
+        # ★ try 兜住：一条新形态的异常不许把整条计划源打掉（那会让四条既有
+        #   形态一起停产）。失败必须留计数 —— 静默吞异常等于没接线。
+        try:
+            _cp_plans, _cp_stats = self._chan_pb_plans(ctx)
+        except Exception as _cp_e:
+            logger.warning(
+                "15m回调通道多 产单异常，本轮跳过（其余形态不受影响）：%s",
+                str(_cp_e)[:160])
+            _cp_plans = []
+            _cp_stats = {"%s:produce_failed" % P.KIND_CHAN_PB: 1}
+        plans.extend(_cp_plans)
+        for _cp_k, _cp_v in _cp_stats.items():
+            stats[_cp_k] = stats.get(_cp_k, 0) + _cp_v
         # ---- 15m反包K（单档限价，**不进窗口闸**）----
         #
         # ★ 为什么是「追加」而不是「加进 detect_all」：

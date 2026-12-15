@@ -27,7 +27,24 @@
   1. 本函数的形参 / 赋值 / for 目标 / with-as / except-as / 嵌套 def 名；
   2. **任一外层函数**的上述集合（闭包）；
   3. 模块顶层：import、顶层赋值、顶层 def/class；
-  4. 内建名字。
+  4. 内建名字；
+  5. **推导式内部的循环变量**（只在该推导式内部有效）。
+
+★★ 2026-12-15：第 5 条是补上的一个**模型错误**。原来把所有 Store 名
+（含 ListComp/SetComp/DictComp/GeneratorExp 的 target）一律收进「本函数
+绑定集合」，于是:
+
+    closes = [float(b.c) for b in bars]     # b 只活在这个推导式里
+    ...
+    table[int(b.ts)] = ...                  # 4000 行后，b 根本不存在
+
+后一处被判成「b 已绑定」→ 门禁对真实的 NameError 完全失明（engine.py
+的通道重算回调就是这样静默失效的）。Python 3 的推导式**自有作用域**，
+target 不许外泄；而推导式内部对 target 的使用仍然是合法的，所以
+`_loads` 也要带着推导式作用域往下走（两处必须成对改）。
+
+已知**未**建模的同类作用域：lambda 的形参（`lambda t: t.x` 里的 t 仍会
+被收进函数级绑定集合 —— 只会漏报，不会误报；见 tests 里那条反自证）。
 
 保守的地方：只要本函数**任何位置**（含嵌套函数内）赋值过这个名字，
 就算有定义 —— 宁可漏报，不许误报。所以它抓不到「在 if 分支里才赋值」
@@ -46,6 +63,33 @@ import builtins
 import sys
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
+
+#: 自带作用域的推导式节点。target 只在这**一个表达式**内部有效。
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp,
+                   ast.GeneratorExp)
+
+
+def _comp_parts(node: ast.AST) -> List[ast.AST]:
+    """推导式里**仍属于外层作用域**的部分（不含各 generator 的 target）。"""
+    parts: List[ast.AST] = []
+    for gen in node.generators:
+        parts.append(gen.iter)
+        parts.extend(gen.ifs)
+    if isinstance(node, ast.DictComp):
+        parts.extend([node.key, node.value])
+    else:
+        parts.append(node.elt)
+    return parts
+
+
+def _target_names(node: ast.AST) -> Set[str]:
+    """赋值目标绑定的名字（支持 `for (a, b) in ...` 这种解包）。"""
+    if isinstance(node, ast.Name):
+        return {node.id}
+    out: Set[str] = set()
+    for child in ast.iter_child_nodes(node):
+        out |= _target_names(child)
+    return out
 
 
 def _module_globals(tree: ast.Module) -> Set[str]:
@@ -90,6 +134,15 @@ def _bindings(nodes, prune_functions: bool) -> Set[str]:
     todo = list(nodes)
     while todo:
         n = todo.pop()
+        if isinstance(n, _COMPREHENSIONS):
+            # ★★ 2026-12-15：推导式**自有作用域**。`[b.c for b in bars]`
+            #   里的 b 只活在那一个表达式内部，收进「本函数绑定过 b」
+            #   就会让同函数里任何地方的 b 都算「已定义」——实测让
+            #   engine.py 的一处真实 NameError 完全隐形。
+            #   `:=`（NamedExpr）绑定在外层，所以 iter/ifs/elt 仍要遍历，
+            #   只跳掉各 generator 的 target。
+            todo.extend(_comp_parts(n))
+            continue
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(n.name)
             if prune_functions:
@@ -118,12 +171,38 @@ def _loads(func: ast.AST) -> Dict[str, int]:
 
     ★ 报使用行而不是 `def` 行：一个 200 行的函数只说「第 6451 行有问题」
       等于没说，人还得自己找。
+    ★★ 2026-12-15：推导式内部的循环变量**在这个推导式里是已定义的**
+      （`[b.c for b in bars]` 的 b 完全合法），但那不代表它在函数里
+      也绑定了。所以这里带着「当前推导式作用域内已绑定的名字」往下走，
+      与 `_bindings` 的 target 不外泄**成对**：只改一边，要么误报一片
+      （推导式里的 b 被报未定义），要么回到原来的失明状态。
     """
     out: Dict[str, int] = {}
-    for n in ast.walk(func):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
-            if n.id not in out or n.lineno < out[n.id]:
-                out[n.id] = n.lineno
+
+    def walk(node: ast.AST, in_expr: Set[str]) -> None:
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id not in in_expr:
+                if node.id not in out or node.lineno < out[node.id]:
+                    out[node.id] = node.lineno
+            return
+        if isinstance(node, _COMPREHENSIONS):
+            local = set(in_expr)
+            for gen in node.generators:
+                # 第一个 iter 在外层求值、后面的 iter 看得见前面的 target：
+                # 统一按「已绑定」往下走 —— 宁可漏报，不许误报。
+                walk(gen.iter, local)
+                local |= _target_names(gen.target)
+                for cond in gen.ifs:
+                    walk(cond, local)
+            body = ((node.key, node.value) if isinstance(node, ast.DictComp)
+                    else (node.elt,))
+            for part in body:
+                walk(part, local)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk(child, in_expr)
+
+    walk(func, set())
     return out
 
 

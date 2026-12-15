@@ -128,6 +128,11 @@ CREATE TABLE IF NOT EXISTS pending_theses (
     next_bar_ts    INTEGER NOT NULL DEFAULT 0,
     -- 成交与出场的事实（引擎侧写，状态机侧只读）
     filled_ts       INTEGER NOT NULL DEFAULT 0,
+    -- ★★ 2026-12-15：这一列现在是 Thesis.fill_price 的落库位 ——
+    --   **R 宽度与惊喜K基准的锚点**（以前 R 只认 order_price，而成交价
+    --   在 F2 修好之后就不再等于计划价了：实测 78115.69 vs 78115.12）。
+    --   写入方只有 set_fill()（first-wins，交易所回报的成交价）；
+    --   读回来由 thesis_of() 搬进 Thesis。0 = 还没有成交事实。
     filled_price    REAL NOT NULL DEFAULT 0,
     exit_ts         INTEGER NOT NULL DEFAULT 0,
     exit_price      REAL NOT NULL DEFAULT 0,
@@ -192,7 +197,28 @@ CREATE TABLE IF NOT EXISTS pending_theses (
     --   不落库的后果与 T189 那次一模一样：引擎每根 K 都从行重建 Thesis，
     --   少一列就退回默认 0 —— 规则**静默失效**，不报错、不告警。
     invalid_close_price REAL NOT NULL DEFAULT 0,
-    postfill_stall_bars INTEGER NOT NULL DEFAULT 0
+    postfill_stall_bars INTEGER NOT NULL DEFAULT 0,
+    -- ★★★ T266（2026-12-14）：「15m回调通道多」的执行语义。
+    --
+    --   前三列是**形态配置**（谁配了谁生效，空串/0 = 未配置）；
+    --   后三列是**运行时状态**（成交之后才写），必须与状态机一一对应 ——
+    --   引擎每根 K 都用 `thesis_of(row)` 重建 Thesis，少一列就退回 0：
+    --   · 破位止损价丢了 → 仓位裸着开在交易所上（而"止损消失"在日志里
+    --     和"没到条件"长得一样）；
+    --   · 破位锚点丢了 → 永远数不到第 3 根 5m，有效跌破静默变回"死扛"。
+    --   这两件事都是本项目反复出事的形状，所以宁可多三列。
+    -- ★★ 2026-12-15（接线）：通道失效线。计划侧的唯一载体是
+    --   evidence['invalid_price']，由 to_thesis() 搬进 Thesis.chan_level。
+    --   不落库的后果：引擎每根 K 都用 thesis_of(row) 重建 Thesis，
+    --   少一列就退回 0 →「3 根 5m 确认有效跌破」与「low_stop 破位止损」
+    --   两条出场静默失效（实测 0 次触发），而「没触发」和「没到条件」
+    --   在日志里长得一样。
+    chan_level       REAL NOT NULL DEFAULT 0,
+    chan_exit_mode   TEXT NOT NULL DEFAULT '',
+    chan_horizon_bars INTEGER NOT NULL DEFAULT 0,
+    chan_stop_price  REAL NOT NULL DEFAULT 0,
+    chan_break_ts    INTEGER NOT NULL DEFAULT 0,
+    chan_confirm_ts  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS pending_thesis_actions (
@@ -222,7 +248,24 @@ FIELDS = ("kind", "direction", "family", "order_price", "stop_price",
           "chase_step_pts", "chase_max_pts", "chase_base_price",
           "chase_every_bars",
           # ★★ 2026-12-14：平仓后两条规则的参数，同样必须落库（同上）。
-          "invalid_close_price", "postfill_stall_bars")
+          "invalid_close_price", "postfill_stall_bars",
+          # ★★ T266：「15m回调通道多」的六列（三条配置 + 三条运行时状态），
+          #   同一个理由必须落库 —— 见 SCHEMA 里那一段注释。
+          "chan_level", "chan_exit_mode", "chan_horizon_bars",
+          "chan_stop_price", "chan_break_ts", "chan_confirm_ts",
+          # ★★ 2026-12-15：**实际成交价**（R 宽度 / 惊喜K基准的锚点）。
+          #
+          #   它原来是「只由 set_fill 写、不进 FIELDS」的列。现在进 FIELDS
+          #   是为了让 row_of() → add_if_new() 这条**插入**路径也带上它
+          #   （否则新行的这一列只靠 NOT NULL DEFAULT 0 兜着，读的人看不出
+          #   「这里本该有一个事实」）。
+          #
+          #   ★ 但 UPDATE 侧绝不能照抄 excluded —— 状态机那侧的 thesis 是
+          #     **上一轮**从库里读出来的（fill_price 可能是 0），而成交事实
+          #     由 set_fill 单独写。照抄就等于「下一轮 upsert 把成交价抹成 0」，
+          #     于是 R 宽度悄悄退回计划价、而且不报错。所以
+          #     upsert_thesis() 对这一列用的是「0 不覆盖非 0」的写法。
+          "filled_price")
 
 
 def is_priced_row(row) -> bool:
@@ -477,7 +520,45 @@ class PendingThesisStore:
                  "invalid_close_price REAL NOT NULL DEFAULT 0"),
                 ("postfill_stall_bars",
                  "ALTER TABLE pending_theses ADD COLUMN "
-                 "postfill_stall_bars INTEGER NOT NULL DEFAULT 0")):
+                 "postfill_stall_bars INTEGER NOT NULL DEFAULT 0"),
+                # ★★ T266（2026-12-14）：「15m回调通道多」的执行语义。
+                #   与上面几条同款 —— SCHEMA 只对新库有效，生产库那张表
+                #   早就存在，必须显式 ALTER；`upsert_thesis` 的 SQL 一旦
+                #   引用这几列就会「表里没这列」抛错，而那个抛错发生在
+                #   下单路径上，会变成每轮一条 ERROR。
+                #
+                #   ★ 老行补列后的取值是「未配置 / 没有运行时状态」，
+                #     也就是补列之前的行为（这些规则只在 kind 对上时生效）——
+                #     向后兼容，不会把别的形态的老计划判错。
+                # ★★ 2026-12-15（接线）：通道失效线。不补列 → upsert_thesis 的
+                #   SQL 引用它时「表里没这列」抛错，而抛错发生在下单路径上。
+                ("chan_level",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "chan_level REAL NOT NULL DEFAULT 0"),
+                ("chan_exit_mode",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "chan_exit_mode TEXT NOT NULL DEFAULT ''"),
+                ("chan_horizon_bars",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "chan_horizon_bars INTEGER NOT NULL DEFAULT 0"),
+                ("chan_stop_price",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "chan_stop_price REAL NOT NULL DEFAULT 0"),
+                ("chan_break_ts",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "chan_break_ts INTEGER NOT NULL DEFAULT 0"),
+                ("chan_confirm_ts",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "chan_confirm_ts INTEGER NOT NULL DEFAULT 0"),
+                # ★★ 2026-12-15：实际成交价（Thesis.fill_price 的落库位）。
+                #   这一列在 SCHEMA 里一直有，但它现在进了 FIELDS —— 也就是
+                #   upsert_thesis 的 INSERT 列清单会引用它。真有一个比它更老
+                #   的库（11-25 之前建的），那条 SQL 就会「表里没这列」抛错，
+                #   而抛错发生在下单路径上 = 每轮一条 ERROR。所以 ALTER 与
+                #   SQL 成对补齐，和上面几列同一个规矩。
+                ("filled_price",
+                 "ALTER TABLE pending_theses ADD COLUMN "
+                 "filled_price REAL NOT NULL DEFAULT 0")):
             if _col not in have:
                 self._conn.execute(_ddl)
                 self._conn.commit()
@@ -817,7 +898,23 @@ class PendingThesisStore:
         """
         cols = ", ".join(FIELDS)
         marks = ", ".join("?" for _ in FIELDS)
-        sets = ", ".join("%s=excluded.%s" % (f, f) for f in FIELDS)
+        # ★★ 2026-12-15：`filled_price` 的 UPDATE 语义必须是「0 **不**覆盖非 0」。
+        #
+        #   理由（这是一个会静默发生的丢事实）：这一列由 `set_fill()` 单独写
+        #   （成交回报，first-wins），而引擎同一轮里还会 `upsert_thesis()` 一次。
+        #   那次 upsert 的 thesis 是**读到 set_fill 之前**那一版库行重建的，
+        #   `fill_price` 还是 0。如果这里照抄 `excluded.filled_price`，
+        #   成交价当场被抹成 0 —— 而这不会报错：R 宽度只是悄悄退回计划价，
+        #   保本棘轮的 1R 与记账 net_r 的分母同时变回旧口径。
+        #
+        #   ★ 只对这一个字段特殊处理，不是通用规则：别的字段的 0 都是真值
+        #     （「没配」「没抬价」），必须能写回去。
+        _keep_nonzero = ("filled_price",)
+        sets = ", ".join(
+            ("%s=CASE WHEN excluded.%s > 0 THEN excluded.%s"
+             " ELSE pending_theses.%s END" % (f, f, f, f))
+            if f in _keep_nonzero else "%s=excluded.%s" % (f, f)
+            for f in FIELDS)
         extra = ("state", "next_index", "next_bar_ts", "armed_at_bar",
                  "armed_at_sub_ts",
                  # ★ HORIZON-1（2026-12-02）：挂单存活时间闸改用分钟口径。
@@ -1320,6 +1417,16 @@ def row_of(thesis, *, state: str, next_index: int,
            armed_bar_ts: Optional[int] = None,
            fill_bar_ts: int = 0,
            armed_ref_close: Optional[float] = None,
+           # ★★ T266：「15m回调通道多」的三条**运行时**状态。
+           #
+           #   ★ 为什么是显式参数而不是从 thesis 上读：这三个值是状态机这一轮
+           #     **刚算出来的**（`RunResult.chan_*`），而入参 thesis 是**上一轮**
+           #     重建的对象。从 thesis 读 = 每轮写回旧值，破位止损永远挂不上、
+           #     确认根数永远是 0，而且不报错。
+           #   None = 「这一轮没交出新值」→ 退回 thesis 上的值（老调用点/测试桩）。
+           chan_stop_price: Optional[float] = None,
+           chan_break_ts: Optional[int] = None,
+           chan_confirm_ts: Optional[int] = None,
            bar_ts: int = 0, ambiguous: bool = False,
            note: str = "") -> Dict[str, Any]:
     """把 `Thesis` + 游标拼成一行。字段名与 `FIELDS` 一一对应。
@@ -1358,6 +1465,27 @@ def row_of(thesis, *, state: str, next_index: int,
             getattr(thesis, "invalid_close_price", 0.0) or 0.0),
         "postfill_stall_bars": int(
             getattr(thesis, "postfill_stall_bars", 0) or 0),
+        # ★★ T266：「15m回调通道多」的六列。
+        #   前三个跟着 thesis（形态配置），后三个优先用**本轮算出来的**值。
+        #   ★ 2026-12-15：chan_level 是**计划侧**的通道线（不是运行时状态），
+        #     原样落库；不写它 → 重启后破位判据的 level 变成 0。
+        "chan_level": float(getattr(thesis, "chan_level", 0.0) or 0.0),
+        "chan_exit_mode": str(getattr(thesis, "chan_exit_mode", "") or ""),
+        "chan_horizon_bars": int(
+            getattr(thesis, "chan_horizon_bars", 0) or 0),
+        "chan_stop_price": float(
+            (getattr(thesis, "chan_stop_price", 0.0) or 0.0)
+            if chan_stop_price is None else chan_stop_price),
+        "chan_break_ts": int(
+            (getattr(thesis, "chan_break_ts", 0) or 0)
+            if chan_break_ts is None else chan_break_ts),
+        "chan_confirm_ts": int(
+            (getattr(thesis, "chan_confirm_ts", 0) or 0)
+            if chan_confirm_ts is None else chan_confirm_ts),
+        # ★★ 2026-12-15：**实际成交价**（Thesis.fill_price → 库列 filled_price）。
+        #   ★ 它**不是**这一轮新算出的事实，而是上一轮 set_fill 写下的那一个，
+        #     所以这里只是「原样带过去」，且 upsert 侧做了「0 不覆盖非 0」。
+        "filled_price": float(getattr(thesis, "fill_price", 0.0) or 0.0),
         "state": state, "next_index": int(next_index),
         "next_bar_ts": int(next_bar_ts or 0),
         "armed_at_bar": armed_at_bar, "armed_at_sub_ts": armed_at_sub_ts,
@@ -1391,6 +1519,22 @@ def thesis_of(row: Dict[str, Any]):
         # ★★ 2026-12-14：原样重建，少接一个就退化成「规则不存在」
         invalid_close_price=float(row.get("invalid_close_price") or 0.0),
         postfill_stall_bars=int(row.get("postfill_stall_bars") or 0),
+        # ★★ T266：「15m回调通道多」六列。
+        #   ★ 三条运行时状态不接回来，状态机每轮都从 0 开始：破位止损消失、
+        #     5m 确认永远数不到第 3 根 —— 而且"没生效"和"没到条件"长得一样。
+        #   ★ 2026-12-15：chan_level 不接回来 → 破位判据的 level 恒 0 →
+        #     「3 根 5m 确认」与「low_stop」两条出场静默失效（老行是 0，
+        #     由 thesis.run() 回退 invalid_close_price，行为不变）。
+        chan_level=float(row.get("chan_level") or 0.0),
+        chan_exit_mode=str(row.get("chan_exit_mode") or ""),
+        chan_horizon_bars=int(row.get("chan_horizon_bars") or 0),
+        chan_stop_price=float(row.get("chan_stop_price") or 0.0),
+        chan_break_ts=int(row.get("chan_break_ts") or 0),
+        chan_confirm_ts=int(row.get("chan_confirm_ts") or 0),
+        # ★★ 2026-12-15：实际成交价。不接回来 = 重建出来的 thesis 里
+        #   入场价永远等于挂单价 → R 宽度 / 惊喜K基准在**每一轮**都锚在
+        #   计划价上（回放里看不出来，因为回放的 thesis 本来就没落库）。
+        fill_price=float(row.get("filled_price") or 0.0),
         family=row["family"])
 
 
@@ -1417,4 +1561,19 @@ def progress_of(row: Dict[str, Any]) -> Dict[str, Any]:
             #   0 表示「还没成交」或「老行」——`step()` 会继续退回推断，
             #   所以补列前后行为一致，只是新行开始用精确值。
             "fill_bar_ts": int(row.get("fill_bar_ts") or 0),
+            # ★★ 2026-12-15：通道线（计划侧配置，不是运行时状态）。
+            #   step() 不消费它（Thesis 由 thesis_of(row) 重建时已经带上），
+            #   这里原样交出去是为了「库 → 游标」这条链不丢字段、便于对账；
+            #   缺列的老行补 0，行为与补列之前一致。
+            "chan_level": float(row.get("chan_level") or 0.0),
+            # ★★ T266：「15m回调通道多」的三条运行时状态。
+            #   0 = 老行 / 没发生过（破位止损没挂、没有待确认的破位）。
+            "chan_stop_price": float(row.get("chan_stop_price") or 0.0),
+            "chan_break_ts": int(row.get("chan_break_ts") or 0),
+            "chan_confirm_ts": int(row.get("chan_confirm_ts") or 0),
+            # ★★ 2026-12-15：实际成交价（R 宽度锚点）。
+            #   `step()` 本身不消费它（Thesis 由 thesis_of(row) 重建时已经
+            #   带上），这里原样交出去是为了「库 → 游标」这条链不静默丢字段
+            #   —— 与 chan_level 同一个理由：丢字段时没有任何东西会报错。
+            "filled_price": float(row.get("filled_price") or 0.0),
             "armed_ref_close": row["armed_ref_close"]}

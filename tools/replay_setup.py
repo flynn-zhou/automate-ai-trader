@@ -83,7 +83,6 @@ GRID = {
     "stop_frac": (0.25, 0.50),
     "stop_basis": ("15m", "1h"),
     "stop_bars": (1, 2),
-    "min_stop_pct": (0.0, 0.2, 0.4, 0.6),
     "max_hold": (4, 8, 16),
 }
 
@@ -107,8 +106,6 @@ def main() -> int:
     ap.add_argument("--stop-basis", choices=("15m", "1h"), default="15m")
     ap.add_argument("--stop-bars", type=int, default=2)
     ap.add_argument("--stop-frac", type=float, default=0.25)
-    ap.add_argument("--min-stop-pct", type=float, default=0.0,
-                    help="止损距离小于这个百分比就丢掉（%%），用来筛掉噪声信号")
     ap.add_argument("--no-precondition", action="store_true")
     ap.add_argument("--fee", type=float, default=R.DEFAULT_FEE_PCT)
     ap.add_argument("--sweep", action="store_true")
@@ -127,8 +124,7 @@ def main() -> int:
     base = R.Params(direction=args.direction,
                     require_precondition=not args.no_precondition,
                     stop_basis=args.stop_basis, stop_bars=args.stop_bars,
-                    stop_frac=args.stop_frac,
-                    min_stop_pct=args.min_stop_pct)
+                    stop_frac=args.stop_frac)
     sigs = R.find_signals(bars, base)
     s = R.summarize(sigs, args.fee)
 

@@ -1,7 +1,7 @@
 """MPIN v2 生产模块的口径测试（2026-12-14，口径见 reports/mpin_v2_2026-12-13.md）。
 
 用例对应本轮踩过的坑：
-  1. ATR 止损的下限是「推远」不是「收紧」，且做空是严格镜像（§1.5）
+  1. 止损距离 = 候选取最远（无下限兜底），且做空是严格镜像（§1.5）
   2. 无未来函数：截断到成交根重算，信号必须逐位重现（§3.1）
   3. kind / 止盈豁免 / 启用集合三者不许漂移（§6.7、§9）
   4. 启用集合里的每个 kind 都必须真有探测器（T261 那个 KeyError 地雷）
@@ -45,27 +45,50 @@ def _bars():
     return out
 
 
-def test_resolve_stop_floor_only_widens():
-    """§1.5：止损 = max(近 3 根最大 ATR, 0.21%)。下限只会把止损推远。"""
-    stop, src = MP.resolve_stop(100.0, "up", 0.10, 0.21)
-    assert src == "floor"
-    assert abs(stop - (100.0 - 0.21)) < 1e-9, stop
-    stop, src = MP.resolve_stop(100.0, "up", 1.00, 0.21)
+def test_resolve_stop_takes_the_farthest():
+    """§1.5：止损距离 = 候选取**最远**的那个，**没有下限兜底**。
+
+    ★★ 2026-12-14 用户裁决：「DEFAULT_MIN_STOP_PCT 从全系统删除！！！！」
+      本用例原来叫 `test_resolve_stop_floor_only_widens`，断言的是
+      「max(结构振幅, 0.21%)，下限只会把止损推远」。那个下限把 0.21%~0.79%
+      的结构止损全部顶平，杠杆因此恒等于 25x —— 已整个删除（不是改 0）。
+      现在：结构说多宽就是多宽，窄止损**不会被拉宽**（杠杆随之变高）。
+    """
+    # 只有一个候选：原样使用（0.10 不会被任何下限顶宽）
+    stop, src = MP.resolve_stop(100.0, "up", 0.10)
+    assert src == "atr"
+    assert abs(stop - 99.90) < 1e-9, stop
+    # 更宽的振幅同样原样使用
+    stop, src = MP.resolve_stop(100.0, "up", 1.00)
     assert src == "atr"
     assert abs(stop - 99.00) < 1e-9, stop
-    stop, src = MP.resolve_stop(100.0, "up", None, 0.21)
-    assert src == "floor"
-    assert abs(stop - 99.79) < 1e-9, stop
+    # 上一次买点附近的极值更远 -> 取它（用户 2026-12-14 的二次入场口径）
+    stop, src = MP.resolve_stop(100.0, "up", 0.10, prev_extreme=99.5)
+    assert src == "prev_extreme"
+    assert abs(stop - 99.50) < 1e-9, stop
+    # 通道位更远 -> 取它
+    stop, src = MP.resolve_stop(100.0, "up", 0.10, prev_extreme=99.5,
+                                channel_level=99.0)
+    assert src == "channel"
+    assert abs(stop - 99.00) < 1e-9, stop
+    # 三个候选都拿不到正距离 -> 明确报错，**不许**退回某个下限
+    with pytest.raises(ValueError):
+        MP.resolve_stop(100.0, "up", 0.0)
+    with pytest.raises(ValueError):
+        MP.resolve_stop(100.0, "up", None)
 
 
 def test_resolve_stop_short_is_mirror():
     """做空必须与做多严格镜像（方向搞反是 §6.1 记过的坑）。"""
-    stop, src = MP.resolve_stop(100.0, "down", 0.10, 0.21)
-    assert src == "floor"
-    assert abs(stop - 100.21) < 1e-9, stop
-    stop, src = MP.resolve_stop(100.0, "down", 1.00, 0.21)
+    stop, src = MP.resolve_stop(100.0, "down", 0.10)
+    assert src == "atr"
+    assert abs(stop - 100.10) < 1e-9, stop
+    stop, src = MP.resolve_stop(100.0, "down", 1.00)
     assert src == "atr"
     assert abs(stop - 101.00) < 1e-9, stop
+    stop, src = MP.resolve_stop(100.0, "down", 0.10, prev_extreme=100.5)
+    assert src == "prev_extreme"
+    assert abs(stop - 100.50) < 1e-9, stop
 
 
 def test_no_lookahead_by_truncation():
@@ -164,13 +187,17 @@ def test_weak_filter_cannot_fire_before_fill():
     assert sigs, "没有信号，测试无意义"
     assert not any(s.weak_blocked for s in sigs), "弱化过滤器居然拦到了东西，说明入场结构变了，先复核口径"
     for s in sigs[:400]:
-        line = MP.entry_line_at(series, s.fill_i, s.side, P)
+        line = MP.entry_line_at(series, s.fill_i, s.side, P, bars)
         assert line is not None
-        # 挂单价必然在「成交才判失效」的那条浅线之外：这就是过滤器结构上不生效的原因
+        # ★ 2026-12-14 口径变更：挂单价 = 第 fill_i-1 根的 ema144 本身（偏移 0）。
+        #   旧断言是「line 必须高于 e144」，那是在偏移 = 1.0×平均ATR 时的契约；
+        #   现在偏移归零，line 就等于前一根的 ema144，可能与成交根的 ema144 有
+        #   微小先后差，所以断言改成对着**前一根**比。
+        prev = s.fill_i - 1
         if s.is_long:
-            assert line > s.e144, (line, s.e144)
+            assert abs(line - series.e144[prev]) < 1e-6, (line, series.e144[prev])
         else:
-            assert line < s.e169, (line, s.e169)
+            assert abs(line - series.e169[prev]) < 1e-6, (line, series.e169[prev])
 
 def test_consecutive_loss_pause_by_kind():
     """连亏暂停阈值按 kind 覆盖，且绝不许污染其它形态（v2 文档 §4 / §9）。

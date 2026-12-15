@@ -2,7 +2,9 @@
 """守卫状态机（《下单与守卫_运行规则.md》§7 / §8 / §10）。"""
 from __future__ import annotations
 
+import ast
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -486,10 +488,46 @@ def test_回撤止盈参数非法时不许误触发():
     assert trail_tp(p, 101.3, 0.0)[0] is False
 
 
-def test_回撤止盈默认参数就是文档里那两个值():
-    """默认值是策略参数，被悄悄改掉等于改了策略。"""
-    assert TRAIL_ACTIVATE_PCT == 0.4
-    assert TRAIL_GIVEBACK == 0.34
+def test_轨迹止盈当前只有纯函数形态_生产里没有调用点():
+    """★ 2026-12-15 用户裁决 C：这条参数**当前没有任何生产消费者**。
+
+    原断言是 `TRAIL_ACTIVATE_PCT == 0.4`（"默认值是策略参数，被悄悄改掉
+    等于改了策略"）。问题在于那个前提不成立：
+
+      · `engine.py:7611`：「2026-12-07: trail_tp 的 import 已删 ——
+        人工仓不再用 MFE 回撤止盈」；
+      · 生产里真正在跑的移动止损是 `tcfg.trail_after_r = 1.5`
+        （单位是 **R 倍数**，不是入场价百分比，见 engine.py:16524）。
+
+    所以那个 0.4 / 1.2 之争从来不影响实盘 —— 钉住一个数字，等于让死参数
+    继续冒充"策略参数"。改成钉它真正该负责的两件事：
+
+      1) 纯函数契约（研究脚本仍可能用）：门槛为正、回吐比例在合理区间；
+      2) `ai_trader/` 生产代码里**没有调用点** —— 一旦有人把它接回生产，
+         这条会红，**那时**才需要重新讨论该取 0.4 还是 1.2。
+    """
+    # 1) 纯函数契约
+    assert TRAIL_ACTIVATE_PCT > 0
+    assert 0.0 < TRAIL_GIVEBACK < 0.5
+
+    # 2) 生产无调用点。★ 必须走 AST，不能扫文本：policy.py 的模块文档字符串
+    #    里就写着 `trail_tp(activate_pts=...)`（讲用法），扫文本会把它当调用点。
+    root = Path(__file__).resolve().parents[1] / "ai_trader"
+    offenders = []
+    for path in root.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            name = getattr(fn, "id", None) or getattr(fn, "attr", None)
+            if name == "trail_tp":
+                offenders.append("%s:%d" % (path.relative_to(root), node.lineno))
+    assert not offenders, (
+        "生产代码里重新出现了 trail_tp 调用点：%s\n"
+        "说明有人把它接回生产了 —— 这时必须重新裁决 TRAIL_ACTIVATE_PCT 的取值"
+        "（当前是 1.2，2026-12-13 用户改的；原值 0.4 会抢在 600 点尖峰之前触发）。"
+        % offenders)
 
 
 # ------------------------------------------------ 同一仓位只许减仓一次（11-30）

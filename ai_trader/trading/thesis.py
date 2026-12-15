@@ -94,6 +94,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import break_rules as _br
+from . import chan_pb_long as _chan_pb
 
 # ---------------------------------------------------------------- 口径常量
 
@@ -195,6 +196,46 @@ VOID_CLOSE_REASON = "mpin_void_close"
 STALL_REASON = "mpin_time_stall"
 
 # ════════════════════════════════════════════════════════════════════
+# ★★★ T266（2026-12-14）：「15m回调通道多」的**执行语义**
+#
+#   计划是别人产的，这里只负责「成交之后怎么管」。四条口径是策略定稿的
+#   一部分，**不能近似**（见 reports/chan_pb_long_params_2026-12-14.md §1.4）：
+#
+#     ① 有效跌破 = **15m 收盘跌破通道 + 3 根 5m 收盘仍在其外** → 平在确认那根
+#        5m 的收盘价。单根 15m 越界只是「标记待确认」，不是平仓信号。
+#     ② 破位不砸收盘（chan_exit_mode="low_stop"）：**成交当根**收盘就越界时
+#        不平，改挂「成交当根最低价」的止损，后续触到那个价才市价平。
+#     ③ 时间熔断 48h = **192 根 15m**，从成交根起算，到点按当根收盘平。
+#     ④ 每根 15m 收盘撤单重挂：未成交的计划按新通道重算挂单价；重算价
+#        已不是「价格下方的通道回踩位」→ 买点失效，直接撤单作废。
+#
+#   ★ 为什么全部按 kind 关门：这四条里的 ① 与 ② 会**替换**掉两条既有通用
+#     规则（invalid_close_price 的单根越界即平、EXIT-1 的回抽离场）。
+#     不开门就是静默改掉 MPIN / 反包K 的出场分布，而那种改动不会报错。
+# ════════════════════════════════════════════════════════════════════
+
+#: 这条策略的 kind。★ **唯一来源**是 chan_pb_long.KIND，这里只是转出口：
+#: kind 字符串在两处各写一份时，改一处另一处的规则就静默失效（本模块的老坑）。
+CHAN_PB_KIND: str = _chan_pb.KIND
+
+#: 有效跌破要几根 **5m** 收盘连续在外（用户口径：「3 根 5m 仍在其外」）。
+CHAN_CONFIRM_BARS: int = 3
+
+#: 破位后的离场方式（见 Thesis.chan_exit_mode 上的长注释）。
+CHAN_EXIT_LOW_STOP = "low_stop"   # 不砸收盘：改挂「破位当根最低价」止损
+CHAN_EXIT_CLOSE = "close"         # 成交当根收盘越界就按收盘平（对照口径）
+
+#: 时间熔断：48 小时 = **192 根 15m**（用户 2026-12-14 定稿）。
+CHAN_HORIZON_BARS: int = 192
+
+#: 归因用的 reason 字符串 —— 按 close_reason 聚合滑点与笔数全靠它们，
+#: 换成散文就只能正则匹配中文（T223 的教训）。
+CHAN_BREAK_REASON = "chan_effective_break"          # 3 根 5m 确认后的有效跌破
+CHAN_BREAK_STOP_REASON = "chan_break_low_stop"      # 破位当根最低价止损被打
+CHAN_HORIZON_REASON = "chan_time_horizon"           # 48h 熔断
+CHAN_BUY_POINT_GONE_REASON = "chan_buy_point_gone"  # 重算后买点失效 → 撤单作废
+
+# ════════════════════════════════════════════════════════════════════
 # ★★★ state 与 net_r 是两个轴，不是一个（T246，2026-12-12 定死）
 #
 #   这里记的是**结局归因**：哪条规则结束了这条计划。
@@ -266,6 +307,141 @@ def triggers_when_price_falls(direction: str, order_type: str) -> bool:
     if order_type == ORDER_STOP:
         return direction == DOWN
     return direction == UP
+
+
+# ════════════════════════════════════════════════════════════════════
+# 成交判定：**唯一实现**（2026-12-15）
+#
+# 以前「这一根能不能成交」散在三个地方，每处各写一遍：
+#   ① 挂单锚点闸 —— `run()` 里 sb_ts <= armed_at_sub_ts / ts <= armed_bar_ts
+#   ② 方向触发   —— `Thesis.fill_condition()` 里 bar.l <= price / bar.h >= price
+#   ③ 成交价     —— `_entry_ref_price()` 里 min/max(bar.o, price)
+# 而研究侧 `tools/bt_multipin.py` 又抄了一整份 ①②③，抄的时候**漏了 ①**
+# （从确认根自己开始扫）。后果不是报错，是「回测 29 笔可成交、生产 19 笔」：
+# 成交根 == 确认根 的那 10 条信号在生产里永远进不来，其中一笔是唯一的
+# 大赢家（+1525U，2026-08-19 16:30）。
+#
+# 所以这几个函数是这一层的**唯一口径**：生产（`run()`）与研究侧
+# （`tools/bt_multipin.py` 等）都调它们，谁都不许再写一份判据。
+# ════════════════════════════════════════════════════════════════════
+
+#: 方向 ↔ 下单侧的唯一一张表（两个方向都由它派生，不许各写一份映射）。
+#:
+#: ★ 为什么要公开 `side_of_direction()`：研究侧（`tools/bt_multipin.py`）
+#:   的 Signal.side 就是 UP/DOWN 这两个字面值（"up"/"down"），而成交判定的
+#:   接口按交易所口径叫 "buy"/"sell"。让每个工具自己写一遍
+#:   `{"up": "buy"}` 就是又开了一份可以漂的映射 —— 映射漂了不会报错，
+#:   只会把买单当卖单判，成交序列换一套。
+_SIDE_OF_DIRECTION = {UP: "buy", DOWN: "sell"}
+_DIRECTION_OF_SIDE = {v: k for k, v in _SIDE_OF_DIRECTION.items()}
+
+
+def side_of_direction(direction: str) -> str:
+    """UP/DOWN → 'buy'/'sell'。与 `_direction_of_side()` 互为逆（同一张表）。"""
+    try:
+        return _SIDE_OF_DIRECTION[direction]
+    except KeyError:
+        raise ValueError("direction 只能是 %r 或 %r，收到 %r"
+                         % (UP, DOWN, direction))
+
+
+def _direction_of_side(side: str) -> str:
+    """'buy'/'sell' → UP/DOWN。side 与 direction 的**唯一**换算点。"""
+    try:
+        return _DIRECTION_OF_SIDE[side]
+    except KeyError:
+        raise ValueError("side 只能是 'buy' 或 'sell'，收到 %r" % (side,))
+
+
+def fill_anchor_ok(armed_ts: Optional[int], bar_ts: int) -> bool:
+    """这一根是否**严格晚于**挂单锚点 —— 成交的第一道闸。**唯一实现**。
+
+    ★ 为什么单独一个函数、而不是只写进 `fill_allowed()`：
+      `thesis.run()` 必须在**算抬价 / 通道重挂之前**就用它 `continue`
+      （挂单锚点那根不许写 `want_price`，否则等于「刚挂上就撤单重挂」），
+      而 `fill_allowed()` 要用**最终那个挂单价**判成交。两处都要这条判据，
+      各写一遍就是一个静默分叉：`<` 与 `<=` 差一个字符，成交序列就换一套，
+      而没有任何测试会告诉你「两份实现开始不一致了」。
+
+    ★ 研究侧的硬闸也调它（`tools/bt_multipin.py`）：任何
+      「成交根 <= 挂单锚点」必须 raise ValueError，**不许** warning ——
+      那是拿收盘之后才知道的挂单价，去成交收盘之前的价格。
+
+    Args:
+        armed_ts: 挂单那一刻（毫秒）。None = 没有锚点（老的调用方，或
+            11-26 之前落库、计划时间戳也丢了的极老行）→ 不判这一闸。
+        bar_ts: 这一根的**开盘时刻**（毫秒）。
+    """
+    if armed_ts is None:
+        return True
+    return int(bar_ts) > int(armed_ts)
+
+
+def _price_touched(side: str, order_type: str, order_price: float,
+                   bar_h: float, bar_l: float) -> bool:
+    """这根 K 的影线有没有「走到」挂单价。方向触发判据的**唯一实现**。
+
+    ★ 看影线（h/l），不看收盘 —— 挂单被走到是 bar 内随时可能发生的事。
+      这一点与**失效**判据正好相反（失效只看收盘，用户：「跟插针有什么
+      关系」），两个口径方向相反，别互相套用。
+
+    ★ 看哪一头由 `triggers_when_price_falls()`（方向+类型）决定。
+      把 side 折回 direction 只发生在 `_direction_of_side()` 一处。
+    """
+    if triggers_when_price_falls(_direction_of_side(side), order_type):
+        return float(bar_l) <= float(order_price)
+    return float(bar_h) >= float(order_price)
+
+
+def _touch_price(side: str, order_price: float, bar_o: float,
+                 falls: bool) -> float:
+    """触发之后**成交在什么价**。**唯一实现**（跳空时取开盘，更优/更差都算）。
+
+    ★ 为什么不能一律用挂单价：跳空时开盘已经在挂单价的另一侧，我们拿到的
+      就是开盘那个价。一律记挂单价 = 把「跳空高开接到的便宜货」和
+      「跳空砸穿才成交的单」都按计划价记，两边都失真。
+    ★ 为什么不能一律用开盘价：盘中触及的时候，开盘价是**还没走到**之前的价格。
+    ★ 方向口径：往下成交（UP+LIMIT / DOWN+STOP）取 min、往上取 max；
+      涨破追多的 STOP 单在跳空高开时取 max(= 开盘)，正是更差的那一侧。
+    """
+    lo = min(float(order_price), float(bar_o))
+    hi = max(float(order_price), float(bar_o))
+    return lo if ((side == "buy") == bool(falls)) else hi
+
+
+def fill_allowed(side: str, order_type: str, order_price: float,
+                 armed_ts: Optional[int], bar_ts: int,
+                 bar_o: float, bar_h: float, bar_l: float) -> Optional[float]:
+    """这一根**能不能**成交。成交判定的唯一实现，研究侧必须 import 它。
+
+    Returns:
+        能成交 → **成交价**（跳空取开盘）；不能 → None。
+
+    ★ 为什么返回价格而不是 bool：判断「能不能」和「成交在哪个价」是同一个
+      决定的两半。拆成两个函数时必然有人只改一边 —— 研究侧自己那一份就是
+      这样漂开的（价格对了、锚点闸丢了），而错的形状是「回测能成交、生产
+      不成交」：不报错，只是少了一笔 +1525U 的赢家。
+
+    逐条语义（与抽取前那两段代码**逐位一致**）：
+
+      ① `bar_ts <= armed_ts` → None。挂单发生在那一根**收盘之后**，这根
+         的 h/l 属于过去。`armed_ts is None` = 没有锚点，不判这一闸。
+      ② 方向触发：往下成交的（UP+LIMIT / DOWN+STOP）看 `bar_l <= order_price`；
+         往上的（UP+STOP / DOWN+LIMIT）看 `bar_h >= order_price`。
+      ③ 成交价见 `_touch_price()`：买 + 下穿 → min(bar_o, order_price)；
+         卖 + 上穿 → max(bar_o, order_price)。
+
+    参数全是**标量**、不碰任何对象：研究侧手上只有 (side, order_type, price,
+    o, h, l, ts)，不必先造一条 Thesis 出来就能用同一份判据。
+    """
+    if not fill_anchor_ok(armed_ts, bar_ts):
+        return None
+    if not _price_touched(side, order_type, order_price, bar_h, bar_l):
+        return None
+    return _touch_price(
+        side, order_price, bar_o,
+        triggers_when_price_falls(_direction_of_side(side), order_type))
+
 
 #: 同根 K 线内既打到止损又打到止盈时，按止损先（保守）。
 STOP_BEFORE_TARGET: bool = True
@@ -420,6 +596,54 @@ class Thesis:
     #: 后两者在重启/增量推进/丢一根 K 线时都会失准，而且失准不报错。
     postfill_stall_bars: int = 0
 
+    # ------------------------------------------- 15m回调通道多（T266，2026-12-14）
+    #: ★★ 破位之后的离场方式。**空串 = 未配置** → 只有 chan_pb 这一条 kind
+    #: 会把它解释成 CHAN_EXIT_LOW_STOP（定稿口径）；其它 kind 恒为空串 =
+    #: 「这条规则完全不参与判定」。
+    #:
+    #: 为什么默认值不直接写成 "low_stop"：默认值写死之后，MPIN / 反包K 那些
+    #: 老行也会带上一套它们根本没有的规则 —— 读库的人会以为这个字段对所有
+    #: 形态都有意义。空串 = 「这条形态没配」，含义唯一，而且由 chan_exit_mode_of()
+    #: 一处解释（别在判定点上再写一遍三元表达式）。
+    chan_exit_mode: str = ""
+    #: 时间熔断，单位**根 15m**（0 = 按 CHAN_HORIZON_BARS = 192 兜底）。
+    #:
+    #: ★ 为什么不用 postfill_stall_bars：那个字段的时钟是**细周期根数**
+    #:   （引擎传 bar_ms=5m），192 根在那里是 16 小时，不是 48 小时。
+    #:   同一件事两个时钟，正是 HORIZON-1 已经吃过一次的亏，所以单独一个字段。
+    chan_horizon_bars: int = 0
+    #: 破位后那张「成交当根最低价」止损的价格（0 = 还没挂上）。
+    #:
+    #: ★ 必须落库：不落库的话重启后这张止损凭空消失，仓位裸着开在交易所上 ——
+    #:   而「什么东西消失」在日志里长得和「没到条件」一模一样。
+    chan_stop_price: float = 0.0
+    #: 「已破位待确认」的锚点：15m 收盘**首次**跌破通道那根的开盘时刻
+    #: （0 = 没有待确认的破位）。
+    chan_break_ts: int = 0
+    #: 5m 连续确认的**第一根**（0 = 计数还没开始）。
+    #:
+    #: ★ 用时间戳而不是计数器：计数器在重启、丢一根 K、缓冲滑动后都会失真，
+    #:   而且失准**不报错**（本模块 FREEZE-1 / CURSOR-1 两次事故的同一个形状）。
+    #:   确认根数一律由「当前 5m 的 ts - 第一根确认的 ts」现算。
+    chan_confirm_ts: int = 0
+    #: ★★★ 2026-12-15（接线）：**通道失效线**（做多 = 下沿，做空 = 上沿）。
+    #:
+    #: 计划侧算出来的就是这个价（plan.evidence['invalid_price']），由
+    #: pending_plan.to_thesis() 原样搬进来；**不要**复用 invalid_close_price ——
+    #: 那个键在状态机里执行的是「单根 15m 收盘越界即平」，而本策略的失效判据
+    #: 是「15m 收盘越界 + 3 根 5m 收盘仍在其外」。两条规则的出场分布完全不同，
+    #: 共用一个字段 = 标签与规则分叉。
+    #:
+    #: 实测（2026-12-15）：计划只把通道线写进 evidence['invalid_price']，
+    #: 而 run() 只读 invalid_close_price → _chan_level == 0 →「3 根 5m 确认
+    #: 有效跌破」与「low_stop 破位止损」两条出场**永不成立**：29 条候选里
+    #: 0 次触发，只剩 48h 熔断（2 次）在兜底 —— 而且不报错。
+    #:
+    #: 0 = 没给通道线（非 chan_pb 形态恒为 0）。历史行/手搓 Thesis 的测试若把
+    #: 通道线写进 invalid_close_price，run() 会在本字段为 0 时回退读它
+    #: （见 _chan_level 那两行）。
+    chan_level: float = 0.0
+
     # ------------------------------------------------------------ S5 现实跟随出场
     #: ★ **保本棘轮**：有利浮盈达到几个 R 时，把止损移到保本价。
     #:
@@ -451,9 +675,29 @@ class Thesis:
     #:   等条件化（已有持仓、已有不利进展）之后的 lift 量出来再议。
     s5_stall_exit: bool = False
 
-    #: ★ 一个 R 的价格宽度（= 入场到止损的距离）。
-    #: 由 `run()` 从 `|order_price - stop_price|` 派生，**不在这里存一份** ——
-    #: 又是「同一件事两个来源」的坑。
+    #: ★★ 2026-12-15（用户裁决）：**实际成交价** —— R 宽度与惊喜K基准的锚点。
+    #:
+    #: 为什么「入场价」要落库，而「R 宽度」仍然不落库：
+    #:   · R 宽度是**派生量**（= |入场 − 止损|），存一份就是「同一件事两个
+    #:     来源」，那种错在库里看不出来；
+    #:   · 入场价是**事实**，而且它的原始来源不在状态机这一侧：生产由引擎
+    #:     按成交回报写进 `pending_theses.filled_price`（`set_fill`，first-wins），
+    #:     状态机每根 K 都用 `thesis_of(row)` 逐字段重建 Thesis —— 不接这一列，
+    #:     重建出来的入场价就永远是挂单价。
+    #:
+    #: ★★ 为什么这个错位以前看不见（必须写下来，否则会被当成「无伤大雅」）：
+    #:   F2（每根 15m 收盘按通道重挂）坏着的时候，成交价恒等于计划价 ——
+    #:   `order_price` 恰好**就是**真实成交价，两个口径的值逐位相同。
+    #:   2026-12-15 重挂修好之后它们分了家（实测成交 78115.69 / 计划 78115.12），
+    #:   R 宽度与惊喜K的基准就同时锚歪了。0.57 点看起来很小，但它是：
+    #:     · 定仓的分母（qty ∝ 1/止损距离）；
+    #:     · 保本棘轮的 1R 尺度（差 0.18% 就少/多算一次「赚到 1R」）；
+    #:     · 记账 net_r 的分母（"这套策略赚不赚"全靠它）。
+    #:
+    #: 0.0 = 没有成交事实（未成交 / 历史行 / 回放没有写库）。
+    #: ★ **回退口径**：`fill_price <= 0` 时一律退回 `order_price` ——
+    #:   唯一实现在 `entry_anchor()` / `r_width()`，别在判定点上再写一遍三元式。
+    fill_price: float = 0.0
 
     # ------------------------------------------------------------ 派生属性
 
@@ -477,16 +721,19 @@ class Thesis:
         return "sell" if self.direction == DOWN else "buy"
 
     def fill_condition(self, bar: Any) -> bool:
-        """本根有没有成交。看影线的哪一头由 `triggers_when_price_falls` 决定。
+        """本根有没有成交（**不带**挂单锚点闸，只是方向触发那一半）。
 
-        ★ 这里必须看影线（h/l），不能看收盘价 —— 挂单被「走到」是 bar 内
-          随时可能发生的事，跟收盘在哪儿无关。这一点和**失效判据**正好相反：
-          失效只看收盘（用户：「跟插针有什么关系」），成交必须看影线
-          （否则明明触及了却算没成交）。两个口径方向相反，别互相套用。
+        ★ 判据本体在 `_price_touched()` —— 成交判定的唯一实现是
+          `fill_allowed()`（锚点闸 + 方向触发 + 成交价）。这个方法留着只是因为
+          「有 bar、有 thesis、没带时间戳」的老调用点还在用（测试、
+          以及任何只想问「影线碰到没」的地方）。
+        ★ 需要判「这一根**能不能真的成交**」时**不要**调它：它不知道
+          挂单发生在什么时候，而「挂单那根及更早的 h/l 属于过去」正是
+          2026-12-15 修掉的那个 bug（研究侧漏了这道闸）。
         """
-        if self.triggers_when_price_falls:
-            return float(bar.l) <= float(self.order_price)
-        return float(bar.h) >= float(self.order_price)
+        return _price_touched(self.side, self.order_type,
+                              float(self.order_price),
+                              float(bar.h), float(bar.l))
 
     def validate(self) -> None:
         """把「价位放反了」这种错挡在门口。
@@ -546,6 +793,59 @@ class Thesis:
             raise ValueError("invalid_close_price 不能为负（0 = 不启用）")
         if self.postfill_stall_bars < 0:
             raise ValueError("postfill_stall_bars 不能为负（0 = 不限）")
+        # ★★ T266：chan_pb 的那几个字段。只校验**取值范围**，不校验几何 ——
+        #   chan_stop_price 是「破位之后才写」的运行时值，构造时通常是 0。
+        if self.chan_exit_mode not in ("", CHAN_EXIT_LOW_STOP, CHAN_EXIT_CLOSE):
+            raise ValueError(
+                "chan_exit_mode 只能是 '' / %r / %r，收到 %r"
+                % (CHAN_EXIT_LOW_STOP, CHAN_EXIT_CLOSE, self.chan_exit_mode))
+        if int(self.chan_horizon_bars or 0) < 0:
+            raise ValueError("chan_horizon_bars 不能为负（0 = 按 192 根兜底）")
+        if float(self.chan_stop_price or 0.0) < 0:
+            raise ValueError("chan_stop_price 不能为负（0 = 还没挂上）")
+        if int(self.chan_break_ts or 0) < 0:
+            raise ValueError("chan_break_ts 不能为负（0 = 没有待确认的破位）")
+        if int(self.chan_confirm_ts or 0) < 0:
+            raise ValueError("chan_confirm_ts 不能为负（0 = 计数没开始）")
+        if float(self.chan_level or 0.0) < 0:
+            raise ValueError(
+                "chan_level 不能为负（0 = 没给通道线；它不等于"
+                " invalid_close_price，见字段注释）")
+        # ★★ 2026-12-15：实际成交价。**只校验非负**，不校验「在止损哪一侧」——
+        #   滑点/跳空能让成交价跑到止损的另一侧（那种单当场就该平），
+        #   构造时拿它当几何错误拦掉，等于把「真实发生的事」判成非法。
+        #   0 是合法哨兵值（= 没有成交事实，退回挂单价）。
+        if float(self.fill_price or 0.0) < 0:
+            raise ValueError("fill_price 不能为负（0 = 还没有成交事实）")
+
+
+def is_chan_pb(thesis: Any) -> bool:
+    """这条预期是不是「15m回调通道多」。
+
+    ★ 全部四条 chan 执行语义都从这里开门。**只认 kind**，不认参数组合：
+      参数组合会把「恰好把 invalid_close_price 配成非 0 的别的形态」
+      卷进这套规则，而那是一次静默的行为变更。
+    """
+    return str(getattr(thesis, "kind", "") or "") == CHAN_PB_KIND
+
+
+def chan_exit_mode_of(thesis: Any) -> str:
+    """chan_broken 之后**怎么走**：low_stop / close / 空串（= 这条形态不用）。
+
+    ★ 这是 chan_exit_mode 的**唯一解释处**。判定点上再写一遍「空串当 low_stop」
+      的三元表达式，就等于有了第二个来源 —— 两处漂开时不会有任何测试发现。
+    """
+    if not is_chan_pb(thesis):
+        return ""
+    mode = str(getattr(thesis, "chan_exit_mode", "") or "")
+    return mode or CHAN_EXIT_LOW_STOP
+
+
+def chan_horizon_bars_of(thesis: Any) -> int:
+    """时间熔断的根数（**15m 根**）。非 chan_pb 恒 0 = 不参与判定。"""
+    if not is_chan_pb(thesis):
+        return 0
+    return int(getattr(thesis, "chan_horizon_bars", 0) or 0) or CHAN_HORIZON_BARS
 
 
 @dataclass(frozen=True)
@@ -752,6 +1052,15 @@ class RunResult:
 
     fill_bar_ts: int = 0
 
+    #: ★★ T266（2026-12-14）：「15m回调通道多」持仓中的三条**运行时**状态。
+    #:
+    #:   它们必须跟着结果返回并落库 —— 引擎每根 K 都用 thesis_of(row) 重建
+    #:   Thesis，不落库就是「每根都从零开始」：破位止损会凭空消失、
+    #:   5m 确认永远数不到第 3 根，而且两边都不报错。
+    chan_stop_price: float = 0.0
+    chan_break_ts: int = 0
+    chan_confirm_ts: int = 0
+
     #: ★★ FREEZE-1：本次推进**退回了会漂移的下标判据**（两条时间戳锚点都缺）。
     #:
     #:   本模块是纯函数、不持有 logger，所以痕迹只能走返回值。
@@ -919,21 +1228,6 @@ def invalidation_verdict(bars: Sequence[Any], i: int, book: LineBook,
     return PENDING, ev
 
 
-def _fill_condition(bar: Any, thesis: Thesis) -> bool:
-    """这笔单在**本根**有没有成交。
-
-    ★ 判定逻辑整个挪到了 `Thesis.fill_condition()` 里，因为成交条件取决于
-      (方向, 订单类型) 两个字段的组合，单看方向会判反：
-        DOWN+LIMIT（反弹到上方卖）→ high ≥ 价
-        DOWN+STOP （跌破下方追空）→ low  ≤ 价
-        UP  +LIMIT（回落到下方买）→ low  ≤ 价
-        UP  +STOP （涨破上方追多）→ high ≥ 价
-      这是用户 2026-11-17 纠正过的地方（三引线是回落接的 LIMIT，
-      EMA 拒绝是跌破追的 STOP），留个薄壳保持调用点不变。
-    """
-    return thesis.fill_condition(bar)
-
-
 def _stop_hit(bar: Any, thesis: Thesis) -> bool:
     if thesis.direction == DOWN:
         return float(bar.h) >= float(thesis.stop_price)
@@ -949,6 +1243,35 @@ def _target_hit(bar: Any, thesis: Thesis) -> bool:
     return float(bar.h) >= float(thesis.target_price)
 
 
+def entry_anchor(thesis: Thesis) -> float:
+    """**实际入场价**：成交价优先，没有成交事实才退回挂单价。
+
+    ★ 为什么必须只有这一份实现：它有三个消费点 ——
+        ① `r_width()`（R 宽度 = 定仓/记账的分母）；
+        ② `_entry_ref_price()`（惊喜K线的基准）；
+        ③ 以后任何读「入场价」的新判定。
+      三处各写一遍 `fill_price or order_price`，就是三份**可以各自漂开**的
+      口径 —— 而它们漂开时不报错、不告警，正是本轮要修的那个形状
+      （F2 修好之前两者恒等，所以错位一直不可见）。
+    """
+    px = float(getattr(thesis, "fill_price", 0.0) or 0.0)
+    if px > 0:
+        return px
+    # 未成交 / 历史行 / 回放没写库 → 退回挂单价（= 加这个字段之前的行为）
+    return float(thesis.order_price)
+
+
+def r_width(thesis: Thesis) -> float:
+    """一个 R 的价格宽度 = |**实际入场价** − 止损价|。
+
+    ★ 唯一实现。它以前只有一句注释（原话：「由 run() 从
+      |order_price - stop_price| 派生，不在这里存一份」），而真正的
+      消费点是保本棘轮 `breakeven_stop()` 里那行 `abs(e - stop_price)` ——
+      注释与实现各指一个价。成交价一偏离计划价，「1R」就同时有两个值。
+    """
+    return abs(entry_anchor(thesis) - float(thesis.stop_price))
+
+
 def _entry_ref_price(thesis: Thesis, bar: Any) -> float:
     """这一根**实际**是在什么价位成交的 —— 惊喜K线判据要用它当基准。
 
@@ -960,14 +1283,22 @@ def _entry_ref_price(thesis: Thesis, bar: Any) -> float:
 
       所以成交那根的基准必须是**成交价**：跳空时按开盘价（更优/更差都算），
       盘中触及按挂单价。
+
+    ★★ 2026-12-15：基准价从 `order_price` 改成 `entry_anchor(thesis)` ——
+      「成交价优先，没有成交事实才退回挂单价」。回放里成交那根传进来的
+      `_fill_thesis.order_price` 本来就是实际成交价，所以回放结果逐位不变；
+      变化的是**生产增量路径**：那一侧的 thesis 由 `thesis_of(row)` 重建，
+      `order_price` 是计划价、`fill_price` 才是交易所回报的成交价。用计划价
+      当基准 = 拿「本来想买的价格」去算「实际赚了多少」，跳空那几笔会虚高。
     """
     o = float(getattr(bar, "o", 0.0) or 0.0)
-    px = float(thesis.order_price)
+    px = entry_anchor(thesis)
     if o <= 0:
         return px
-    if thesis.side == "buy":
-        return min(px, o) if thesis.triggers_when_price_falls else max(px, o)
-    return max(px, o) if thesis.triggers_when_price_falls else min(px, o)
+    # ★ 公式只有一份：`_touch_price()`（与 `fill_allowed()` 同一个）。
+    #   这里多出来的只有「入场锚点取哪个价」——`entry_anchor()` 优先取交易所
+    #   回报的成交价 `fill_price`，那是**成交事实**，不是成交判定。
+    return _touch_price(thesis.side, px, o, thesis.triggers_when_price_falls)
 
 
 def _surprise_hit(thesis: Thesis, bar: Any,
@@ -1062,8 +1393,16 @@ def breakeven_stop(thesis: "Thesis", best_favorable_px: float,
     k = float(getattr(thesis, "s5_breakeven_r", 0.0) or 0.0)
     if k <= 0:
         return None
-    e = float(entry if entry is not None else thesis.order_price)
-    r = abs(e - float(thesis.stop_price))
+    if entry is None:
+        # ★ 2026-12-15：没有显式入场价时，1R 走 `r_width()` 的唯一实现
+        #   （实际成交价优先，回退挂单价）。以前这里默认读 `thesis.order_price`
+        #   —— 生产增量路径上那是**计划价**，与成交价差 0.57 点之后，
+        #   「已赚到 1R」就会被算错（棘轮该不该上移、平不平在保本价）。
+        e = entry_anchor(thesis)
+        r = r_width(thesis)
+    else:
+        e = float(entry)
+        r = abs(e - float(thesis.stop_price))
     if r <= 0:
         return None
     got = (float(best_favorable_px) - e) if thesis.direction == UP \
@@ -1225,7 +1564,10 @@ def run(thesis: Thesis,
         initial_state: str = EXPECTED,
         resume: Optional[Dict[str, Any]] = None,
         kbar: Any = None,
-        fill_bar_ts: int = 0) -> RunResult:
+        fill_bar_ts: int = 0,
+        chan_band: Optional[
+            Callable[[int], Optional[Tuple[float, float, float]]]] = None
+        ) -> RunResult:
     """把一条 thesis 在一段 K 线上跑完，返回终态 + 转换 + 动作。
 
     Args:
@@ -1256,6 +1598,40 @@ def run(thesis: Thesis,
             增量推进（``start_at > 0``）或重启恢复时，本次调用看不到成交那一根，
             锚点就找不到了 —— 所以必须由调用方（引擎知道持仓的 entry_ts）传进来。
             传 0 表示"本次调用会亲眼看到成交"，由状态机自己在成交时记下。
+        chan_band: ★★ T266 用：**通道取值函数**。
+            chan_band(bar_ts) -> (band_lo, band60, band_hi) 或 None。
+            bar_ts 是某根 15m 的**开盘时刻**，返回值必须是「**那根收盘之后**
+            算出来的三条通道值」（含那根自己）—— 与 multipin_plan.entry_line_at
+            用第 j 根的值给第 j+1 根定价同源。
+
+            ★ 为什么是回调而不是传一组数：run() 一次要走完几百根 15m，
+              每根都要用**它自己那根**的通道值；传标量只会让「最后那根」
+              的值污染整段回放（那是最典型的静默错）。
+            ★ 为什么放在这一层：通道要 ema144/ema169，只有调用方（引擎 /
+              回放脚本）手上有 15m 序列；本模块是纯函数，不碰 DB。
+              传 None = 没有通道数据 → 重算与「买点失效」两条**都不判**，
+              退回按计划价成交（宁可粗，不可瞎）。
+            ★ 正式版只有 chan_pb 这一条 kind 会调用它；其它 kind 一个字节不变。
+
+    ### 「15m回调通道多」的执行语义（T266，只有 kind == CHAN_PB_KIND 生效）
+
+    1. **有效跌破 = 15m 收盘跌破通道 + 3 根 5m 收盘仍在其外。**
+       第一次跌破只把 chan_break_ts 置成那根 15m 的开盘时刻（= 标记
+       「已破位待确认」），从**下一根 15m 起**逐根 5m 数连续在外；
+       第 3 根仍在外 → 平在**那根 5m 的收盘价**。中途有一根 5m 收盘回到
+       通道内 → 计数清零（不平），继续等；某根 15m 收盘整体收回通道内
+       → 认错窗口关闭（回正常持有）。
+       ★ 为什么不复用 EXIT-1（break_rules）：那套的口径是「锚点后第 3 根
+         15m 仍跌破 + 回抽位离场」，根数与时钟都与本条不同。
+    2. **破位不砸收盘（low_stop）。** 成交当根收盘就越界时不平，改挂
+       「成交当根最低价」的止损，之后触到那个价才市价平。
+       ★ 成交当根自己不触发（那一根的最低点就是这个价），从下一根 15m 起判。
+    3. **48h 熔断 = 192 根 15m**，从成交根起算，到点按当根收盘平。
+    4. **每根 15m 收盘撤单重挂。** 未成交时按当根通道重算 band60 写进
+       RunResult.want_price（引擎负责撤旧挂新）；重算价已不是「价格下方的
+       通道回踩位」→ 买点失效，直接撤单作废（CANCELLED）。
+    成交判定用的挂单价也按同一套口径逐根重算（= 上一根收盘算出的 band60），
+    与引擎实际挂出去的价格**同一个来源**，两边不会各说各话。
 
     转换规则（逐根，按状态分派）：
         EXPECTED: 失效 → INVALIDATED（**根本没挂过单**）；claim 成立 → ARMED
@@ -1369,6 +1745,92 @@ def run(thesis: Thesis,
     pos_in_entry = ({int(b.ts): j for j, b in enumerate(entry_bars)}
                     if entry_bars else {})
 
+    # ---- ★★ T266：「15m回调通道多」的运行时状态（只在这条 kind 下有意义）----
+    #
+    #   ★ 三条**可变**状态（止损价 / 破位锚点 / 确认起点）全部由 resume 接回、
+    #     由 RunResult 交出去，绝不只当局部变量 —— 引擎每根 K 都重建 Thesis，
+    #     局部变量等于「每根都从零开始」，两条规则会**静默失效**。
+    _chan = is_chan_pb(thesis)
+    _chan_mode_x = chan_exit_mode_of(thesis)
+    _chan_hz = chan_horizon_bars_of(thesis)
+    #: 通道失效线（做多 = 下沿）。计划侧只有这一个价位载体，直接拿它当判据。
+    #:
+    #: ★★ 2026-12-15（接线修复）：优先读**语义正确的新字段** chan_level。
+    #:   以前只读 invalid_close_price，而计划侧刻意不写那个键（它对应
+    #:   「单根收盘越界即平」，不是本策略的「3 根 5m 确认」）→ 这里恒为 0 →
+    #:   三条专属出场里有两条永不成立（实测 0 次），而「没触发」和「没到
+    #:   条件」在日志里长得一模一样。
+    #:
+    #:   chan_level == 0 时回退旧键：历史行 / 手搓 Thesis 的测试把通道线放在
+    #:   invalid_close_price 上，行为必须逐位不变（向后兼容）。
+    _chan_level = float(getattr(thesis, "chan_level", 0.0) or 0.0)
+    if _chan_level <= 0:
+        _chan_level = float(getattr(thesis, "invalid_close_price", 0.0) or 0.0)
+    _chan_stop = float(getattr(thesis, "chan_stop_price", 0.0) or 0.0)
+    _chan_break_ts = int(getattr(thesis, "chan_break_ts", 0) or 0)
+    _chan_confirm_ts = int(getattr(thesis, "chan_confirm_ts", 0) or 0)
+    #: 成交那根**15m**的开盘时刻（48h 时钟与「成交当根」判据都用它）。
+    _fill_15m_ts = _bucket_of(_fill_bar_ts, interval_ms) if _fill_bar_ts else 0
+    _chan_has_5m = bool(entry_bars)
+    if resume:
+        _cs = resume.get("chan_stop_price")
+        if _cs is not None:
+            _chan_stop = float(_cs)
+        _cb = resume.get("chan_break_ts")
+        if _cb is not None:
+            _chan_break_ts = int(_cb)
+        _cc = resume.get("chan_confirm_ts")
+        if _cc is not None:
+            _chan_confirm_ts = int(_cc)
+
+    def _chan_band_at(bar_ts: int):
+        """某根 15m **收盘之后**的通道三值 (下沿, band60, 上沿)；None = 取不到。
+
+        取不到的情形一律返回 None，由调用点退回「按计划价」——
+        拿 15m 之外的什么值去顶替，等于换了一条策略（而且不报错）。
+        """
+        if chan_band is None or not int(bar_ts or 0):
+            return None
+        try:
+            got = chan_band(int(bar_ts))
+        except Exception:            # noqa: BLE001
+            return None
+        if not got or len(got) < 3:
+            return None
+        try:
+            lo, mid, hi = float(got[0]), float(got[1]), float(got[2])
+        except (TypeError, ValueError):
+            return None
+        if lo <= 0 or mid <= 0 or hi <= 0:
+            return None
+        return (lo, mid, hi)
+
+    def _chan_work_price(bar_ts: int) -> float:
+        """成交判定用的挂单价 = **上一根 15m 收盘**算出来的 band60。
+
+        ★ 为什么是「上一根」：每根收盘撤单重挂，第 j 根收盘算出来的价是给
+          第 j+1 根用的（与 multipin_plan.entry_line_at(k=j+1) 用第 j 根的
+          通道值同源）。用当根自己的值 = 拿当根收盘价给当根定价，那是偷价。
+        ★ 引擎实际挂出去的也是这个价（RunResult.want_price 在同一根收盘时
+          写入），两边**同一个来源**，不会各说各话。
+        """
+        band = _chan_band_at(int(bar_ts) - int(interval_ms))
+        return float(band[1]) if band is not None else float(thesis.order_price)
+
+    def _chan_broken(close_px: float) -> bool:
+        """这根收盘是不是「在通道之外」（做多看下沿，做空镜像）。
+
+        实现只有一份：`_chan_broken_close()` —— 这里只是把 `_chan_level` 绑上。
+        """
+        return _chan_broken_close(thesis, _chan_level, close_px)
+
+    def _chan_price_touched(px: float, bar: Any) -> bool:
+        """价格有没有走到 px（做多看 low，做空看 high）。
+
+        实现只有一份：`_chan_touched_price()`。
+        """
+        return _chan_touched_price(thesis, px, bar)
+
     for i, bar in enumerate(bars):
         if i < int(start_at):
             # 声明之前：这条 thesis 还不存在，不判失效、不看成交。
@@ -1479,12 +1941,17 @@ def run(thesis: Thesis,
                 #   所以粗周期也改用**时间戳**锚点（`armed_bar_ts`）：
                 #   「本桶的 open_time <= 挂单那根的 open_time」= 这根不晚于
                 #   挂单那根，价格事实属于过去，不判成交。时间戳不漂移。
+                # ★★ 2026-12-15：锚点闸的**判据**收口到 `fill_anchor_ok()`
+                #   （成交判定的唯一实现之一）。这里只负责**挑哪一对时间戳**：
+                #     · 双节奏（挂单发生在某个 5m 子根收盘）→ 比 5m 时间戳；
+                #     · 粗粒度（挂单发生在 15m 收盘）→ 比 15m 时间戳（FREEZE-1）；
+                #     · 两条都没有 → 下标兜底（下面那段，会留痕）。
+                _anchor_ts: Optional[int] = None
+                _anchor_bar_ts = int(sb_ts)
                 if armed_at_sub_ts is not None:
-                    if int(sb_ts) <= int(armed_at_sub_ts):
-                        continue
+                    _anchor_ts = int(armed_at_sub_ts)
                 elif armed_bar_ts is not None:
-                    if int(ts) <= int(armed_bar_ts):
-                        continue
+                    _anchor_ts, _anchor_bar_ts = int(armed_bar_ts), int(ts)
                 elif armed_at_bar is not None and i <= int(armed_at_bar):
                     # 最后的兜底：两条时间戳锚点都没有（只可能是 11-26 之前
                     # 落库、且计划时间戳也丢了的极老数据）。下标判据会漂，
@@ -1499,8 +1966,12 @@ def run(thesis: Thesis,
                     #   禁掉时间戳分支后跑回归测试）当场把它打了出来。
                     _freeze_warned = True
                     res.freeze_anchor_missing = True
-                    if i <= int(armed_at_bar):
-                        continue
+                    continue
+                # 挂单那根（及更早）的 h/l 属于过去，不判成交。
+                # ★ continue 的位置必须在抬价 / 通道重挂**之前**：那几根
+                #   不许写 `want_price`，否则等于「刚挂上就撤单重挂」。
+                if not fill_anchor_ok(_anchor_ts, _anchor_bar_ts):
+                    continue
                 # ★★ T189（2026-12-08 用户裁定）：挂单未成交就**原地抬价**。
                 #
                 #   必须在成交判定**之前**：抬价的作用就是「让这一根可能成交」，
@@ -1543,10 +2014,56 @@ def run(thesis: Thesis,
                 #   ★ 未启用抬价时 `_chase_px == thesis.order_price`，所以这里
                 #     写进去的就是计划价本身 —— 引擎与交易所实际价
                 #     一比就是「没变」，老行行为逐字不变。
-                res.want_price = float(_chase_px)
+                # ★★ T266：chan_pb **不在这里**写 want_price。
+                #
+                #   子根是 5m 一根，而「重算挂单价」的时钟是 **15m 收盘**。
+                #   在这里写等于把「每根 15m 收盘撤单重挂」悄悄变成「每根 5m
+                #   撤单重挂」：撤单次数 ×3，而且 15m 桶中间那两根算不出通道价
+                #   （按桶取价），会退回计划价 —— 于是挂单被拉回一个早就该改的
+                #   价，回放里还会凭空多出一批「挂在过期价上成交」的单。
+                #   want_price 在这条策略上只有**一个**来源：下面粗周期那段。
+                if not _chan:
+                    res.want_price = float(_chase_px)
+                # ★★ T266：chan_pb 的挂单价**逐根重算**（每根 15m 收盘撤单重挂）。
+                #
+                #   成交判定必须用「这一根**实际挂在簿上**的价」，否则交易所
+                #   上那张单在 A 处、状态机却在 B 处判成交 —— 差多少就少赚/
+                #   多亏多少，而且两边都不报错。
+                #
+                #   ★ 上面 `_chase_price` 那条路（三引线抬价）与这里是**互斥**
+                #     的两套口径：抬价按「过了几根」加固定点数，通道重挂按通道
+                #     重算。chan_pb 的 chase_* 恒 0，所以 _chase_px 就是计划价，
+                #     这里直接换成通道价，不会叠加。
+                if _chan:
+                    _chan_px = _chan_work_price(int(ts))
+                    # ★ 几何自检：重算价必须仍在止损的**有利侧**。跌破止损的
+                    #   买点已经不是买点（挂出去就是「在止損下方接刀」），
+                    #   这一根不许成交，交给粗周期那段判「买点失效 → 撤单」。
+                    _chan_px_ok = (
+                        float(thesis.stop_price) < _chan_px
+                        if thesis.direction == UP
+                        else _chan_px < float(thesis.stop_price))
+                    #   兜底（重算价不可用 / 几何不自洽）时把价放到**永远够不到**
+                    #   的一侧 → 这一根只判「不成交」，复用下面同一段判断，
+                    #   不另开一条分支（两条分支迟早会漂）。
+                    if _chan_px > 0 and _chan_px_ok:
+                        _chan_fill_px = _chan_px
+                    else:
+                        _chan_fill_px = (-1.0 if thesis.direction == UP
+                                         else float("inf"))
+                    _fill_thesis = replace(thesis, order_price=_chan_fill_px)
                 # 先看成交（保守：同根既成交又失效时，按先成交再平掉）
-                filled = (FILL_BEFORE_INVALIDATION
-                          and _fill_condition(sb, _fill_thesis))
+                # ★★ 2026-12-15：判据收口到 `fill_allowed()` —— 生产与研究侧
+                #   从此是**同一个函数**。研究侧（tools/bt_multipin.py）以前自己
+                #   抄了一份，抄的时候漏了锚点闸，于是「成交根 == 确认根」的那批
+                #   信号回测能成交、生产永远不成交（29 vs 19）。
+                #   返回的是**成交价**（跳空取开盘），不是 bool：同一个决定的两半。
+                _fill_px = fill_allowed(
+                    _fill_thesis.side, _fill_thesis.order_type,
+                    float(_fill_thesis.order_price),
+                    _anchor_ts, int(sb_ts),
+                    float(sb.o), float(sb.h), float(sb.l))
+                filled = FILL_BEFORE_INVALIDATION and (_fill_px is not None)
                 # ★ 挂单后按**细周期根数**容忍（用户 2026-11-20：
                 #   「挂单，容忍5/6/7……直到不满足撤单或者成交」）。
                 #   放在成交判定**之后**：同一根既到期又成交，按成交算
@@ -1644,6 +2161,10 @@ def run(thesis: Thesis,
                     #   assess 的过滤条件是 `ts >= since_ts`，用成交的精确毫秒
                     #   会把成交那根自己排除掉，锚点永久晚一根。
                     _fill_bar_ts = sb_ts
+                    # ★★ T266：成交那根**15m**的开盘时刻（48h 熔断与「成交当根」
+                    #   两条判据的时钟）。5m 路径下 sb_ts 是子根，桶起点才是
+                    #   「成交当根」；直接拿 sb_ts 会让 48h 少算最多 10 分钟。
+                    _fill_15m_ts = _bucket_of(int(sb_ts), int(interval_ms))
                     # ★ 棘轮游标起点 = 实际成交价
                     if best_fav is None:
                         best_fav = float(_entry_px)
@@ -1657,7 +2178,11 @@ def run(thesis: Thesis,
                         book=book,
                         close_ms=sb_ts + int(entry_interval_ms),
                         bars5=_b5_for_read, fill_bar_ts=_fill_bar_ts,
-                        bar_ms=int(entry_interval_ms))
+                        bar_ms=int(entry_interval_ms),
+                        # ★ T266：chan_pb 只留「原止损」这一条价格事实闸 ——
+                        #   棘轮/恐慌盘/惊喜K/收盘越界/EXIT-1/观察线全是别的
+                        #   形态的口径，混进来会静默改掉这条策略的出场分布。
+                        chan=_chan)
                     if not _closed_fill:
                         best_fav = _update_best_fav(thesis, best_fav, sb)
                 continue
@@ -1670,12 +2195,29 @@ def run(thesis: Thesis,
                 _closed = _close_position(
                     thesis, sb, PENDING, {}, i, emit, sb_ts,
                     kbar=_kbar_at(kbar, sb_ts),
-                    ratchet_stop=breakeven_stop(thesis, best_fav),
+                    ratchet_stop=(None if _chan
+                                  else breakeven_stop(thesis, best_fav)),
                     best_favorable_px=best_fav,
                     book=book,
                     close_ms=sb_ts + int(entry_interval_ms),
                     bars5=_b5_for_read, fill_bar_ts=_fill_bar_ts,
-                    bar_ms=int(entry_interval_ms))
+                    bar_ms=int(entry_interval_ms),
+                    chan=_chan)
+                # ★★ T266：chan_pb 的三条持仓期规则（只有这条 kind 会进来）。
+                if not _closed and _chan:
+                    _closed = _chan_hold_5m(
+                        thesis, sb, sb_ts, emit,
+                        stop_px=_chan_stop, level=_chan_level,
+                        break_ts=_chan_break_ts,
+                        confirm_ts=_chan_confirm_ts,
+                        fill_15m_ts=_fill_15m_ts,
+                        has_5m=_chan_has_5m,
+                        interval_ms=int(interval_ms),
+                        sub_ms=int(entry_interval_ms))
+                    _chan_stop = _closed["stop_px"]
+                    _chan_break_ts = _closed["break_ts"]
+                    _chan_confirm_ts = _closed["confirm_ts"]
+                    _closed = bool(_closed["closed"])
                 # ★ 更新在判定**之后** —— 不许用本根自己的最好值给自己开路（根内前视）。
                 if not _closed:
                     best_fav = _update_best_fav(thesis, best_fav, sb)
@@ -1779,6 +2321,61 @@ def run(thesis: Thesis,
             #   粗周期挂的单按 15m 数（这里）。两边都数 = 容忍窗口减半且不报错。
             _armed_bar_for_coarse = (None if armed_at_sub_ts is not None
                                      else armed_at_bar)
+            if _chan:
+                # ★★ T266：挂单期的两条口径（只有 chan_pb 走这里）。
+                #
+                #   ① 超期撤单（ttl）沿用同一条时间闸 —— 但 **ema 失效撤单
+                #     不适用**：这条策略的失效是「通道下沿被收盘跌破」，
+                #     不是「15m 收盘站回 ema20」。传 PENDING 就是把那一半关掉，
+                #     同时保留 horizon（否则会造出一条永不过期的挂单）。
+                #   ② 每根 15m 收盘按新通道重算挂单价；重算价已不是「价格
+                #     下方的通道回踩位」→ 买点失效，直接撤单作废。
+                _armed_coarse_checks(thesis, PENDING, ev, i, ts,
+                                     _armed_bar_for_coarse, emit,
+                                     close=float(bar.c),
+                                     armed_ref_close=armed_ref_close,
+                                     armed_bar_ts=armed_bar_ts)
+                if state in TERMINAL_STATES:
+                    continue
+                _band_now = _chan_band_at(ts)
+                if _band_now is not None:
+                    _lo, _mid, _hi = _band_now
+                    _why_no = ""
+                    # 做多要的是「价格**上方**的回踩位」：重算价必须仍低于
+                    # 当根收盘，否则通道已经上移穿过价格 —— 那条买点不再是
+                    # 「等回踩」，挂出去是追高（做空镜像）。
+                    _is_above = (float(bar.c) <= _mid) if thesis.direction == UP \
+                        else (float(bar.c) >= _mid)
+                    _stop_too_close = (float(thesis.stop_price) >= float(_mid)
+                                       if thesis.direction == UP
+                                       else float(thesis.stop_price) <= float(_mid))
+                    if not (_lo <= _mid <= _hi):
+                        _why_no = ("重算价不在通道内（%.2f 不在 [%.2f, %.2f]）"
+                                   % (_mid, _lo, _hi))
+                    elif _is_above:
+                        _why_no = ("买点已失效：通道回踩位 %.2f 已不在价格%s侧"
+                                   "（当根收盘 %.2f）"
+                                   % (_mid,
+                                      "下" if thesis.direction == UP else "上",
+                                      float(bar.c)))
+                    elif _stop_too_close:
+                        _why_no = ("重算价 %.2f 已越过止损 %.2f（几何不自洽）"
+                                   % (_mid, float(thesis.stop_price)))
+                    if _why_no:
+                        emit(CANCELLED, PENDING,
+                             "%s → 撤单作废（不许继续挂着）" % _why_no,
+                             {"chan_band_lo": _lo, "chan_band60": _mid,
+                              "chan_band_hi": _hi, "bar_close": float(bar.c),
+                              "cancel_reason": CHAN_BUY_POINT_GONE_REASON},
+                             ts,
+                             Action(kind="cancel",
+                                    thesis_id=thesis.thesis_id,
+                                    reason=CHAN_BUY_POINT_GONE_REASON,
+                                    state_after=CANCELLED))
+                        continue
+                    # 引擎按这个价撤旧挂新（RunResult.want_price 的唯一语义）。
+                    res.want_price = float(_mid)
+                continue
             _armed_coarse_checks(thesis, verdict, ev, i, ts,
                                  _armed_bar_for_coarse, emit,
                                  close=float(bar.c),
@@ -1808,6 +2405,109 @@ def run(thesis: Thesis,
             #   的退化方式变了，它就会真的重复判，而那正是上面注释警告的事。
             #
             #   所以这里只剩失效平仓；价格事实（止损/止盈）由子循环独占。
+            # ★★★ T266：chan_pb 的**粗周期**两件事（其余形态一个字不变）：
+            #
+            #   ① 成交当根收盘就越界 → **不砸收盘**，改挂「该根最低价」的
+            #      止损（low_stop）；成交当根自己不触发（那一根最低点就是它）。
+            #   ② 48h 熔断：从成交根起算 192 根 15m，到点按当根收盘平。
+            #
+            #   还有两件**记账**：收盘继续在外 → 保持/建立「已破位待确认」
+            #   锚点；收盘收回通道内 → 关窗（不平，继续持有）。
+            #
+            #   ★ 这里**不判** ema20 失效平仓：那是 trend 家族的通用口径，
+            #     而这条策略的失效就是通道本身。混进来会让每一条都在第一次
+            #     回踩 ema20 时被平掉 —— 出场分布完全换掉且不报错。
+            if _chan:
+                _chan_closed = False
+                if (_chan_level > 0 and _chan_stop <= 0 and _chan_break_ts == 0
+                        and int(_fill_15m_ts or 0) == int(ts)):
+                    # ① 成交当根：收盘越界 → low_stop / close
+                    if _chan_broken(float(bar.c)):
+                        if _chan_mode_x == CHAN_EXIT_CLOSE:
+                            emit(CLOSED_THESIS, VIOLATED,
+                                 "成交当根收盘 %.2f 已跌破通道 %.2f →"
+                                 " close 模式：按收盘平"
+                                 % (float(bar.c), _chan_level),
+                                 {"chan_break_level": _chan_level,
+                                  "exit_price": float(bar.c),
+                                  "close_reason": CHAN_BREAK_REASON},
+                                 ts,
+                                 Action(kind="close",
+                                        thesis_id=thesis.thesis_id,
+                                        reason=CHAN_BREAK_REASON,
+                                        price=float(bar.c),
+                                        state_after=CLOSED_THESIS))
+                            _chan_closed = True
+                        else:
+                            _chan_stop = (float(bar.l) if thesis.direction == UP
+                                          else float(bar.h))
+                            emit(FILLED, VIOLATED,
+                                 "成交当根收盘 %.2f 已跌破通道 %.2f →"
+                                 " **不砸收盘**：改挂该根%s %.2f 的止损，"
+                                 "触价才市价平"
+                                 % (float(bar.c), _chan_level,
+                                    "最低价" if thesis.direction == UP
+                                    else "最高价", _chan_stop),
+                                 {"chan_break_level": _chan_level,
+                                  "chan_stop_price": _chan_stop,
+                                  "fill_15m_ts": int(_fill_15m_ts or 0),
+                                  "exit_mode": _chan_mode_x},
+                                 ts)
+                elif _chan_break_ts > 0 and _chan_stop <= 0 and _chan_level > 0:
+                    # ② 待确认：每根 15m 收盘重判一次锚点
+                    if not _chan_broken(float(bar.c)):
+                        emit(FILLED, PENDING,
+                             "收盘 %.2f 已收回通道 %.2f 内 → 认错窗口关闭"
+                             "（不平，继续持有）"
+                             % (float(bar.c), _chan_level),
+                             {"chan_break_level": _chan_level,
+                              "chan_break_ts": _chan_break_ts,
+                              "bar_close": float(bar.c)},
+                             ts)
+                        _chan_break_ts = 0
+                        _chan_confirm_ts = 0
+                elif (_chan_stop <= 0 and _chan_level > 0
+                      and int(ts) > int(_fill_15m_ts or 0)
+                      and _chan_broken(float(bar.c))):
+                    # ③ 首次破位（不是成交当根）→ 只打标记，等 5m 确认
+                    _chan_break_ts = int(ts)
+                    _chan_confirm_ts = 0
+                    emit(FILLED, VIOLATED,
+                         "15m 收盘 %.2f 跌破通道 %.2f → 标记「已破位待确认」"
+                         "（%d 根 5m 收盘仍在外才平）"
+                         % (float(bar.c), _chan_level, CHAN_CONFIRM_BARS),
+                         {"chan_break_level": _chan_level,
+                          "chan_break_ts": int(ts),
+                          "need_bars": CHAN_CONFIRM_BARS,
+                          "bar_close": float(bar.c)},
+                         ts)
+                # ④ 48h 熔断：15m 时钟，从**成交那根**起算
+                if (not _chan_closed and _chan_hz > 0
+                        and int(_fill_15m_ts or 0) > 0
+                        and ((int(ts) - int(_fill_15m_ts))
+                             // max(1, int(interval_ms))) >= _chan_hz):
+                    _age = ((int(ts) - int(_fill_15m_ts))
+                            // max(1, int(interval_ms)))
+                    emit(CLOSED_THESIS, SATISFIED,
+                         "时间熔断：持仓 %d 根 15m（%.1fh ≥ %d 根 = 48h）→"
+                         " 按当根收盘 %.2f 平"
+                         % (_age, _age * int(interval_ms) / 3_600_000.0,
+                            _chan_hz, float(bar.c)),
+                         {"held_bars": int(_age),
+                          "horizon_bars": int(_chan_hz),
+                          "fill_15m_ts": int(_fill_15m_ts),
+                          "exit_price": float(bar.c),
+                          "close_reason": CHAN_HORIZON_REASON},
+                         ts,
+                         Action(kind="close", thesis_id=thesis.thesis_id,
+                                reason=CHAN_HORIZON_REASON,
+                                price=float(bar.c),
+                                state_after=CLOSED_THESIS))
+                    _chan_closed = True
+                if _chan_closed:
+                    continue
+                continue
+
             closed = False
             if verdict == VIOLATED:
                 closed = _close_on_invalidation(thesis, bar, ev, emit, ts)
@@ -1837,6 +2537,10 @@ def run(thesis: Thesis,
     res.armed_bar_ts = armed_bar_ts
     # ★ EXIT-1：把成交那根的锚点带出去（增量推进/重启要用它）
     res.fill_bar_ts = int(_fill_bar_ts or 0)
+    # ★★ T266：chan_pb 的三条运行时状态也要带出去落库（见 RunResult 注释）。
+    res.chan_stop_price = float(_chan_stop or 0.0)
+    res.chan_break_ts = int(_chan_break_ts or 0)
+    res.chan_confirm_ts = int(_chan_confirm_ts or 0)
     res.next_index = max(0, min(len(bars), _walked))
     # ★ 非终态收尾必须说清原因（以前完全静默）。
     if state not in TERMINAL_STATES:
@@ -2022,7 +2726,12 @@ def step(thesis: Thesis,
               "armed_at_sub_ts": p.get("armed_at_sub_ts"),
               # ★ FREEZE-1：粗周期时间戳锚点 + 计划那根的时间戳
               #   （后者只用于给 11-26 之前的老行回填 armed_bar_ts）。
-              "armed_bar_ts": p.get("armed_bar_ts")}
+              "armed_bar_ts": p.get("armed_bar_ts"),
+              # ★★ T266：chan_pb 的三条运行时状态。不传 = 每根都从零开始，
+              #   破位止损会凭空消失、5m 确认永远数不到第 3 根（且不报错）。
+              "chan_stop_price": p.get("chan_stop_price"),
+              "chan_break_ts": p.get("chan_break_ts"),
+              "chan_confirm_ts": p.get("chan_confirm_ts")}
     # ★ EXIT-1：成交那根的开盘时刻必须跨调用/跨重启传下去。
     #   它在一次 step 内部是"亲眼看到的成交那根"，但下一次 step 只从
     #   next_index 往后走，看不到那一根了 —— 不传就会把锚点丢掉，
@@ -2039,7 +2748,11 @@ def step(thesis: Thesis,
             "armed_bar_ts": res.armed_bar_ts,
             # 首次成交时由 `run()` 返回；之后一路沿用
             "fill_bar_ts": int(getattr(res, "fill_bar_ts", 0)
-                               or kw.get("fill_bar_ts") or 0)}
+                               or kw.get("fill_bar_ts") or 0),
+            # ★★ T266：chan_pb 的运行时状态（其它 kind 恒 0/0.0）。
+            "chan_stop_price": float(getattr(res, "chan_stop_price", 0.0) or 0.0),
+            "chan_break_ts": int(getattr(res, "chan_break_ts", 0) or 0),
+            "chan_confirm_ts": int(getattr(res, "chan_confirm_ts", 0) or 0)}
     return res, newp
 
 
@@ -2237,6 +2950,130 @@ def observation_reject(thesis: "Thesis", bar: Any, book: Any,
     return best
 
 
+# ===================================================================
+# 「15m回调通道多」的执行语义（T266，2026-12-14）
+#
+# 这一节是本模块**唯一**实现 chan_pb 出场口径的地方。三条规则都在
+# 「成交之后」：破位止损（low_stop）、有效跌破（3 根 5m 确认）、48h 熔断。
+# 计划期那条（每根 15m 收盘撤单重挂）住在 run() 的 ARMED 分支里，
+# 因为它要动 want_price / 发 cancel，属于状态迁移而不是持仓判定。
+# ===================================================================
+
+
+def _chan_broken_close(thesis: Any, level: float, close_px: float) -> bool:
+    """这根收盘是不是「在通道之外」。
+
+    ★ 一个容差都没有：容差就是能调歪的地方（见模块开篇的失效判据注释）。
+      16 个点的插针在实盘里天天有，加一个「至少破 0.05ATR」的缓冲就等于
+      把「破没破」变成第二次调参 —— 而这条策略的 A/B 已经调过一轮了。
+    """
+    level = float(level or 0.0)
+    if level <= 0:
+        return False
+    if str(getattr(thesis, "direction", UP)) == UP:
+        return float(close_px) < level
+    return float(close_px) > level
+
+
+def _chan_touched_price(thesis: Any, px: float, bar: Any) -> bool:
+    """价格有没有走到 px。影线算数：挂单「被走到」是 bar 内随时可能发生的事。"""
+    px = float(px or 0.0)
+    if px <= 0:
+        return False
+    if str(getattr(thesis, "direction", UP)) == UP:
+        return float(bar.l) <= px
+    return float(bar.h) >= px
+
+
+def _chan_hold_5m(thesis: Thesis, bar: Any, sb_ts: int, emit: Callable[..., None],
+                  *, stop_px: float, level: float, break_ts: int,
+                  confirm_ts: int, fill_15m_ts: int, has_5m: bool,
+                  interval_ms: int, sub_ms: int) -> Dict[str, Any]:
+    """chan_pb 持仓期的两条规则（原止损在外面判完了，这里只管破位）。
+
+    1. **破位不砸收盘的止损**（low_stop）：触到 chan_stop_price 才市价平。
+    2. **有效跌破**：15m 收盘破通道 → 3 根 **5m** 连续收盘仍在外 → 平在
+       确认那根 5m 的收盘价。中途有一根 5m 收回通道内 → 计数清零（不平）。
+
+    Args:
+        bar: 当前 5m 子根（没有 5m 数据时是 15m 根）。
+        sb_ts: 子根的开盘时刻。
+        stop_px: 当前那张「破位当根最低价」止损的价（0 = 没挂）。
+        level: 通道失效线（做多 = 下沿）。
+        break_ts: 「已破位待确认」的锚点（那根 15m 的开盘时刻，0 = 没有）。
+        confirm_ts: 5m 连续确认的第一根（0 = 计数没开始）。
+        fill_15m_ts: 成交那根 15m 的开盘时刻。
+        has_5m: 这次推进有没有拿到 5m 序列。
+        interval_ms: 15m 的毫秒数。
+        sub_ms: 子根（5m）的毫秒数。
+
+    Returns:
+        {"closed": bool, "stop_px": float, "break_ts": int, "confirm_ts": int}
+        —— 三条**可变状态**必须原样交回去落库（见 RunResult 上的注释）。
+
+    ★ 为什么 5m 那两段都要求「严格晚于成交/破位那根 15m」：
+      一根 15m 里那 3 根 5m 的收盘都比 15m 收盘**更早**，拿它们当确认等于
+      用「破位之前发生的事」去确认破位 —— 回放里会凭空多出一批「秒确认」。
+    """
+    out = {"closed": False, "stop_px": float(stop_px or 0.0),
+           "break_ts": int(break_ts or 0), "confirm_ts": int(confirm_ts or 0)}
+    sb_ts = int(sb_ts)
+    bar_ms15 = max(1, int(interval_ms or BAR_INTERVAL_MS))
+
+    # ---- ① low_stop：破位之后那张「成交当根最低价」的止损 ----
+    #
+    # ★ 成交当根**不判**：那一根的最低点就是这个止损价，同一根触发等于
+    #   用我们刚写下的价再成交一次 —— 那是自欺（也违反用户「止损单不会
+    #   在同根触发」的口径）。所以判据是「从下一根 15m 起」。
+    if out["stop_px"] > 0 and sb_ts >= int(fill_15m_ts or 0) + bar_ms15:
+        if _chan_touched_price(thesis, out["stop_px"], bar):
+            _px = float(out["stop_px"])
+            emit(CLOSED_THESIS, VIOLATED,
+                 "破位止损 %.2f 被走到（成交当根最低价）→ 市价平" % _px,
+                 {"chan_stop_price": _px,
+                  "fill_15m_ts": int(fill_15m_ts or 0),
+                  "bar_l": float(bar.l), "bar_h": float(bar.h),
+                  "close_reason": CHAN_BREAK_STOP_REASON},
+                 sb_ts,
+                 Action(kind="close", thesis_id=thesis.thesis_id,
+                        reason=CHAN_BREAK_STOP_REASON, price=_px,
+                        state_after=CLOSED_THESIS))
+            out["closed"] = True
+            return out
+
+    # ---- ② 有效跌破：3 根 **5m** 连续收盘仍在通道外 ----
+    #
+    # ★ 没有 5m 序列时**不判**（不拿 3 根 15m 顶替）：那会悄悄变成另一条
+    #   规则，而两条规则在回测里的出场分布完全不同。与 EXIT-1 同一个立场。
+    if (int(out["break_ts"] or 0) > 0 and float(level or 0.0) > 0
+            and has_5m
+            and sb_ts >= int(out["break_ts"]) + bar_ms15):
+        if _chan_broken_close(thesis, level, float(bar.c)):
+            if int(out["confirm_ts"] or 0) <= 0:
+                out["confirm_ts"] = sb_ts
+            _n = ((sb_ts - int(out["confirm_ts"])) // max(1, int(sub_ms))) + 1
+            if _n >= CHAN_CONFIRM_BARS:
+                _px = float(bar.c)
+                emit(CLOSED_THESIS, VIOLATED,
+                     "有效跌破：15m 收盘破 %.2f，之后 %d 根 5m 连续收盘仍在外"
+                     "（确认根收 %.2f）→ 平" % (float(level), _n, _px),
+                     {"chan_break_level": float(level),
+                      "chan_break_ts": int(out["break_ts"]),
+                      "chan_confirm_ts": int(out["confirm_ts"]),
+                      "confirm_bars": int(_n), "bar_close": _px,
+                      "close_reason": CHAN_BREAK_REASON},
+                     sb_ts,
+                     Action(kind="close", thesis_id=thesis.thesis_id,
+                            reason=CHAN_BREAK_REASON, price=_px,
+                            state_after=CLOSED_THESIS))
+                out["closed"] = True
+                return out
+        else:
+            # 收回通道内 → 计数清零（**不平**）。用户口径：「破了一根又收回
+            # 去」不算有效跌破；锚点保留，下一根 5m 重新开始数。
+            out["confirm_ts"] = 0
+    return out
+
 def _close_position(thesis: Thesis, bar: Any, verdict: str,
                     ev: Dict[str, Any], i: int, emit, ts: int,
                     entry_ref: Optional[float] = None,
@@ -2247,7 +3084,8 @@ def _close_position(thesis: Thesis, bar: Any, verdict: str,
                     close_ms: Optional[int] = None,
                     bars5: Optional[Sequence] = None,
                     fill_bar_ts: int = 0,
-                    bar_ms: Optional[int] = None) -> bool:
+                    bar_ms: Optional[int] = None,
+                    chan: bool = False) -> bool:
     """持仓中：判止损 / 止盈 / 惊喜K线 / 预期失效平仓。返回是否已经平掉。
 
     `entry_ref`：**成交那一根**的实际成交价（其它根传 None）。惊喜K线判据
@@ -2256,15 +3094,31 @@ def _close_position(thesis: Thesis, bar: Any, verdict: str,
     `bars5` / `fill_bar_ts`：EXIT-1 用。已收盘的 5m 序列 + 成交所在那根的
     开盘时刻。没有 5m 数据时传 None —— 那时**不判**收盘跌破，
     而不是拿 15m 冒充 5m（用户的定义是「5m 收盘」，用粗周期判等于换了个规则）。
+
+    `chan`：★★ T266 —— 这条仓是「15m回调通道多」。
+    为 True 时本函数**只保留原止损/止盈**这一条价格事实闸，其余一律不判：
+
+      · 棘轮 breakeven / 恐慌盘 panic / 缩量停滞 stall / 惊喜K surprise
+      · 收盘越界即平 invalid_close_price（它被「3 根 5m 确认」替换掉了）
+      · 成交后时间止损 postfill_stall_bars（它被 192 根 15m 的熔断替换掉了）
+      · EXIT-1 回抽离场、观察线拒绝
+
+    ★ 为什么不在外面把这些参数配成 0：那就变成**计划侧**要为每条策略记住
+      「哪几个字段必须置 0」，漏一个就静默多一条出场规则。按 kind 关门只有
+      一处，而且它读的是 kind 不是参数组合 —— 参数可以被人改，kind 不会。
     """
     stop = _stop_hit(bar, thesis)
     tgt = _target_hit(bar, thesis)
-    surprise = _surprise_hit(thesis, bar, entry_ref)
+    # ★★ T266：chan_pb 的出场口径在 `_chan_hold_5m()` 里，本函数只留「价格
+    #   走到止损/止盈」这一条 —— 其它规则全是别的形态的口径（见 docstring）。
+    #   注意这里**不 return**：止损/止盈的 emit 仍走下面同一段代码（一份实现）。
+    surprise = None if chan else _surprise_hit(thesis, bar, entry_ref)
     # ---- S5 现实跟随出场 ----
-    panic = panic_exit(thesis, kbar)
-    stall = stall_exit(thesis, kbar)
+    # ★★ T266：chan_pb 一律不判这三条（见 docstring 的 chan 说明）。
+    panic = None if chan else panic_exit(thesis, kbar)
+    stall = None if chan else stall_exit(thesis, kbar)
     r_stop = None
-    if ratchet_stop is not None:
+    if ratchet_stop is not None and not chan:
         hit = (_below(bar.l, ratchet_stop) if thesis.direction == UP
                else _above(bar.h, ratchet_stop))
         if hit:
@@ -2350,6 +3204,12 @@ def _close_position(thesis: Thesis, bar: Any, verdict: str,
                     reason="stop", price=thesis.stop_price,
                     state_after=CLOSED_SL))
         return True
+    # ★★ T266：chan_pb 到这里就结束 —— 后面全是「收盘越界即平 / 成交后时间
+    #   止损 / EXIT-1 回抽 / 观察线拒绝」这些**别的形态**的出场口径。
+    #   这条策略的破位出场由 `_chan_hold_5m()`（3 根 5m 确认）与粗周期那段
+    #   （成交当根 low_stop、48h 熔断）负责；在这里多判一条就是静默改分布。
+    if chan:
+        return False
     # ---- 收盘越界即市价平（通用：参数由计划透传，0 = 不启用）----
     #
     # ★★ 2026-12-14 用户要求（MPIN v2 §5-5 落成通用能力）。
@@ -2517,8 +3377,20 @@ __all__ = [
     "EXPECTED", "ARMED", "FILLED", "INVALIDATED", "CANCELLED", "EXPIRED",
     "CLOSED_TP", "CLOSED_SL", "CLOSED_THESIS", "CLOSED_BREAKEVEN",
     "breakeven_stop", "panic_exit", "stall_exit", "kbar_fields",
+    # ★ 2026-12-15：入场锚点与 R 宽度的唯一实现（成交价优先、回退挂单价）
+    "entry_anchor", "r_width",
+    # ★★ 2026-12-15：成交判定的唯一实现。研究侧**必须** import 这两个，
+    #   不许再自己写一份判据（`tools/bt_multipin.py` 以前那份漏了锚点闸，
+    #   导致「回测 29 笔可成交、生产 19 笔」，其中一笔是 +1525U 的赢家）。
+    "fill_allowed", "fill_anchor_ok", "side_of_direction",
     "STATES", "TERMINAL_STATES",
     "PENDING", "SATISFIED", "VIOLATED", "DOWN", "UP",
     "ORDER_LIMIT", "ORDER_STOP", "ORDER_TYPES",
     "SLOW_CONFIRM_BARS", "SLOW_LINE_KEY", "FAST_LINE_KEY", "BAR_INTERVAL_MS",
+    # ★ T266：「15m回调通道多」的执行语义
+    "CHAN_PB_KIND", "CHAN_CONFIRM_BARS", "CHAN_HORIZON_BARS",
+    "CHAN_EXIT_LOW_STOP", "CHAN_EXIT_CLOSE",
+    "CHAN_BREAK_REASON", "CHAN_BREAK_STOP_REASON", "CHAN_HORIZON_REASON",
+    "CHAN_BUY_POINT_GONE_REASON",
+    "is_chan_pb", "chan_exit_mode_of", "chan_horizon_bars_of",
 ]

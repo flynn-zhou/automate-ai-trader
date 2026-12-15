@@ -1,0 +1,35 @@
+基线 sha256
+  multipin_plan.py  00c8df95011d7d839d94b6fc9119fe6bcb6e5c62cd3416e62d17bcafb70a5c7b
+  plan_source.py    35c90d582899d2a27e853f789dc7b5d68dd732dd1d59c0b9b68d43e2dab01611
+
+【基线】9 passed in 0.67s
+  红了：[]
+
+【变异 A】_fill_scan 起点退回 range(ci, ...)
+  变异后 sha256 d7c1c9407c1a6a34e62132892d0748a17e5f3e72696c93388be1cd5bef3f28dd
+  3 failed, 6 passed in 0.68s
+  红了：test_scan_never_asks_about_confirm_bar
+        test_fill_scan_ast_starts_after_ci
+        test_only_weak_blocked_uses_bare_ci
+  还原后 sha256 00c8df95011d7d839d94b6fc9119fe6bcb6e5c62cd3416e62d17bcafb70a5c7b  ｜ 与基线一致：True
+
+【变异 B】plan_source 把「成交根 != 确认根 就丢弃」加回去
+  变异后 sha256 1eac9155d63a3ce720d67c73894c96ef0ac04a881c28a4fcaa6dfc2187a9c883
+  3 failed, 6 passed in 0.65s
+  红了：test_plan_emitted_when_fill_after
+        test_plan_emitted_for_any_offset
+        test_plan_source_has_no_fill_not_confirm
+  还原后 sha256 35c90d582899d2a27e853f789dc7b5d68dd732dd1d59c0b9b68d43e2dab01611  ｜ 与基线一致：True
+
+【变异 A+B】两处一起退回旧口径
+  6 failed, 3 passed in 0.67s
+  红了：test_scan_never_asks_about_confirm_bar
+        test_plan_emitted_when_fill_after
+        test_plan_emitted_for_any_offset
+        test_fill_scan_ast_starts_after_ci
+        test_only_weak_blocked_uses_bare_ci
+        test_plan_source_has_no_fill_not_confirm
+
+最终 sha256
+  multipin_plan.py  00c8df95011d7d839d94b6fc9119fe6bcb6e5c62cd3416e62d17bcafb70a5c7b  ｜ 一致：True
+  plan_source.py    35c90d582899d2a27e853f789dc7b5d68dd732dd1d59c0b9b68d43e2dab01611  ｜ 一致：True

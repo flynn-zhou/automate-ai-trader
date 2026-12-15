@@ -235,16 +235,17 @@ def test_1h_basis_gives_a_wider_stop_than_15m_on_the_same_signal():
         % (w1h["stop_pct"], w15["stop_pct"])
 
 
-def test_min_stop_pct_filters_noise_signals_out():
-    """止损距离太小的信号要能筛掉，而不是硬算它的胜率。"""
-    bars = _short_setup()
-    loose = [s for s in R.find_signals(bars, R.Params(direction="short"))
-             if s["status"] == "settled"]
-    assert loose, "基准下应该有成交"
-    tight = R.summarize(R.find_signals(
-        bars, R.Params(direction="short", min_stop_pct=99.0)))
-    assert tight["settled"] == 0
-    assert tight["filtered"] >= 1
+def test_replay_has_no_min_stop_pct_knob():
+    """★★ 2026-12-14 用户裁决：回放不再有「最小止损距离闸」。
+
+    本用例原来叫 `test_min_stop_pct_filters_noise_signals_out`，
+    断言「止损距离小于某下限的信号被筛掉」。那个参数已随概念一起删除 ——
+    回放必须看到**所有**止损宽度，否则「窄止损的信号能不能活」永远没有数据回答。
+    这里改成反向断言：这个旋钮一旦被加回来，立刻红。
+    """
+    params = R.Params(direction="short")
+    assert not hasattr(params, "min_stop_pct"), (
+        "kbar.replay.Params 又有最小止损距离了 —— 2026-12-14 裁决已删除该概念")
 
 
 def test_summary_reports_the_stop_distance_itself():

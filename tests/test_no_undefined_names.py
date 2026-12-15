@@ -111,6 +111,41 @@ def test_the_checker_is_not_blind_inside_classes():
         % (hits,))
 
 
+def test_comprehension_target_does_not_leak_into_the_function_scope():
+    """★★ 2026-12-15：推导式的循环变量只在**那个表达式**里存在。
+
+    Python 3 的 list/set/dict/generator 推导式自有作用域。旧扫描器把所有
+    Store 名一律收进「本函数绑定集合」，于是下面这段的 `b` 被算成已绑定，
+    同函数里任何地方的 b 都算「可见」→ 真实的 NameError 完全隐形。
+
+    事故现场（engine.py）:
+
+        closes = [float(b.c) for b in bars]     # b 只活在推导式里
+        ...
+        table[int(b.ts)] = ...                  # 11080 行，b 根本不存在
+
+    实测：原文 scan_source() 对 engine.py 命中 0；只把推导式变量改名为 bb，
+    第 11080 行立刻被扫出来 —— 说明失明的原因就是这条作用域模型，不是别的。
+
+    ★ 这条用例同时是**反自证**：它必须在「推导式 target 外泄」时红。
+      若哪天有人把 _bindings 的推导式分支删掉，这里立刻失败。
+    """
+    src = ("def f(bars):\n"
+           "    closes = [float(b.c) for b in bars]\n"
+           "    table = {}\n"
+           "    table[int(b.ts)] = 1\n"
+           "    return closes, table\n")
+    hits = scan_source(src)
+    assert ("f", 4, "b") in hits, (
+        "推导式变量外泄成了函数级绑定 → 门禁对这类 NameError 失明：%s" % (hits,))
+    # 反证的另一半：推导式**内部**用 target 是合法的，不许误报。
+    assert scan_source("def g(bars):\n"
+                       "    return [float(b.c) for b in bars]\n") == []
+    # 嵌套推导式同理（内层看得见外层 target，外层不算被内层绑定）。
+    assert scan_source("def h(x):\n"
+                       "    return [[y for y in z] for z in x]\n") == []
+
+
 def test_the_checker_reports_the_annotation_only_typing_names():
     """`from __future__ import annotations` 下未导入的 typing 名仍要报。
 

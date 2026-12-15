@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""「策略树」页面的内容源：把系统里**全部 14 条策略**的逻辑从真实代码抽出来。
+"""「策略树」页面的内容源：把系统里的策略（11 条正文 / 15 个决策点）逐条从真实代码抽出来。
 
 ★ 2026-12-11 第二次扩充（用户要求）：「我发现你文字版的也少了很多策略，
   1h突破、反包K等，我要的是所有的策略树」—— 当时页面只有 3 条（三引线/
   倒V/EMA拒绝），漏了 15m反包K、区间反包延续、1h跌破支撑、1h突破阻力，
-  以及非挂单链的 4h SMA、1h 唐奇安、剥头皮。现在 14 条全在。
+  以及非挂单链的 4h SMA、1h 唐奇安、剥头皮。现在 15 条全在
+  （2026-12-14 加「15m回调通道多」；2026-12-15 它接线确认后进塔）。
 
 ★ 权威清单来源不是我的记忆，是 `web/static/account_flow.js` 的 `CHANNELS`
-  —— 那是**账户流场**（生产观测面）认的 10 个挂单通道，运维每天在看。
+  —— 那是**账户流场**（生产观测面）认的挂单通道清单（现在 12 格），运维每天在看。
   页面与它必须一一对应，否则「塔上有一格、策略树里没有」这件事本身
   就说明有一条策略没被翻译过来。`SYNC_ITEMS` 里钉了这条。
 
@@ -28,7 +29,7 @@ from __future__ import annotations
 import io
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 PP = "ai_trader/trading/pending_plan.py"
 ENG = "ai_trader/trading/engine.py"
@@ -103,7 +104,10 @@ PARAMS: List[Dict[str, Any]] = [
     ("剥头皮 3s 动量倍数 micro_vol_x", "0.9", CFG + ":299"),
     ("剥头皮 动量阈值 micro_sigma", "3.0 σ（自身波动为单位）", CFG + ":300"),
     ("剥头皮 止损 σ 倍数 stop_sigma_mult", "4.0", CFG + ":301"),
-    ("最小止损 min_stop_pct", "0.40%", CFG + ":108"),
+    # ★★ 2026-12-14 用户裁决：「最小止损这个参数从全系统删除！！！！」
+    #   这里曾有一行「最小止损 0.8%（唯一真源）」的参数表条目。
+    #   它被**整行删除**（不是改成 0）：止损只由结构决定，页面不再显示
+    #   这个参数 —— 留一行「最小止损」会让读者以为还存在一个固定下限。
 ]
 
 #: ★ 2026-12-11：每道闸必须有**稳定别名**（`alias`）。
@@ -187,7 +191,8 @@ GATES: List[Dict[str, Any]] = [
               "四次机会里只有一次；且区间行写入晚几十秒就再无机会"},
     {"key": "20", "alias": "G-SC-SIG", "name": "剥头皮信号闸", "where": SIG + ":32",
      "what": "S1：3m 收盘突破前 20 根极值且量能 z ≥ 1.0；S3：6 根 3s 位移 ≥ 3σ 且量能 ≥ 0.9x 且站上/跌破 3s 结构。",
-     "line": "两个信号谁先命中就用谁；止损放 4σ 之外，且不小于 min_stop_pct=0.40%"},
+     "line": "两个信号谁先命中就用谁；止损放 4σ 之外（宽度由当根 σ 决定，"
+              "没有固定百分点下限 —— 2026-12-14 用户裁决把那个下限整个删掉了）"},
 
     # ============ 执行链路闸：与形态无关，挂在「能不能下单」那一层 ============
     #: ★ 这五道是 2026-12-11 审计（A1–A4）的对象。它们**不影响信号生成**，
@@ -447,7 +452,7 @@ _MORE = _load_more()
 #: 把 6 条扩充策略接在原有 3 条后面 —— 页面上的顺序 = 执行链的归属顺序。
 STRATEGIES.extend(_MORE["strategies"])
 
-#: 策略塔里的 11 格 + 3 条其它执行链（共 14 个可点击叶）。
+#: 策略塔里的 12 格 + 3 条其它执行链（共 15 个可点击叶）。
 #: ★ `tower` 必须与 `web/static/account_flow.js` 的 `CHANNELS[].key` 一一对应，
 #:   否则「塔上有一格、策略树里没有」—— 那正是用户这次发现的漏策略。
 LEAVES: List[Dict[str, Any]] = _MORE["leaves"]
@@ -463,6 +468,319 @@ PARAM_ALIAS: Dict[str, str] = _MORE["param_alias"]
 
 #: 关联边：策略别名 → 它依赖的闸门/参数/背景/信号。**单向声明，反向索引自动算**。
 LINKS: Dict[str, Dict[str, List[str]]] = _MORE["links"]
+
+
+# ====================================================================== #
+# 2026-12-14 追加：「15m回调通道多」（第 11 条正文 · 第 15 个决策点）
+#
+# ★ 为什么正文直接写在 .py 而不写进 strategy_doc_more.json：
+#   这条策略的**参数表**要同时供三处渲染 —— 策略树正文里的定稿表、
+#   页面底部「参数表（生产现值）」、图谱里的参数节点。三处必须是同一份值，
+#   所以先把（现为 16 行的）元组表 CHAN_PB_ROWS 写在这里，再由它派生上面三处。
+#   ★ 2026-12-15 追加 3 行：「确认层 = 5m 网格」、「窗口 12h / confirm_bars 兼容位」，
+#     并把「急跌闸」拆成两行（crash_tf/win_5m 与 near/top_min）后的现有结构。
+#   写进 JSON 就得在 JSON 里再存一份值（第二份真源），或者在 Python 里
+#   把表格字符串拼一遍（表格与总表各写一次）—— 两种都是「三处维护」。
+#
+# ★ 状态列的口径（与 reports/strategy_alignment_standard_2026-12-14.md 一致）：
+#   「已实现」= 代码里有对应行为，且被守门测试钉住；
+#   「近似」  = 有行为，但口径与参数表不完全等价；
+#   「未实现」= 参数冻结了，代码里还没有这条行为（执行侧缺口）。
+#   状态列里出现「未实现」不等于参数表写错 —— 它正是这张表要暴露的东西。
+# ====================================================================== #
+
+#: 「15m回调通道多」的两个代码落点（本模块内多处引用，只写一份）。
+CHANPB = "ai_trader/trading/chan_pb_long.py"
+MPP = "ai_trader/trading/multipin_plan.py"
+
+#: ★ 定稿参数表 —— **唯一真源**。
+#: 每行 = (环节, 参数, 取值, 代码位置, 守门测试名, 状态, 图谱别名)。
+#: 取值列**逐字保留**用户定稿表，不许改写；改值必须走
+#: reports/chan_pb_long_params_2026-12-14.md §8 的纪律
+#: （重跑回测 → 更新报告 → 同步 production_params() 与冻结测试）。
+CHAN_PB_ROWS: List[Tuple[str, str, str, str, str, str, str]] = [
+    # ---------------- 趋势闸 ----------------
+    ("趋势闸", "regime_ok", "e20 与 e50 同时站上 e144/e169 通道（只做多）",
+     MPP + ":539 regime_ok()", "test_long_only", "已实现", "P-CHAN-REGIME"),
+    # ---------------- 确认层（2026-12-15 用户裁决：跑在 5m 网格上）----------------
+    ("确认层", "confirm_window_h / 5m 网格",
+     "12 小时 · 确认在 **5m** 上评估（判据仍是「越过针尖」，不是收盘价变体）",
+     CHANPB + ":85 · " + MPP + ":630 _confirm_index() / :616 confirm_window_ms()",
+     "test_chan_pb_confirm_5m_1216.py（判据/窗口/降级/成交锚点）",
+     "已实现（窗口按时间换算：15m 48 根 = 5m 144 根）", "P-CHAN-CONFIRM"),
+    ("确认层", "confirm_bars（DEPRECATED）",
+     "48 —— 仅在 confirm_window_h 为 None 时生效（旧口径 A/B 用）",
+     CHANPB + ":88 · " + MPP + ":616 confirm_window_ms()",
+     "test_production_params_frozen", "兼容位（不参与生产判定）",
+     "P-CHAN-CONFIRM-LEGACY"),
+    # ---------------- 急跌闸 ----------------
+    ("急跌闸", "crash_tf / crash_win_5m", "5m / 18 根（1.5 小时）",
+     CHANPB + ":111-115 · " + MPP + ":741 crash_ok() / :1280 crash_ok_5m()",
+     "test_production_params_frozen", "已实现", "P-CHAN-CRASH-TF"),
+    ("急跌闸", "crash_near / crash_top_min", "振幅 top2 须落在最近 5 根内，至少 1 根",
+     CHANPB + ":112-114", "test_production_params_frozen", "已实现", "P-CHAN-CRASH-NEAR"),
+    # ---------------- 数针 ----------------
+    ("数针", "pin_count_trigger", "连续确认 3 根针后开火",
+     CHANPB + ":89 · " + MPP + ":1100 计数处", "test_production_params_frozen",
+     "已实现", "P-CHAN-PIN"),
+    ("数针", "wick_atr_mult / wick_shadow_pct", "0.30 / 0.60",
+     CHANPB + ":78-79", "test_production_params_frozen", "已实现", "P-CHAN-WICK"),
+    # ---------------- 挂单 ----------------
+    ("挂单", "entry_mode", "band60（通道 60% 分位）",
+     CHANPB + ":93 · " + MPP + ":773 entry_line_at()",
+     "test_production_params_frozen", "已实现", "P-CHAN-ENTRY"),
+    ("挂单", "ttl / 撤单重挂", "6 根内有效，每根收盘按新 ema144 重挂",
+     CHANPB + ":91（ttl）· thesis.py:2076-2081（超时撤单）· engine.py:786 _reprice_enabled()",
+     "test_chan_pb_exec_1214.py（每根写 want_price / 成交用重算价）",
+     "已实现", "P-CHAN-TTL"),
+    # ---------------- 成交 ----------------
+    ("成交", "fill_at_limit_price", "True（只按挂单价成交）",
+     CHANPB + ":123", "test_production_params_frozen", "已实现", "P-CHAN-FILL"),
+    # ---------------- 止损 ----------------
+    ("止损", "stop_range_n", "近 10 根最大单根振幅（**无下限**），与买点极值/通道位取远者",
+     CHANPB + ":101 · " + MPP + ":907 resolve_stop()",
+     "test_resolve_stop_takes_the_farthest", "已实现", "P-CHAN-STOP"),
+    # ---------------- 止盈（这条线没有固定止盈，只有破位离场）----------------
+    ("止盈", "chan_exit_mode", "low_stop（破位不砸收盘，挂破位当根最低价）",
+     CHANPB + ":117 · thesis.py:2442（成交当根打锚）/ :3028-3042（触价才平）",
+     "test_chan_pb_exec_1214.py（同根不触发 / 触价平在 low）",
+     "已实现", "P-CHAN-EXIT"),
+    ("止盈", "break_confirm_ms", "5（有效跌破用 5m 确认）",
+     CHANPB + ":104-105 · thesis.py:2988 _chan_hold_5m()",
+     "test_chan_pb_exec_1214.py（3 根确认 / 破一根收回不平）",
+     "已实现", "P-CHAN-BREAK"),
+    # ---------------- 公共止盈（用户 2026-12-14 裁决：本策略不叠加公共止盈）----------
+    ("止盈", "公共止盈（public_take_profit）", "不使用：按 kind 豁免，出场只走本策略自己的三条",
+     "ai_trader/trading/policy.py:214 is_public_tp_exempt()",
+     "test_production_params_frozen（policy.is_public_tp_exempt(KIND) is True）",
+     "已实现", "P-CHAN-NOTP"),
+    # ---------------- 时间 / 成本 ----------------
+    ("时间", "horizon", "192 根 = 48 小时",
+     CHANPB + ":121 · thesis.py:844 chan_horizon_bars_of()",
+     "test_chan_pb_exec_1214.py（第 192 根才平 / 191 根不平）",
+     "已实现（按 15m 根数计，非墙钟；进程停机不补算）", "P-CHAN-HORIZON"),
+    ("成本", "cost_pct", "0.07%（maker 0.02 + taker 0.05）",
+     CHANPB + ":125", "test_production_params_frozen",
+     "近似：生产按真实费率 fee_maker / fee_taker", "P-CHAN-COST"),
+]
+
+
+def _chan_pb_param_name(stage: str, key: str) -> str:
+    """参数在页面总表里的显示名：「通道多 环节 参数名」（唯一、可反查）。"""
+    return "通道多 %s %s" % (stage, key)
+
+
+def _chan_pb_table() -> str:
+    """把 CHAN_PB_ROWS 渲染成对齐表。
+
+    前三列 = 用户定稿表（**逐字**），后三列 = 对齐三列
+    （代码位置 / 守门测试 / 状态）。渲染与总表同源，所以「页面上的值」
+    与「参数总表里的值」不可能各写一份。
+    """
+    body = []
+    for stage, key, val, where, test, status, _alias in CHAN_PB_ROWS:
+        body.append(
+            "<tr><td><b>%s</b></td><td><code>%s</code></td><td>%s</td>"
+            "<td class='src'>%s</td><td class='src'>%s</td><td>%s</td></tr>"
+            % (stage, key, val, where, test, status))
+    return ("<table class='st'><thead><tr>"
+            "<th>环节</th><th>参数</th><th>取值</th>"
+            "<th>代码位置</th><th>守门测试</th><th>状态</th>"
+            "</tr></thead><tbody>" + "".join(body) + "</tbody></table>")
+
+
+CHAN_PB_STRATEGY: Dict[str, Any] = {
+    "id": "chan_pb",
+    "alias": "S-CHANPB",
+    "tower": "—",
+    "short": "15m回调通道多",
+    "name": "15m回调通道多（15m 通道回踩限价，只做多）",
+    "dir_text": "<b>只做多</b>（焊死：<code>MpinParams.allow_short=False</code>，"
+                "误传 side=down 直接抛 <code>ValueError</code>，不静默返回空单）",
+    "order_type": "LIMIT（挂单 = 通道 60% 分位 band60，ttl 6 根 15m）",
+    "clock": "15m 判定 / 15m 声明（每根收盘后决策，只用已收盘数据）",
+    "family": "reversal（反转族：急跌砸坑 → 探针被吞没 → 通道上方接回踩）",
+    "src": CHANPB + ":production_params / detect_long",
+    "one_line": "急跌砸出坑、冲高探针被更晚的针吞没之后，价格回踩到 EMA144/169 通道时"
+                "挂限价做多 —— <b>不设固定止盈</b>，破位改挂破位当根最低价止损。",
+    "sections": [
+        ("背景",
+         "<p>这条是 MPIN（多针吞没通道回踩限价单）的<b>只做多</b>生产形态，"
+         "kind 固定为 <code>15m回调通道多</code>（<code>" + CHANPB + ":53</code>）。"
+         "它<b>不是</b> MPIN 方向开关的一个取值：kind 不同、参数不同，"
+         "止盈豁免与连亏阈值都按 kind 各查各的 —— 混用会让两条策略的读数并进同一个格子。</p>"
+         "<p>2026-12-14 在 15m 上收敛：107 笔、净 +0.4285%、t=1.68。"
+         "定稿过程与全部候选口径见 "
+         "<span class='src'>reports/chan_pb_long_params_2026-12-14.md</span>。</p>"),
+
+        ("定稿参数表（唯一事实来源）",
+         _chan_pb_table() +
+         "<p class='note'>★ 前三列是用户定稿表，<b>逐字保留</b>；后三列是「对齐三列」。"
+         "<b>填不满后三列就是没对齐</b> —— 后三列里出现「未实现 / 近似 / —（无）」的行，"
+         "就是这条策略还差的东西（逐条列在下面的「接线状态」）。"
+         "字段规范与审查方法见 "
+         "<span class='src'>reports/strategy_alignment_standard_2026-12-14.md</span>。</p>"
+         "<p class='note'>★ 这张表的值由 <code>CHAN_PB_ROWS</code> 一处派生，"
+         "与 <code>production_params()</code> 由 "
+         "<code>test_chan_pb_long_1214.py::test_production_params_frozen</code> 逐项对住；"
+         "页面底部「参数表（生产现值）」也是同一份元组渲染的 —— "
+         "不允许在别处再抄一份值。</p>"),
+
+        ("流程（研究口径 → 代码位置）",
+         "<ol>"
+         "<li><b>趋势闸</b>：ema20 与 ema50 <b>整组</b>站上通道（&gt; max(ema144, ema169)）；"
+         "不成立 → 状态与计数一起重置（<code>" + MPP + ":539</code>）。</li>"
+         "<li><b>数针</b>：站上期间每出现一根「确认过的针」计数 +1。"
+         "针 = 上影 ≥ 0.30 × 中位 ATR14 且 上影/振幅 ≥ 0.60 且 上影 ≥ 下影；"
+         "确认 = 之后 48 根内某根 high 越过针尖（<code>:802</code> 计数处）。</li>"
+         "<li><b>急跌闸</b>：5m / 18 根窗口里「振幅 top2」至少 1 根落在最近 5 根内。"
+         "不通过则不出单但<b>计数保留</b>（<code>:513</code> / <code>:965</code>）。"
+         "★ 生产必须传 5m 序列：传 None 会退回 15m 口径，那是另一条策略。</li>"
+         "<li><b>第 3 根针</b> → 挂限价买单，价 = 通道 60% 分位 band60，ttl 6 根"
+         "（<code>:570</code> entry_line_at）。</li>"
+         "<li><b>撤单重挂</b>：每根 15m 收盘按新通道重算挂单价，并复查买点是否仍有效"
+         "（通道下移穿破则作废）。</li>"
+         "<li><b>成交</b>：价格触及挂单价 → 按<b>挂单价</b>成交（守约口径，不许拿跳空的 open）。</li>"
+         "<li><b>止损</b>：近 10 根<b>单根振幅的最大值</b>（没有下限兜底），"
+         "与「上一次买点极值 / 通道下沿外」取<b>远</b>者"
+         "（<code>:641</code> resolve_stop —— 候选里取最远，只会推远、绝不收紧；"
+         "单笔风险金额固定，止损推远时仓位自动变小；止损越窄杠杆越高 —— "
+         "杠杆 = 单笔风险 ÷ 止损距离，逐笔算出，<b>不是常数</b>）。</li>"
+         "<li><b>破位</b>：「收盘破通道下沿 + 3 根 5m 确认」= 有效跌破。"
+         "成交当根就破位 → 改挂「破位当根最低价」止损（low_stop），触到才平；"
+         "其余破位按确认那根的收盘价平。</li>"
+         "<li><b>48h</b>：成交后 192 根 15m 仍没触发止损/破位 → 市价平"
+         "（<code>:106</code> horizon）。</li>"
+         "</ol>"
+         "<p><b>没有固定止盈</b>，而且公共止盈必须<b>按 kind</b> 豁免：这条线右尾极肥"
+         "（正收益集中在少数几笔），任何固定点数止盈都在砍右尾 —— "
+         "600 点尖峰止盈实测把 t 从 1.98 打到 1.15。"
+         "豁免<b>不按方向</b>查（<code>policy.is_public_tp_exempt</code>）。</p>"),
+
+        ("为什么只做多（数据 + 机制）",
+         "<p>同一组参数、同一段样本（107 笔）拆方向：</p>"
+         "<pre>做多   +0.851%（净）&#10;"
+         "做空   −0.002%（净，约等于零）&#10;"
+         "合计   +0.4285% / t=1.68（去最大一笔 t=1.38、去最大三笔 t=0.65）</pre>"
+         "<p>也就是说这条线的<b>全部</b>正收益来自做多那一半，做空那一半是把噪音当信号。"
+         "机制上也对得上：这套形态买的是「砸下来之后的反弹回踩」，"
+         "反过来用（冲高后在通道下方接回落）没有对应的资金行为支撑，"
+         "它只是同一个模板的镜像，而镜像那侧没有边际。</p>"
+         "<p>所以「只做多」不是偏好，是用代码<b>焊死</b>的约束："
+         "<code>allow_short=False</code>（<code>" + CHANPB + ":112</code>），"
+         "探测做空直接抛 <code>ValueError</code>；<code>detect_long()</code> 只调 up 方向，"
+         "返回前再 filter 一次 <code>is_long</code>，并把信号 kind 重新盖章成这条策略的 kind。</p>"
+         "<p class='note'>★ 为什么抛异常而不是返回空列表：返回空列表时，"
+         "「方向写反」在观测面上与「这段时间没信号」长得一模一样 —— "
+         "那正是本项目反复吃亏的静默失效。</p>"),
+
+        ("接线状态（真实状态，不许含糊）",
+         "<p><b>✓ 已接线</b>（2026-12-14 T265/T266；2026-12-15 复核）："
+         "<code>plan_source.PlanSource.plans()</code> 里<b>有</b>"
+         "<code>_chan_pb_plans()</code> 的调用点"
+         "（<span class='src'>ai_trader/trading/plan_source.py:719-746</span>），"
+         "受 <code>STANDALONE_KINDS</code> + <code>CHAN_PB_ENABLED</code> 双闸控制；"
+         "执行侧由 <span class='src'>ai_trader/trading/thesis.py</span> 的 chan_pb "
+         "分支负责（每根 15m 重算挂单价 / 3 根 5m 确认有效跌破 / low_stop 触价平 / "
+         "192 根时间上限），五列状态已落库，由 "
+         "<code>tests/test_chan_pb_exec_1214.py</code> 钉住。</p>"
+         "<p class='note'>★ 本节 2026-12-14 写的是「<b>未接线</b>」，并用 "
+         "<code>test_plan_source_adapter_is_skeleton_only</code> 把那个状态钉住 —— "
+         "那条测试的约定是「真接上的那天它会红」。它确实红了，然后被翻成 "
+         "<code>test_plan_source_adapter_is_wired</code>：现在钉的是<b>反面</b>——"
+         "调用点必须真的存在（AST 判调用，不认注释），且开关必须真的是产出门"
+         "（<code>CHAN_PB_ENABLED=False</code> 时一条都不许出）。</p>"
+         "<p><b>这一轮漏的不是代码，是观测面。</b>接线之后 web 端没人回来补："
+         "<code>static/account_flow.js</code> 的 <code>CHANNELS</code> 里没有这一格，"
+         "于是账户流场<b>看不见它在跑</b> —— 它的成交没有归属格，"
+         "并且页面还在说「未接线」。2026-12-15 补齐，由 "
+         "<code>tests/test_web_strategy_sync_1214.py</code> 钉住；"
+         "那一份就是「漏了哪一处必须红」的清单，"
+         "见 <span class='src'>reports/strategy_alignment_standard_2026-12-14.md §9</span>。</p>"),
+    ],
+    "gates": {
+        "趋势闸": "ema20 与 ema50 整组站上 e144/e169 通道（只做多）",
+        "急跌闸": "5m / 18 根（振幅 top2 落在最近 5 根内，至少 1 根）",
+        "窗口闸": "关（无背景形态，自带数针 + 吞没确认）",
+        "整点闸": "关（已停用）",
+    },
+    "stats": [],
+    "stats_note": "本页不复算这条策略的统计。定稿数字来自独立研究管道："
+                  "107 笔、净 +0.4285%、t=1.68；拆方向 做多 +0.851% vs 做空 −0.002%"
+                  "（reports/chan_pb_long_params_2026-12-14.md §2–§4）。"
+                  "★ t=1.68 <b>没过</b>指南 §6 的 t&gt;2，去最大三笔 t=0.65 —— "
+                  "正收益集中在 3 笔上。但仓位<b>不降档</b>：2026-12-15 用户裁决"
+                  "「我要真实上线，该多少仓位就多少仓位！」，0.2 倍首段仓位已取消，"
+                  "这条 kind 在 POSITION_MULT 里没有条目 = 全额。"
+                  "不降档不等于证据够：仍不建议加仓、不建议继续调参。",
+    "caveat": "① <b>已接线</b>（2026-12-15 复核）：plan_source 里有调用点、"
+              "thesis 有 chan_pb 执行分支；本节 2026-12-14 写的「未接线」已过期。"
+              "★ 但「接线」≠「看得见」：账户流场塔位是 2026-12-15 才补上的，"
+              "在那之前它的成交在观测面上<b>没有归属格</b>。"
+              "② <b>不设固定止盈</b>，且必须<b>按 kind</b> 豁免公共止盈 —— 按方向查是错的。"
+              "③ 参数选择次数已多（挂单价 band60、止损取最远、止损下限 0.21%→0.8%→"
+              "（2026-12-14 用户裁决）整个下限概念被删除，都在同一份数据上选过），"
+              "t=1.68 本身不过线、去最大三笔掉到 0.65，"
+              "<b>不宜继续调参</b>，也不要把「+0.851%」当成已验证的正期望。"
+              "④ <b>止损口径三处三种说法</b>：<code>resolve_stop</code> 的 docstring 写"
+              "「近 3 根 ATR 最大值（v1 定稿口径）」，同一段代码上方的注释写"
+              "「近 range_lookback 根」，而参数 <code>stop_range_n=10</code> 且函数体取的是"
+              "<b>单根 high−low 的最大值</b>（不是 ATR 均值）。"
+              "以<b>参数 + 函数体</b>为准（标准文档 §5 反例 1 就是这个案子）。",
+}
+
+#: 第 11 条正文接在 MPIN 之后 —— 页面顺序 = 执行链归属顺序（非塔链排在最后）。
+STRATEGIES.append(CHAN_PB_STRATEGY)
+
+#: 参数总表：由 CHAN_PB_ROWS **派生**，不另抄一份值。
+PARAMS.extend(
+    (_chan_pb_param_name(stage, key), val, where)
+    for stage, key, val, where, _test, _status, _alias in CHAN_PB_ROWS)
+
+#: 参数别名：让它成为图谱里的参数节点（点策略能点亮它，点它能反查谁在用）。
+PARAM_ALIAS.update(
+    {_chan_pb_param_name(stage, key): alias
+     for stage, key, _val, _where, _test, _status, alias in CHAN_PB_ROWS})
+
+GATES.extend([
+    {"key": "21", "alias": "G-CHAN-REGIME", "name": "通道趋势闸 regime_ok",
+     "where": MPP + ":539",
+     "what": "ema20 与 ema50 <b>整组</b>站上通道（&gt; max(ema144, ema169)）才允许做多；"
+             "不成立时状态与计数一起重置。",
+     "line": "用通道上沿/下沿而不是单根均线：ema144 与 ema169 缠绕时，"
+             "单根均线会给出方向反复的假信号"},
+    {"key": "22", "alias": "G-CHAN-CRASH", "name": "5m 急跌闸 crash_ok / crash_ok_5m",
+     "where": MPP + ":741",
+     "what": "只有「刚砸下来」的行情才挂单：5m / 18 根窗口里振幅 top2 至少 1 根落在"
+             "最近 5 根内。不通过 → 不出单，但<b>计数保留</b>（不是清零）。",
+     "line": "窗口口径是 5m 不是 15m（crash_tf=5m）；detect_long 传 fine5=None 会退回"
+             "15m 口径 —— 那是另一套口径，不是同一条策略"},
+])
+
+LINKS["S-CHANPB"] = {
+    "gates": ["G-CHAN-REGIME", "G-CHAN-CRASH"],
+    "params": [row[6] for row in CHAN_PB_ROWS],
+    "backgrounds": ["B-UPTREND"],
+    "signals": ["SIG-LIMIT-BUY", "PX-STOP", "PX-R"],
+}
+
+# ====================================================================== #
+# 第 15 个决策点（S-CHANPB）搬家了：**它现在住在 strategy_doc_more.json**
+#
+# 2026-12-15：这条策略已经进塔（tower = "chan_pb"，与 account_flow.js 的
+# CHANNELS 键逐字相同），所以它的叶子跟其它 14 个决策点一样落在 JSON 的
+# `leaves` 里 —— 那里才是「决策点清单」的资源。写在 .py 里追加会让
+# 「叶子在不在 JSON」这件事有两套答案，下一次加策略就得记住两个地方。
+#
+# ★ 当初留在 .py 追加、且 tower 写 "—" 的理由是「未接线」：
+#   plan_source 只有适配器骨架、plans() 没有调用点，放进 CHANNELS 只会多一格
+#   永远为 0 的空转。2026-12-14 T265 把 _chan_pb_plans() 接进 plans() 之后，
+#   那个理由不再成立 —— 它真的在出单，观测面上就必须有它一格。
+#
+# ★ 参数别名（PARAM_ALIAS）与关联边（LINKS["S-CHANPB"]）**仍然留在这个模块**：
+#   它们由 CHAN_PB_ROWS 一份元组表**派生**（见下面两处 update）。搬进 JSON
+#   就等于存第二份值 —— 改参数时要改两处，漏一处不报错，只会让图谱点亮错节点。
+# ====================================================================== #
 
 
 DEFECTS: List[Dict[str, Any]] = [
@@ -587,7 +905,7 @@ SYNC_ITEMS: List[Dict[str, Any]] = [
      "code": PP + ":2901 / " + ENGULF + ":587 / " + BS + ":345 / " + FBK + ":214 / " + SIG + ":32",
      "doc": "闸门矩阵", "status": "已同步"},
     # ============ 2026-12-11 扩充后新增的核对条目 ============
-    {"item": "14 个决策点与账户流场塔位逐一对齐（11 格 + 3 条非塔链）",
+    {"item": "15 个决策点与账户流场塔位逐一对齐（12 格 + 3 条非塔链）",
      "code": "web/static/account_flow.js CHANNELS",
      "doc": "策略树图谱 / 塔位↔策略树对照表", "status": "已同步"},
     {"item": "别名唯一、关联不悬空、反向索引与正向对称",
@@ -616,6 +934,19 @@ SYNC_ITEMS: List[Dict[str, Any]] = [
      "doc": "剥头皮 · 背景", "status": "已同步"},
     {"item": "净 R = (平仓价−入场价)×方向 / 1R", "code": ENG + ":2828",
      "doc": "R 是怎么算的", "status": "已同步"},
+    # ============ 2026-12-14 新增：「15m回调通道多」的三条核对 ============
+    {"item": "15m回调通道多 定稿参数表（13 行）与 production_params() 逐项对值",
+     "code": CHANPB + ":72-113", "doc": "15m回调通道多 · 定稿参数表",
+     "status": "已同步"},
+    {"item": "15m回调通道多 只做多依据：做多 +0.851% vs 做空 −0.002%（107 笔）",
+     "code": CHANPB + ":22-29", "doc": "15m回调通道多 · 为什么只做多",
+     "status": "已同步"},
+    {"item": "15m回调通道多 接线状态：plans() 有调用点（2026-12-15 复核，原写「未接线」已过期）",
+     "code": "ai_trader/trading/plan_source.py:719-746 的 _chan_pb_plans 调用点",
+     "doc": "15m回调通道多 · 接线状态", "status": "已同步"},
+    {"item": "15m回调通道多 账户流场塔位：CHANNELS 第 12 格（key/name/match/scan/okKey）",
+     "code": "web/static/account_flow.js 的 CHANNELS",
+     "doc": "15m回调通道多 · 接线状态（观测面）", "status": "已同步"},
     # ★ 不写具体条数：写死数字会和参数表一起漂，写「全部」永远不会过期。
     {"item": "参数表全部项逐项对值", "code": "PendingParams 字段",
      "doc": "参数表", "status": "已同步"},
@@ -625,7 +956,7 @@ SYNC_ITEMS: List[Dict[str, Any]] = [
 def build_sync() -> Dict[str, Any]:
     # ★ 键名用 checks 而不是 items：`sync.items` 在 Jinja 里会解析成
     #   dict 的 .items 方法（属性优先于键），`|length` 当场报错。
-    return {"verified_at": "2026-12-11", "baseline": code_baseline(),
+    return {"verified_at": "2026-12-14", "baseline": code_baseline(),
             "checks": SYNC_ITEMS,
             "fixed": [d["id"] for d in DEFECTS if d.get("status") == "已修"],
             "open": [d["id"] for d in DEFECTS if d.get("status") != "已修"]}

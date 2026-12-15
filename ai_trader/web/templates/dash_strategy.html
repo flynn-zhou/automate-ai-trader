@@ -96,9 +96,9 @@
     <div class="grp">核对</div>
     <a href="#sync">同步标记</a>
     <div class="grp">图谱</div>
-    <a href="#tree">策略树（13 点·点击点亮）</a>
+    <a href="#tree">策略树（{{ leaves|length }} 点·点击点亮）</a>
     <div class="grp">闸门</div>
-    <a href="#gates">闸门矩阵（25 道）</a>
+    <a href="#gates">闸门矩阵（27 道）</a>
     <div class="grp">策略</div>
     {% for s in strategies %}
     <a href="#{{ s.id }}">{{ s.short }}</a>
@@ -112,13 +112,16 @@
 
   <div class="st-main">
     <h2>策略树</h2>
-    <p class="lede">三条 pending 策略的完整逻辑，全部从真实代码抽出，逐条标注
+    <p class="lede">全部策略（含不进塔的其它执行链）的完整逻辑，全部从真实代码抽出，逐条标注
       <span class="src">文件:行号</span>。这一页是唯一口径来源 ——
       后续的可探索图谱（点击节点高亮整条路径）会用同一份节点定义，不允许分叉。</p>
 
-    <h3 id="tree">策略树（14 个决策点 · 点击点亮关联）</h3>
-    <p class="lede">左边是<b>账户流场策略塔里的 11 格</b>（名字与 <code>account_flow.js</code> 的
-      <code>CHANNELS</code> 逐字对应），加上不进塔的 3 条执行链，共 <b>14 个决策点</b>。
+    <h3 id="tree">策略树（{{ leaves|length }} 个决策点 · 点击点亮关联）</h3>
+    {# ★ 2026-12-15：这两处数字原来是手写的「11 格 / 4 条」，加一条策略就漂一次。
+         现在从 leaves 现算 —— 与 account_flow.js 的 CHANNELS 由测试对账
+         （tests/test_web_strategy_sync_1214.py）。 #}
+    <p class="lede">左边是<b>账户流场策略塔里的 {{ leaves|selectattr("tower", "ne", "—")|list|length }} 格</b>（名字与 <code>account_flow.js</code> 的
+      <code>CHANNELS</code> 逐字对应），加上不进塔的 {{ leaves|selectattr("tower", "eq", "—")|list|length }} 条执行链，共 <b>{{ leaves|length }} 个决策点</b>。
       点任意一个 → 它依赖的<b>闸门 / 参数 / 背景 / 信号</b>依次点亮，无关项淡出；
       点闸门或参数 → 反查<b>哪些策略在用它</b>（反向索引是算出来的，不是第二份手写数据）。</p>
     <p class="lede">虚线框 = <b>镜像方向</b>（判据逐条镜像，仅方向相反）。
@@ -128,7 +131,7 @@
 
     <div class="sg" id="sg">
       <div class="sg-side">
-        <div class="grp">策略塔 11 格</div>
+        <div class="grp">策略塔 {{ leaves|selectattr("tower", "ne", "—")|list|length }} 格</div>
         {% for leaf in leaves if leaf.tower != "—" %}
         <div class="nx{% if leaf.mirror %} mirror{% endif %}" data-alias="{{ leaf.alias }}"
              title="{{ leaf.alias }} · 塔位 {{ leaf.tower }}{% if leaf.note %} · {{ leaf.note }}{% endif %}">

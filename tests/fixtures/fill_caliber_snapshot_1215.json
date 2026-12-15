@@ -1,0 +1,5888 @@
+{
+ "candidates": [
+  {
+   "at": "2024-11-22 21:45",
+   "confirm_i": 2071,
+   "confirm_ts": 1732283100000,
+   "evidence": {
+    "band_hi": 97586.7304,
+    "band_lo": 97287.1823,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 2071,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 97586.7304,
+    "e169": 97287.1823,
+    "engine_exit_supported": false,
+    "entry": 97462.4953,
+    "entry_line": 97462.4953,
+    "exit_cross_mode": "chan",
+    "fill_i": 2071,
+    "fill_ts": 1732283100000,
+    "gap_pct": -0.0342,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 97287.1823,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.8925,
+    "side": "up",
+    "stop": 96592.5953,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 2070
+   },
+   "exit_price": 96592.59534245491,
+   "exit_reason": "stop",
+   "exit_ts": 1732452000000,
+   "fill_px": 97477.6002751486,
+   "fill_ts": 1732285800000,
+   "final_state": "CLOSED_SL",
+   "held": 184,
+   "plan": {
+    "bar_index": 2071,
+    "bar_space": "15m",
+    "bar_ts": 1732283100000,
+    "claim_ts": 1732283100000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 97462.4953424549,
+    "stop_price": 96592.59534245491,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1732283100000,
+     "EXPECTED"
+    ],
+    [
+     1732284000000,
+     "ARMED"
+    ],
+    [
+     1732284900000,
+     "ARMED"
+    ],
+    [
+     1732285800000,
+     "ARMED"
+    ],
+    [
+     1732286700000,
+     "FILLED"
+    ],
+    [
+     1732287600000,
+     "FILLED"
+    ],
+    [
+     1732288500000,
+     "FILLED"
+    ],
+    [
+     1732289400000,
+     "FILLED"
+    ],
+    [
+     1732290300000,
+     "FILLED"
+    ],
+    [
+     1732291200000,
+     "FILLED"
+    ],
+    [
+     1732292100000,
+     "FILLED"
+    ],
+    [
+     1732293000000,
+     "FILLED"
+    ],
+    [
+     1732293900000,
+     "FILLED"
+    ],
+    [
+     1732294800000,
+     "FILLED"
+    ],
+    [
+     1732295700000,
+     "FILLED"
+    ],
+    [
+     1732296600000,
+     "FILLED"
+    ],
+    [
+     1732297500000,
+     "FILLED"
+    ],
+    [
+     1732298400000,
+     "FILLED"
+    ],
+    [
+     1732299300000,
+     "FILLED"
+    ],
+    [
+     1732300200000,
+     "FILLED"
+    ],
+    [
+     1732301100000,
+     "FILLED"
+    ],
+    [
+     1732302000000,
+     "FILLED"
+    ],
+    [
+     1732302900000,
+     "FILLED"
+    ],
+    [
+     1732303800000,
+     "FILLED"
+    ],
+    [
+     1732304700000,
+     "FILLED"
+    ],
+    [
+     1732305600000,
+     "FILLED"
+    ],
+    [
+     1732306500000,
+     "FILLED"
+    ],
+    [
+     1732307400000,
+     "FILLED"
+    ],
+    [
+     1732308300000,
+     "FILLED"
+    ],
+    [
+     1732309200000,
+     "FILLED"
+    ],
+    [
+     1732310100000,
+     "FILLED"
+    ],
+    [
+     1732311000000,
+     "FILLED"
+    ],
+    [
+     1732311900000,
+     "FILLED"
+    ],
+    [
+     1732312800000,
+     "FILLED"
+    ],
+    [
+     1732313700000,
+     "FILLED"
+    ],
+    [
+     1732314600000,
+     "FILLED"
+    ],
+    [
+     1732315500000,
+     "FILLED"
+    ],
+    [
+     1732316400000,
+     "FILLED"
+    ],
+    [
+     1732317300000,
+     "FILLED"
+    ],
+    [
+     1732318200000,
+     "FILLED"
+    ],
+    [
+     1732319100000,
+     "FILLED"
+    ],
+    [
+     1732320000000,
+     "FILLED"
+    ],
+    [
+     1732320900000,
+     "FILLED"
+    ],
+    [
+     1732321800000,
+     "FILLED"
+    ],
+    [
+     1732322700000,
+     "FILLED"
+    ],
+    [
+     1732323600000,
+     "FILLED"
+    ],
+    [
+     1732324500000,
+     "FILLED"
+    ],
+    [
+     1732325400000,
+     "FILLED"
+    ],
+    [
+     1732326300000,
+     "FILLED"
+    ],
+    [
+     1732327200000,
+     "FILLED"
+    ],
+    [
+     1732328100000,
+     "FILLED"
+    ],
+    [
+     1732329000000,
+     "FILLED"
+    ],
+    [
+     1732329900000,
+     "FILLED"
+    ],
+    [
+     1732330800000,
+     "FILLED"
+    ],
+    [
+     1732331700000,
+     "FILLED"
+    ],
+    [
+     1732332600000,
+     "FILLED"
+    ],
+    [
+     1732333500000,
+     "FILLED"
+    ],
+    [
+     1732334400000,
+     "FILLED"
+    ],
+    [
+     1732335300000,
+     "FILLED"
+    ],
+    [
+     1732336200000,
+     "FILLED"
+    ],
+    [
+     1732337100000,
+     "FILLED"
+    ],
+    [
+     1732338000000,
+     "FILLED"
+    ],
+    [
+     1732338900000,
+     "FILLED"
+    ],
+    [
+     1732339800000,
+     "FILLED"
+    ],
+    [
+     1732340700000,
+     "FILLED"
+    ],
+    [
+     1732341600000,
+     "FILLED"
+    ],
+    [
+     1732342500000,
+     "FILLED"
+    ],
+    [
+     1732343400000,
+     "FILLED"
+    ],
+    [
+     1732344300000,
+     "FILLED"
+    ],
+    [
+     1732345200000,
+     "FILLED"
+    ],
+    [
+     1732346100000,
+     "FILLED"
+    ],
+    [
+     1732347000000,
+     "FILLED"
+    ],
+    [
+     1732347900000,
+     "FILLED"
+    ],
+    [
+     1732348800000,
+     "FILLED"
+    ],
+    [
+     1732349700000,
+     "FILLED"
+    ],
+    [
+     1732350600000,
+     "FILLED"
+    ],
+    [
+     1732351500000,
+     "FILLED"
+    ],
+    [
+     1732352400000,
+     "FILLED"
+    ],
+    [
+     1732353300000,
+     "FILLED"
+    ],
+    [
+     1732354200000,
+     "FILLED"
+    ],
+    [
+     1732355100000,
+     "FILLED"
+    ],
+    [
+     1732356000000,
+     "FILLED"
+    ],
+    [
+     1732356900000,
+     "FILLED"
+    ],
+    [
+     1732357800000,
+     "FILLED"
+    ],
+    [
+     1732358700000,
+     "FILLED"
+    ],
+    [
+     1732359600000,
+     "FILLED"
+    ],
+    [
+     1732360500000,
+     "FILLED"
+    ],
+    [
+     1732361400000,
+     "FILLED"
+    ],
+    [
+     1732362300000,
+     "FILLED"
+    ],
+    [
+     1732363200000,
+     "FILLED"
+    ],
+    [
+     1732364100000,
+     "FILLED"
+    ],
+    [
+     1732365000000,
+     "FILLED"
+    ],
+    [
+     1732365900000,
+     "FILLED"
+    ],
+    [
+     1732366800000,
+     "FILLED"
+    ],
+    [
+     1732367700000,
+     "FILLED"
+    ],
+    [
+     1732368600000,
+     "FILLED"
+    ],
+    [
+     1732369500000,
+     "FILLED"
+    ],
+    [
+     1732370400000,
+     "FILLED"
+    ],
+    [
+     1732371300000,
+     "FILLED"
+    ],
+    [
+     1732372200000,
+     "FILLED"
+    ],
+    [
+     1732373100000,
+     "FILLED"
+    ],
+    [
+     1732374000000,
+     "FILLED"
+    ],
+    [
+     1732374900000,
+     "FILLED"
+    ],
+    [
+     1732375800000,
+     "FILLED"
+    ],
+    [
+     1732376700000,
+     "FILLED"
+    ],
+    [
+     1732377600000,
+     "FILLED"
+    ],
+    [
+     1732378500000,
+     "FILLED"
+    ],
+    [
+     1732379400000,
+     "FILLED"
+    ],
+    [
+     1732380300000,
+     "FILLED"
+    ],
+    [
+     1732381200000,
+     "FILLED"
+    ],
+    [
+     1732382100000,
+     "FILLED"
+    ],
+    [
+     1732383000000,
+     "FILLED"
+    ],
+    [
+     1732383900000,
+     "FILLED"
+    ],
+    [
+     1732384800000,
+     "FILLED"
+    ],
+    [
+     1732385700000,
+     "FILLED"
+    ],
+    [
+     1732386600000,
+     "FILLED"
+    ],
+    [
+     1732387500000,
+     "FILLED"
+    ],
+    [
+     1732388400000,
+     "FILLED"
+    ],
+    [
+     1732389300000,
+     "FILLED"
+    ],
+    [
+     1732390200000,
+     "FILLED"
+    ],
+    [
+     1732391100000,
+     "FILLED"
+    ],
+    [
+     1732392000000,
+     "FILLED"
+    ],
+    [
+     1732392900000,
+     "FILLED"
+    ],
+    [
+     1732393800000,
+     "FILLED"
+    ],
+    [
+     1732394700000,
+     "FILLED"
+    ],
+    [
+     1732395600000,
+     "FILLED"
+    ],
+    [
+     1732396500000,
+     "FILLED"
+    ],
+    [
+     1732397400000,
+     "FILLED"
+    ],
+    [
+     1732398300000,
+     "FILLED"
+    ],
+    [
+     1732399200000,
+     "FILLED"
+    ],
+    [
+     1732400100000,
+     "FILLED"
+    ],
+    [
+     1732401000000,
+     "FILLED"
+    ],
+    [
+     1732401900000,
+     "FILLED"
+    ],
+    [
+     1732402800000,
+     "FILLED"
+    ],
+    [
+     1732403700000,
+     "FILLED"
+    ],
+    [
+     1732404600000,
+     "FILLED"
+    ],
+    [
+     1732405500000,
+     "FILLED"
+    ],
+    [
+     1732406400000,
+     "FILLED"
+    ],
+    [
+     1732407300000,
+     "FILLED"
+    ],
+    [
+     1732408200000,
+     "FILLED"
+    ],
+    [
+     1732409100000,
+     "FILLED"
+    ],
+    [
+     1732410000000,
+     "FILLED"
+    ],
+    [
+     1732410900000,
+     "FILLED"
+    ],
+    [
+     1732411800000,
+     "FILLED"
+    ],
+    [
+     1732412700000,
+     "FILLED"
+    ],
+    [
+     1732413600000,
+     "FILLED"
+    ],
+    [
+     1732414500000,
+     "FILLED"
+    ],
+    [
+     1732415400000,
+     "FILLED"
+    ],
+    [
+     1732416300000,
+     "FILLED"
+    ],
+    [
+     1732417200000,
+     "FILLED"
+    ],
+    [
+     1732418100000,
+     "FILLED"
+    ],
+    [
+     1732419000000,
+     "FILLED"
+    ],
+    [
+     1732419900000,
+     "FILLED"
+    ],
+    [
+     1732420800000,
+     "FILLED"
+    ],
+    [
+     1732421700000,
+     "FILLED"
+    ],
+    [
+     1732422600000,
+     "FILLED"
+    ],
+    [
+     1732423500000,
+     "FILLED"
+    ],
+    [
+     1732424400000,
+     "FILLED"
+    ],
+    [
+     1732425300000,
+     "FILLED"
+    ],
+    [
+     1732426200000,
+     "FILLED"
+    ],
+    [
+     1732427100000,
+     "FILLED"
+    ],
+    [
+     1732428000000,
+     "FILLED"
+    ],
+    [
+     1732428900000,
+     "FILLED"
+    ],
+    [
+     1732429800000,
+     "FILLED"
+    ],
+    [
+     1732430700000,
+     "FILLED"
+    ],
+    [
+     1732431600000,
+     "FILLED"
+    ],
+    [
+     1732432500000,
+     "FILLED"
+    ],
+    [
+     1732433400000,
+     "FILLED"
+    ],
+    [
+     1732434300000,
+     "FILLED"
+    ],
+    [
+     1732435200000,
+     "FILLED"
+    ],
+    [
+     1732436100000,
+     "FILLED"
+    ],
+    [
+     1732437000000,
+     "FILLED"
+    ],
+    [
+     1732437900000,
+     "FILLED"
+    ],
+    [
+     1732438800000,
+     "FILLED"
+    ],
+    [
+     1732439700000,
+     "FILLED"
+    ],
+    [
+     1732440600000,
+     "FILLED"
+    ],
+    [
+     1732441500000,
+     "FILLED"
+    ],
+    [
+     1732442400000,
+     "FILLED"
+    ],
+    [
+     1732443300000,
+     "FILLED"
+    ],
+    [
+     1732444200000,
+     "FILLED"
+    ],
+    [
+     1732445100000,
+     "FILLED"
+    ],
+    [
+     1732446000000,
+     "FILLED"
+    ],
+    [
+     1732446900000,
+     "FILLED"
+    ],
+    [
+     1732447800000,
+     "FILLED"
+    ],
+    [
+     1732448700000,
+     "FILLED"
+    ],
+    [
+     1732449600000,
+     "FILLED"
+    ],
+    [
+     1732450500000,
+     "FILLED"
+    ],
+    [
+     1732451400000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 97287.1823,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1732283100000",
+    "order_price": 97462.4953424549,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 96592.59534245491,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1732283100000|97462.4953"
+   },
+   "transitions": [
+    [
+     1732283100000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1732285800000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1732392900000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1732393800000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1732450500000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1732452000000,
+     "FILLED",
+     "CLOSED_SL"
+    ]
+   ]
+  },
+  {
+   "at": "2024-12-13 04:30",
+   "confirm_i": 4018,
+   "confirm_ts": 1734035400000,
+   "evidence": {
+    "band_hi": 100237.7135,
+    "band_lo": 100069.0554,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 4018,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 100237.7135,
+    "e169": 100069.0554,
+    "engine_exit_supported": false,
+    "entry": 100169.8695,
+    "entry_line": 100169.8695,
+    "exit_cross_mode": "chan",
+    "fill_i": 4018,
+    "fill_ts": 1734035400000,
+    "gap_pct": -0.0807,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 100069.0554,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.9637,
+    "side": "up",
+    "stop": 99204.5695,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 4015
+   },
+   "exit_price": 99707.5,
+   "exit_reason": "chan_break_low_stop",
+   "exit_ts": 1734037800000,
+   "fill_px": 100170.25024213808,
+   "fill_ts": 1734036300000,
+   "final_state": "CLOSED_THESIS",
+   "held": 1,
+   "plan": {
+    "bar_index": 4018,
+    "bar_space": "15m",
+    "bar_ts": 1734035400000,
+    "claim_ts": 1734035400000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 100169.86951340958,
+    "stop_price": 99204.56951340957,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1734035400000,
+     "EXPECTED"
+    ],
+    [
+     1734036300000,
+     "ARMED"
+    ],
+    [
+     1734037200000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 100069.0554,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1734035400000",
+    "order_price": 100169.86951340958,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 99204.56951340957,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1734035400000|100169.8695"
+   },
+   "transitions": [
+    [
+     1734035400000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1734036300000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1734036300000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1734037800000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2025-01-07 22:15",
+   "confirm_i": 6489,
+   "confirm_ts": 1736259300000,
+   "evidence": {
+    "band_hi": 100754.8082,
+    "band_lo": 100568.7223,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 6489,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 100754.8082,
+    "e169": 100568.7223,
+    "engine_exit_supported": false,
+    "entry": 100680.0297,
+    "entry_line": 100680.0297,
+    "exit_cross_mode": "chan",
+    "fill_i": 6489,
+    "fill_ts": 1736259300000,
+    "gap_pct": -0.2905,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 100568.7223,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.4297,
+    "side": "up",
+    "stop": 100247.4297,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 6488
+   },
+   "exit_price": 100247.42973064129,
+   "exit_reason": "stop",
+   "exit_ts": 1736260500000,
+   "fill_px": 100680.37382159536,
+   "fill_ts": 1736260200000,
+   "final_state": "CLOSED_SL",
+   "held": 0,
+   "plan": {
+    "bar_index": 6489,
+    "bar_space": "15m",
+    "bar_ts": 1736259300000,
+    "claim_ts": 1736259300000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 100680.0297306413,
+    "stop_price": 100247.42973064129,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1736259300000,
+     "EXPECTED"
+    ],
+    [
+     1736260200000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 100568.7223,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1736259300000",
+    "order_price": 100680.0297306413,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 100247.42973064129,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1736259300000|100680.0297"
+   },
+   "transitions": [
+    [
+     1736259300000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1736260200000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1736260500000,
+     "FILLED",
+     "CLOSED_SL"
+    ]
+   ]
+  },
+  {
+   "at": "2025-03-02 23:15",
+   "confirm_i": 11677,
+   "confirm_ts": 1740928500000,
+   "evidence": {
+    "band_hi": 85363.8562,
+    "band_lo": 85280.8528,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 11677,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 85363.8562,
+    "e169": 85280.8528,
+    "engine_exit_supported": false,
+    "entry": 85316.9358,
+    "entry_line": 85316.9358,
+    "exit_cross_mode": "chan",
+    "fill_i": 11677,
+    "fill_ts": 1740928500000,
+    "gap_pct": 0.2485,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 85280.8528,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.6063,
+    "side": "up",
+    "stop": 84799.6358,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 11643
+   },
+   "exit_price": 0.0,
+   "exit_reason": "",
+   "exit_ts": 1740933900000,
+   "fill_px": 0.0,
+   "fill_ts": 0,
+   "final_state": "EXPIRED",
+   "held": 0,
+   "plan": {
+    "bar_index": 11677,
+    "bar_space": "15m",
+    "bar_ts": 1740928500000,
+    "claim_ts": 1740928500000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 85316.9358140384,
+    "stop_price": 84799.6358140384,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1740928500000,
+     "EXPECTED"
+    ],
+    [
+     1740929400000,
+     "ARMED"
+    ],
+    [
+     1740930300000,
+     "ARMED"
+    ],
+    [
+     1740931200000,
+     "ARMED"
+    ],
+    [
+     1740932100000,
+     "ARMED"
+    ],
+    [
+     1740933000000,
+     "ARMED"
+    ],
+    [
+     1740933900000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 85280.8528,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1740928500000",
+    "order_price": 85316.9358140384,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 84799.6358140384,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1740928500000|85316.9358"
+   },
+   "transitions": [
+    [
+     1740928500000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1740933900000,
+     "ARMED",
+     "EXPIRED"
+    ]
+   ]
+  },
+  {
+   "at": "2025-05-11 16:00",
+   "confirm_i": 18368,
+   "confirm_ts": 1746950400000,
+   "evidence": {
+    "band_hi": 103399.611,
+    "band_lo": 103236.2285,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 18368,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 103399.611,
+    "e169": 103236.2285,
+    "engine_exit_supported": false,
+    "entry": 103328.8317,
+    "entry_line": 103328.8317,
+    "exit_cross_mode": "chan",
+    "fill_i": 18368,
+    "fill_ts": 1746950400000,
+    "gap_pct": -0.0122,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 103236.2285,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.3133,
+    "side": "up",
+    "stop": 103005.1317,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 18367
+   },
+   "exit_price": 0.0,
+   "exit_reason": "",
+   "exit_ts": 1746955800000,
+   "fill_px": 0.0,
+   "fill_ts": 0,
+   "final_state": "EXPIRED",
+   "held": 0,
+   "plan": {
+    "bar_index": 18368,
+    "bar_space": "15m",
+    "bar_ts": 1746950400000,
+    "claim_ts": 1746950400000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 103328.83167827032,
+    "stop_price": 103005.13167827032,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1746950400000,
+     "EXPECTED"
+    ],
+    [
+     1746951300000,
+     "ARMED"
+    ],
+    [
+     1746952200000,
+     "ARMED"
+    ],
+    [
+     1746953100000,
+     "ARMED"
+    ],
+    [
+     1746954000000,
+     "ARMED"
+    ],
+    [
+     1746954900000,
+     "ARMED"
+    ],
+    [
+     1746955800000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 103236.2285,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1746950400000",
+    "order_price": 103328.83167827032,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 103005.13167827032,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1746950400000|103328.8317"
+   },
+   "transitions": [
+    [
+     1746950400000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1746955800000,
+     "ARMED",
+     "EXPIRED"
+    ]
+   ]
+  },
+  {
+   "at": "2025-05-20 22:15",
+   "confirm_i": 19257,
+   "confirm_ts": 1747750500000,
+   "evidence": {
+    "band_hi": 104843.8716,
+    "band_lo": 104759.0729,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 19257,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 104843.8716,
+    "e169": 104759.0729,
+    "engine_exit_supported": false,
+    "entry": 104812.2129,
+    "entry_line": 104812.2129,
+    "exit_cross_mode": "chan",
+    "fill_i": 19257,
+    "fill_ts": 1747750500000,
+    "gap_pct": -0.1951,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 104759.0729,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.4394,
+    "side": "up",
+    "stop": 104351.7129,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 19253
+   },
+   "exit_price": 104447.2,
+   "exit_reason": "chan_break_low_stop",
+   "exit_ts": 1747753200000,
+   "fill_px": 104809.95212985622,
+   "fill_ts": 1747751400000,
+   "final_state": "CLOSED_THESIS",
+   "held": 2,
+   "plan": {
+    "bar_index": 19257,
+    "bar_space": "15m",
+    "bar_ts": 1747750500000,
+    "claim_ts": 1747750500000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 104812.21285487396,
+    "stop_price": 104351.71285487396,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1747750500000,
+     "EXPECTED"
+    ],
+    [
+     1747751400000,
+     "ARMED"
+    ],
+    [
+     1747752300000,
+     "FILLED"
+    ],
+    [
+     1747753200000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 104759.0729,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1747750500000",
+    "order_price": 104812.21285487396,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 104351.71285487396,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1747750500000|104812.2129"
+   },
+   "transitions": [
+    [
+     1747750500000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1747751400000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1747751400000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1747753200000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2025-05-27 10:30",
+   "confirm_i": 19882,
+   "confirm_ts": 1748313000000,
+   "evidence": {
+    "band_hi": 109015.4438,
+    "band_lo": 108969.4582,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 19882,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 109015.4438,
+    "e169": 108969.4582,
+    "engine_exit_supported": false,
+    "entry": 109003.7973,
+    "entry_line": 109003.7973,
+    "exit_cross_mode": "chan",
+    "fill_i": 19882,
+    "fill_ts": 1748313000000,
+    "gap_pct": -0.1589,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 108969.4582,
+    "kind": "15m回调通道多",
+    "risk_pct": 1.169,
+    "side": "up",
+    "stop": 107729.5973,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 19878
+   },
+   "exit_price": 107855.0,
+   "exit_reason": "chan_break_low_stop",
+   "exit_ts": 1748441400000,
+   "fill_px": 108997.04959316338,
+   "fill_ts": 1748313900000,
+   "final_state": "CLOSED_THESIS",
+   "held": 141,
+   "plan": {
+    "bar_index": 19882,
+    "bar_space": "15m",
+    "bar_ts": 1748313000000,
+    "claim_ts": 1748313000000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 109003.79729123996,
+    "stop_price": 107729.59729123996,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1748313000000,
+     "EXPECTED"
+    ],
+    [
+     1748313900000,
+     "ARMED"
+    ],
+    [
+     1748314800000,
+     "FILLED"
+    ],
+    [
+     1748315700000,
+     "FILLED"
+    ],
+    [
+     1748316600000,
+     "FILLED"
+    ],
+    [
+     1748317500000,
+     "FILLED"
+    ],
+    [
+     1748318400000,
+     "FILLED"
+    ],
+    [
+     1748319300000,
+     "FILLED"
+    ],
+    [
+     1748320200000,
+     "FILLED"
+    ],
+    [
+     1748321100000,
+     "FILLED"
+    ],
+    [
+     1748322000000,
+     "FILLED"
+    ],
+    [
+     1748322900000,
+     "FILLED"
+    ],
+    [
+     1748323800000,
+     "FILLED"
+    ],
+    [
+     1748324700000,
+     "FILLED"
+    ],
+    [
+     1748325600000,
+     "FILLED"
+    ],
+    [
+     1748326500000,
+     "FILLED"
+    ],
+    [
+     1748327400000,
+     "FILLED"
+    ],
+    [
+     1748328300000,
+     "FILLED"
+    ],
+    [
+     1748329200000,
+     "FILLED"
+    ],
+    [
+     1748330100000,
+     "FILLED"
+    ],
+    [
+     1748331000000,
+     "FILLED"
+    ],
+    [
+     1748331900000,
+     "FILLED"
+    ],
+    [
+     1748332800000,
+     "FILLED"
+    ],
+    [
+     1748333700000,
+     "FILLED"
+    ],
+    [
+     1748334600000,
+     "FILLED"
+    ],
+    [
+     1748335500000,
+     "FILLED"
+    ],
+    [
+     1748336400000,
+     "FILLED"
+    ],
+    [
+     1748337300000,
+     "FILLED"
+    ],
+    [
+     1748338200000,
+     "FILLED"
+    ],
+    [
+     1748339100000,
+     "FILLED"
+    ],
+    [
+     1748340000000,
+     "FILLED"
+    ],
+    [
+     1748340900000,
+     "FILLED"
+    ],
+    [
+     1748341800000,
+     "FILLED"
+    ],
+    [
+     1748342700000,
+     "FILLED"
+    ],
+    [
+     1748343600000,
+     "FILLED"
+    ],
+    [
+     1748344500000,
+     "FILLED"
+    ],
+    [
+     1748345400000,
+     "FILLED"
+    ],
+    [
+     1748346300000,
+     "FILLED"
+    ],
+    [
+     1748347200000,
+     "FILLED"
+    ],
+    [
+     1748348100000,
+     "FILLED"
+    ],
+    [
+     1748349000000,
+     "FILLED"
+    ],
+    [
+     1748349900000,
+     "FILLED"
+    ],
+    [
+     1748350800000,
+     "FILLED"
+    ],
+    [
+     1748351700000,
+     "FILLED"
+    ],
+    [
+     1748352600000,
+     "FILLED"
+    ],
+    [
+     1748353500000,
+     "FILLED"
+    ],
+    [
+     1748354400000,
+     "FILLED"
+    ],
+    [
+     1748355300000,
+     "FILLED"
+    ],
+    [
+     1748356200000,
+     "FILLED"
+    ],
+    [
+     1748357100000,
+     "FILLED"
+    ],
+    [
+     1748358000000,
+     "FILLED"
+    ],
+    [
+     1748358900000,
+     "FILLED"
+    ],
+    [
+     1748359800000,
+     "FILLED"
+    ],
+    [
+     1748360700000,
+     "FILLED"
+    ],
+    [
+     1748361600000,
+     "FILLED"
+    ],
+    [
+     1748362500000,
+     "FILLED"
+    ],
+    [
+     1748363400000,
+     "FILLED"
+    ],
+    [
+     1748364300000,
+     "FILLED"
+    ],
+    [
+     1748365200000,
+     "FILLED"
+    ],
+    [
+     1748366100000,
+     "FILLED"
+    ],
+    [
+     1748367000000,
+     "FILLED"
+    ],
+    [
+     1748367900000,
+     "FILLED"
+    ],
+    [
+     1748368800000,
+     "FILLED"
+    ],
+    [
+     1748369700000,
+     "FILLED"
+    ],
+    [
+     1748370600000,
+     "FILLED"
+    ],
+    [
+     1748371500000,
+     "FILLED"
+    ],
+    [
+     1748372400000,
+     "FILLED"
+    ],
+    [
+     1748373300000,
+     "FILLED"
+    ],
+    [
+     1748374200000,
+     "FILLED"
+    ],
+    [
+     1748375100000,
+     "FILLED"
+    ],
+    [
+     1748376000000,
+     "FILLED"
+    ],
+    [
+     1748376900000,
+     "FILLED"
+    ],
+    [
+     1748377800000,
+     "FILLED"
+    ],
+    [
+     1748378700000,
+     "FILLED"
+    ],
+    [
+     1748379600000,
+     "FILLED"
+    ],
+    [
+     1748380500000,
+     "FILLED"
+    ],
+    [
+     1748381400000,
+     "FILLED"
+    ],
+    [
+     1748382300000,
+     "FILLED"
+    ],
+    [
+     1748383200000,
+     "FILLED"
+    ],
+    [
+     1748384100000,
+     "FILLED"
+    ],
+    [
+     1748385000000,
+     "FILLED"
+    ],
+    [
+     1748385900000,
+     "FILLED"
+    ],
+    [
+     1748386800000,
+     "FILLED"
+    ],
+    [
+     1748387700000,
+     "FILLED"
+    ],
+    [
+     1748388600000,
+     "FILLED"
+    ],
+    [
+     1748389500000,
+     "FILLED"
+    ],
+    [
+     1748390400000,
+     "FILLED"
+    ],
+    [
+     1748391300000,
+     "FILLED"
+    ],
+    [
+     1748392200000,
+     "FILLED"
+    ],
+    [
+     1748393100000,
+     "FILLED"
+    ],
+    [
+     1748394000000,
+     "FILLED"
+    ],
+    [
+     1748394900000,
+     "FILLED"
+    ],
+    [
+     1748395800000,
+     "FILLED"
+    ],
+    [
+     1748396700000,
+     "FILLED"
+    ],
+    [
+     1748397600000,
+     "FILLED"
+    ],
+    [
+     1748398500000,
+     "FILLED"
+    ],
+    [
+     1748399400000,
+     "FILLED"
+    ],
+    [
+     1748400300000,
+     "FILLED"
+    ],
+    [
+     1748401200000,
+     "FILLED"
+    ],
+    [
+     1748402100000,
+     "FILLED"
+    ],
+    [
+     1748403000000,
+     "FILLED"
+    ],
+    [
+     1748403900000,
+     "FILLED"
+    ],
+    [
+     1748404800000,
+     "FILLED"
+    ],
+    [
+     1748405700000,
+     "FILLED"
+    ],
+    [
+     1748406600000,
+     "FILLED"
+    ],
+    [
+     1748407500000,
+     "FILLED"
+    ],
+    [
+     1748408400000,
+     "FILLED"
+    ],
+    [
+     1748409300000,
+     "FILLED"
+    ],
+    [
+     1748410200000,
+     "FILLED"
+    ],
+    [
+     1748411100000,
+     "FILLED"
+    ],
+    [
+     1748412000000,
+     "FILLED"
+    ],
+    [
+     1748412900000,
+     "FILLED"
+    ],
+    [
+     1748413800000,
+     "FILLED"
+    ],
+    [
+     1748414700000,
+     "FILLED"
+    ],
+    [
+     1748415600000,
+     "FILLED"
+    ],
+    [
+     1748416500000,
+     "FILLED"
+    ],
+    [
+     1748417400000,
+     "FILLED"
+    ],
+    [
+     1748418300000,
+     "FILLED"
+    ],
+    [
+     1748419200000,
+     "FILLED"
+    ],
+    [
+     1748420100000,
+     "FILLED"
+    ],
+    [
+     1748421000000,
+     "FILLED"
+    ],
+    [
+     1748421900000,
+     "FILLED"
+    ],
+    [
+     1748422800000,
+     "FILLED"
+    ],
+    [
+     1748423700000,
+     "FILLED"
+    ],
+    [
+     1748424600000,
+     "FILLED"
+    ],
+    [
+     1748425500000,
+     "FILLED"
+    ],
+    [
+     1748426400000,
+     "FILLED"
+    ],
+    [
+     1748427300000,
+     "FILLED"
+    ],
+    [
+     1748428200000,
+     "FILLED"
+    ],
+    [
+     1748429100000,
+     "FILLED"
+    ],
+    [
+     1748430000000,
+     "FILLED"
+    ],
+    [
+     1748430900000,
+     "FILLED"
+    ],
+    [
+     1748431800000,
+     "FILLED"
+    ],
+    [
+     1748432700000,
+     "FILLED"
+    ],
+    [
+     1748433600000,
+     "FILLED"
+    ],
+    [
+     1748434500000,
+     "FILLED"
+    ],
+    [
+     1748435400000,
+     "FILLED"
+    ],
+    [
+     1748436300000,
+     "FILLED"
+    ],
+    [
+     1748437200000,
+     "FILLED"
+    ],
+    [
+     1748438100000,
+     "FILLED"
+    ],
+    [
+     1748439000000,
+     "FILLED"
+    ],
+    [
+     1748439900000,
+     "FILLED"
+    ],
+    [
+     1748440800000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 108969.4582,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1748313000000",
+    "order_price": 109003.79729123996,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 107729.59729123996,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1748313000000|109003.7973"
+   },
+   "transitions": [
+    [
+     1748313000000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1748313900000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1748313900000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1748441400000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2025-06-17 10:45",
+   "confirm_i": 21899,
+   "confirm_ts": 1750128300000,
+   "evidence": {
+    "band_hi": 106817.5763,
+    "band_lo": 106693.1807,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 21899,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 106817.5763,
+    "e169": 106693.1807,
+    "engine_exit_supported": false,
+    "entry": 106759.0873,
+    "entry_line": 106759.0873,
+    "exit_cross_mode": "chan",
+    "fill_i": 21899,
+    "fill_ts": 1750128300000,
+    "gap_pct": -0.0897,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 106693.1807,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.7582,
+    "side": "up",
+    "stop": 105949.5873,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 21894
+   },
+   "exit_price": 0.0,
+   "exit_reason": "",
+   "exit_ts": 1750133700000,
+   "fill_px": 0.0,
+   "fill_ts": 0,
+   "final_state": "EXPIRED",
+   "held": 0,
+   "plan": {
+    "bar_index": 21899,
+    "bar_space": "15m",
+    "bar_ts": 1750128300000,
+    "claim_ts": 1750128300000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 106759.08730556736,
+    "stop_price": 105949.58730556736,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1750128300000,
+     "EXPECTED"
+    ],
+    [
+     1750129200000,
+     "ARMED"
+    ],
+    [
+     1750130100000,
+     "ARMED"
+    ],
+    [
+     1750131000000,
+     "ARMED"
+    ],
+    [
+     1750131900000,
+     "ARMED"
+    ],
+    [
+     1750132800000,
+     "ARMED"
+    ],
+    [
+     1750133700000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 106693.1807,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1750128300000",
+    "order_price": 106759.08730556736,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 105949.58730556736,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1750128300000|106759.0873"
+   },
+   "transitions": [
+    [
+     1750128300000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1750133700000,
+     "ARMED",
+     "EXPIRED"
+    ]
+   ]
+  },
+  {
+   "at": "2025-06-27 08:15",
+   "confirm_i": 22849,
+   "confirm_ts": 1750983300000,
+   "evidence": {
+    "band_hi": 107081.6071,
+    "band_lo": 106967.6623,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 22849,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 107081.6071,
+    "e169": 106967.6623,
+    "engine_exit_supported": false,
+    "entry": 107035.0605,
+    "entry_line": 107035.0605,
+    "exit_cross_mode": "chan",
+    "fill_i": 22849,
+    "fill_ts": 1750983300000,
+    "gap_pct": -0.1096,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 106967.6623,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.257,
+    "side": "up",
+    "stop": 106759.9605,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 22848
+   },
+   "exit_price": 106850.0,
+   "exit_reason": "chan_break_low_stop",
+   "exit_ts": 1750985100000,
+   "fill_px": 107036.02913989172,
+   "fill_ts": 1750984800000,
+   "final_state": "CLOSED_THESIS",
+   "held": 1,
+   "plan": {
+    "bar_index": 22849,
+    "bar_space": "15m",
+    "bar_ts": 1750983300000,
+    "claim_ts": 1750983300000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 107035.06046463778,
+    "stop_price": 106759.96046463778,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1750983300000,
+     "EXPECTED"
+    ],
+    [
+     1750984200000,
+     "ARMED"
+    ],
+    [
+     1750985100000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 106967.6623,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1750983300000",
+    "order_price": 107035.06046463778,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 106759.96046463778,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1750983300000|107035.0605"
+   },
+   "transitions": [
+    [
+     1750983300000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1750984800000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1750984200000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1750985100000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2025-07-09 13:30",
+   "confirm_i": 24022,
+   "confirm_ts": 1752039000000,
+   "evidence": {
+    "band_hi": 108540.9257,
+    "band_lo": 108525.5044,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 24022,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 108540.9257,
+    "e169": 108525.5044,
+    "engine_exit_supported": false,
+    "entry": 108530.9406,
+    "entry_line": 108530.9406,
+    "exit_cross_mode": "chan",
+    "fill_i": 24022,
+    "fill_ts": 1752039000000,
+    "gap_pct": -0.0659,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 108525.5044,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.2044,
+    "side": "up",
+    "stop": 108309.1406,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 24020
+   },
+   "exit_price": 0.0,
+   "exit_reason": "",
+   "exit_ts": 1752044400000,
+   "fill_px": 0.0,
+   "fill_ts": 0,
+   "final_state": "EXPIRED",
+   "held": 0,
+   "plan": {
+    "bar_index": 24022,
+    "bar_space": "15m",
+    "bar_ts": 1752039000000,
+    "claim_ts": 1752039000000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 108530.94062174908,
+    "stop_price": 108309.14062174907,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1752039000000,
+     "EXPECTED"
+    ],
+    [
+     1752039900000,
+     "ARMED"
+    ],
+    [
+     1752040800000,
+     "ARMED"
+    ],
+    [
+     1752041700000,
+     "ARMED"
+    ],
+    [
+     1752042600000,
+     "ARMED"
+    ],
+    [
+     1752043500000,
+     "ARMED"
+    ],
+    [
+     1752044400000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 108525.5044,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1752039000000",
+    "order_price": 108530.94062174908,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 108309.14062174907,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1752039000000|108530.9406"
+   },
+   "transitions": [
+    [
+     1752039000000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1752044400000,
+     "ARMED",
+     "EXPIRED"
+    ]
+   ]
+  },
+  {
+   "at": "2025-07-22 02:15",
+   "confirm_i": 25225,
+   "confirm_ts": 1753121700000,
+   "evidence": {
+    "band_hi": 118223.2841,
+    "band_lo": 118216.3253,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 25225,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 118223.2841,
+    "e169": 118216.3253,
+    "engine_exit_supported": false,
+    "entry": 118224.024,
+    "entry_line": 118224.024,
+    "exit_cross_mode": "chan",
+    "fill_i": 25225,
+    "fill_ts": 1753121700000,
+    "gap_pct": -0.0317,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 118216.3253,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.4967,
+    "side": "up",
+    "stop": 117636.824,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 25218
+   },
+   "exit_price": 117636.82395154457,
+   "exit_reason": "stop",
+   "exit_ts": 1753122600000,
+   "fill_px": 118220.50058772734,
+   "fill_ts": 1753122600000,
+   "final_state": "CLOSED_SL",
+   "held": 0,
+   "plan": {
+    "bar_index": 25225,
+    "bar_space": "15m",
+    "bar_ts": 1753121700000,
+    "claim_ts": 1753121700000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 118224.02395154457,
+    "stop_price": 117636.82395154457,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1753121700000,
+     "EXPECTED"
+    ],
+    [
+     1753122600000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 118216.3253,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1753121700000",
+    "order_price": 118224.02395154457,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 117636.82395154457,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1753121700000|118224.0240"
+   },
+   "transitions": [
+    [
+     1753121700000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1753122600000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1753122600000,
+     "FILLED",
+     "CLOSED_SL"
+    ]
+   ]
+  },
+  {
+   "at": "2025-08-09 13:00",
+   "confirm_i": 26996,
+   "confirm_ts": 1754715600000,
+   "evidence": {
+    "band_hi": 116405.3174,
+    "band_lo": 116327.9494,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 26996,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 116405.3174,
+    "e169": 116327.9494,
+    "engine_exit_supported": false,
+    "entry": 116372.7222,
+    "entry_line": 116372.7222,
+    "exit_cross_mode": "chan",
+    "fill_i": 26996,
+    "fill_ts": 1754715600000,
+    "gap_pct": -0.0502,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 116327.9494,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.2536,
+    "side": "up",
+    "stop": 116077.6222,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 26994
+   },
+   "exit_price": 0.0,
+   "exit_reason": "",
+   "exit_ts": 1754721000000,
+   "fill_px": 0.0,
+   "fill_ts": 0,
+   "final_state": "EXPIRED",
+   "held": 0,
+   "plan": {
+    "bar_index": 26996,
+    "bar_space": "15m",
+    "bar_ts": 1754715600000,
+    "claim_ts": 1754715600000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 116372.72216823188,
+    "stop_price": 116077.62216823187,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1754715600000,
+     "EXPECTED"
+    ],
+    [
+     1754716500000,
+     "ARMED"
+    ],
+    [
+     1754717400000,
+     "ARMED"
+    ],
+    [
+     1754718300000,
+     "ARMED"
+    ],
+    [
+     1754719200000,
+     "ARMED"
+    ],
+    [
+     1754720100000,
+     "ARMED"
+    ],
+    [
+     1754721000000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 116327.9494,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1754715600000",
+    "order_price": 116372.72216823188,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 116077.62216823187,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1754715600000|116372.7222"
+   },
+   "transitions": [
+    [
+     1754715600000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1754721000000,
+     "ARMED",
+     "EXPIRED"
+    ]
+   ]
+  },
+  {
+   "at": "2025-10-21 22:00",
+   "confirm_i": 34040,
+   "confirm_ts": 1761055200000,
+   "evidence": {
+    "band_hi": 109099.8461,
+    "band_lo": 109086.3836,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 34040,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 109099.8461,
+    "e169": 109086.3836,
+    "engine_exit_supported": false,
+    "entry": 109086.5528,
+    "entry_line": 109086.5528,
+    "exit_cross_mode": "chan",
+    "fill_i": 34040,
+    "fill_ts": 1761055200000,
+    "gap_pct": -0.315,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 109086.3836,
+    "kind": "15m回调通道多",
+    "risk_pct": 1.0779,
+    "side": "up",
+    "stop": 107910.7528,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 33998
+   },
+   "exit_price": 0.0,
+   "exit_reason": "",
+   "exit_ts": 1761060600000,
+   "fill_px": 0.0,
+   "fill_ts": 0,
+   "final_state": "EXPIRED",
+   "held": 0,
+   "plan": {
+    "bar_index": 34040,
+    "bar_space": "15m",
+    "bar_ts": 1761055200000,
+    "claim_ts": 1761055200000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 109086.55283610338,
+    "stop_price": 107910.75283610338,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1761055200000,
+     "EXPECTED"
+    ],
+    [
+     1761056100000,
+     "ARMED"
+    ],
+    [
+     1761057000000,
+     "ARMED"
+    ],
+    [
+     1761057900000,
+     "ARMED"
+    ],
+    [
+     1761058800000,
+     "ARMED"
+    ],
+    [
+     1761059700000,
+     "ARMED"
+    ],
+    [
+     1761060600000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 109086.3836,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1761055200000",
+    "order_price": 109086.55283610338,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 107910.75283610338,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1761055200000|109086.5528"
+   },
+   "transitions": [
+    [
+     1761055200000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1761060600000,
+     "ARMED",
+     "EXPIRED"
+    ]
+   ]
+  },
+  {
+   "at": "2025-10-28 05:45",
+   "confirm_i": 34647,
+   "confirm_ts": 1761601500000,
+   "evidence": {
+    "band_hi": 114354.3159,
+    "band_lo": 114149.4003,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 34647,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 114354.3159,
+    "e169": 114149.4003,
+    "engine_exit_supported": false,
+    "entry": 114272.6395,
+    "entry_line": 114272.6395,
+    "exit_cross_mode": "chan",
+    "fill_i": 34647,
+    "fill_ts": 1761601500000,
+    "gap_pct": -0.0858,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 114149.4003,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.348,
+    "side": "up",
+    "stop": 113874.9395,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 34644
+   },
+   "exit_price": 113978.0,
+   "exit_reason": "chan_effective_break",
+   "exit_ts": 1761606600000,
+   "fill_px": 114272.34969435562,
+   "fill_ts": 1761602400000,
+   "final_state": "CLOSED_THESIS",
+   "held": 4,
+   "plan": {
+    "bar_index": 34647,
+    "bar_space": "15m",
+    "bar_ts": 1761601500000,
+    "claim_ts": 1761601500000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 114272.63948335226,
+    "stop_price": 113874.93948335227,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1761601500000,
+     "EXPECTED"
+    ],
+    [
+     1761602400000,
+     "ARMED"
+    ],
+    [
+     1761603300000,
+     "FILLED"
+    ],
+    [
+     1761604200000,
+     "FILLED"
+    ],
+    [
+     1761605100000,
+     "FILLED"
+    ],
+    [
+     1761606000000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 114149.4003,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1761601500000",
+    "order_price": 114272.63948335226,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 113874.93948335227,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1761601500000|114272.6395"
+   },
+   "transitions": [
+    [
+     1761601500000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1761602400000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1761605100000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1761606600000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2026-01-29 09:00",
+   "confirm_i": 43588,
+   "confirm_ts": 1769648400000,
+   "evidence": {
+    "band_hi": 89110.5045,
+    "band_lo": 89044.8175,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 43588,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 89110.5045,
+    "e169": 89044.8175,
+    "engine_exit_supported": false,
+    "entry": 89084.4629,
+    "entry_line": 89084.4629,
+    "exit_cross_mode": "chan",
+    "fill_i": 43588,
+    "fill_ts": 1769648400000,
+    "gap_pct": -0.1181,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 89044.8175,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.2995,
+    "side": "up",
+    "stop": 88817.6629,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 43586
+   },
+   "exit_price": 88817.66285094102,
+   "exit_reason": "stop",
+   "exit_ts": 1769649900000,
+   "fill_px": 89084.22971594862,
+   "fill_ts": 1769649300000,
+   "final_state": "CLOSED_SL",
+   "held": 0,
+   "plan": {
+    "bar_index": 43588,
+    "bar_space": "15m",
+    "bar_ts": 1769648400000,
+    "claim_ts": 1769648400000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 89084.46285094102,
+    "stop_price": 88817.66285094102,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1769648400000,
+     "EXPECTED"
+    ],
+    [
+     1769649300000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 89044.8175,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1769648400000",
+    "order_price": 89084.46285094102,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 88817.66285094102,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1769648400000|89084.4629"
+   },
+   "transitions": [
+    [
+     1769648400000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1769649300000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1769649900000,
+     "FILLED",
+     "CLOSED_SL"
+    ]
+   ]
+  },
+  {
+   "at": "2026-02-27 03:00",
+   "confirm_i": 46348,
+   "confirm_ts": 1772132400000,
+   "evidence": {
+    "band_hi": 67319.9166,
+    "band_lo": 67184.0607,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 46348,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 67319.9166,
+    "e169": 67184.0607,
+    "engine_exit_supported": false,
+    "entry": 67263.0045,
+    "entry_line": 67263.0045,
+    "exit_cross_mode": "chan",
+    "fill_i": 46348,
+    "fill_ts": 1772132400000,
+    "gap_pct": -0.2877,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 67184.0607,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.852,
+    "side": "up",
+    "stop": 66689.9045,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 46335
+   },
+   "exit_price": 0.0,
+   "exit_reason": "",
+   "exit_ts": 1772137800000,
+   "fill_px": 0.0,
+   "fill_ts": 0,
+   "final_state": "EXPIRED",
+   "held": 0,
+   "plan": {
+    "bar_index": 46348,
+    "bar_space": "15m",
+    "bar_ts": 1772132400000,
+    "claim_ts": 1772132400000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 67263.00448474569,
+    "stop_price": 66689.90448474568,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1772132400000,
+     "EXPECTED"
+    ],
+    [
+     1772133300000,
+     "ARMED"
+    ],
+    [
+     1772134200000,
+     "ARMED"
+    ],
+    [
+     1772135100000,
+     "ARMED"
+    ],
+    [
+     1772136000000,
+     "ARMED"
+    ],
+    [
+     1772136900000,
+     "ARMED"
+    ],
+    [
+     1772137800000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 67184.0607,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1772132400000",
+    "order_price": 67263.00448474569,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 66689.90448474568,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1772132400000|67263.0045"
+   },
+   "transitions": [
+    [
+     1772132400000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1772137800000,
+     "ARMED",
+     "EXPIRED"
+    ]
+   ]
+  },
+  {
+   "at": "2026-03-11 14:00",
+   "confirm_i": 47544,
+   "confirm_ts": 1773208800000,
+   "evidence": {
+    "band_hi": 69696.5692,
+    "band_lo": 69587.5438,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 47544,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 69696.5692,
+    "e169": 69587.5438,
+    "engine_exit_supported": false,
+    "entry": 69652.7236,
+    "entry_line": 69652.7236,
+    "exit_cross_mode": "chan",
+    "fill_i": 47544,
+    "fill_ts": 1773208800000,
+    "gap_pct": -0.2065,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 69587.5438,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.828,
+    "side": "up",
+    "stop": 69076.0236,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 47543
+   },
+   "exit_price": 69496.0,
+   "exit_reason": "chan_effective_break",
+   "exit_ts": 1773221100000,
+   "fill_px": 69652.95902983838,
+   "fill_ts": 1773209700000,
+   "final_state": "CLOSED_THESIS",
+   "held": 12,
+   "plan": {
+    "bar_index": 47544,
+    "bar_space": "15m",
+    "bar_ts": 1773208800000,
+    "claim_ts": 1773208800000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 69652.72357190344,
+    "stop_price": 69076.02357190344,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1773208800000,
+     "EXPECTED"
+    ],
+    [
+     1773209700000,
+     "ARMED"
+    ],
+    [
+     1773210600000,
+     "FILLED"
+    ],
+    [
+     1773211500000,
+     "FILLED"
+    ],
+    [
+     1773212400000,
+     "FILLED"
+    ],
+    [
+     1773213300000,
+     "FILLED"
+    ],
+    [
+     1773214200000,
+     "FILLED"
+    ],
+    [
+     1773215100000,
+     "FILLED"
+    ],
+    [
+     1773216000000,
+     "FILLED"
+    ],
+    [
+     1773216900000,
+     "FILLED"
+    ],
+    [
+     1773217800000,
+     "FILLED"
+    ],
+    [
+     1773218700000,
+     "FILLED"
+    ],
+    [
+     1773219600000,
+     "FILLED"
+    ],
+    [
+     1773220500000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 69587.5438,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1773208800000",
+    "order_price": 69652.72357190344,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 69076.02357190344,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1773208800000|69652.7236"
+   },
+   "transitions": [
+    [
+     1773208800000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1773209700000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1773214200000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1773215100000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1773216900000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1773217800000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1773219600000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1773221100000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2026-03-14 12:30",
+   "confirm_i": 47826,
+   "confirm_ts": 1773462600000,
+   "evidence": {
+    "band_hi": 71111.4577,
+    "band_lo": 71045.8974,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 47826,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 71111.4577,
+    "e169": 71045.8974,
+    "engine_exit_supported": false,
+    "entry": 71083.2753,
+    "entry_line": 71083.2753,
+    "exit_cross_mode": "chan",
+    "fill_i": 47826,
+    "fill_ts": 1773462600000,
+    "gap_pct": -0.3355,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 71045.8974,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.3125,
+    "side": "up",
+    "stop": 70861.1753,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 47799
+   },
+   "exit_price": 70977.0,
+   "exit_reason": "chan_break_low_stop",
+   "exit_ts": 1773464700000,
+   "fill_px": 71085.23359839081,
+   "fill_ts": 1773463800000,
+   "final_state": "CLOSED_THESIS",
+   "held": 1,
+   "plan": {
+    "bar_index": 47826,
+    "bar_space": "15m",
+    "bar_ts": 1773462600000,
+    "claim_ts": 1773462600000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 71083.27534582824,
+    "stop_price": 70861.17534582823,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1773462600000,
+     "EXPECTED"
+    ],
+    [
+     1773463500000,
+     "ARMED"
+    ],
+    [
+     1773464400000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 71045.8974,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1773462600000",
+    "order_price": 71083.27534582824,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 70861.17534582823,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1773462600000|71083.2753"
+   },
+   "transitions": [
+    [
+     1773462600000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1773463800000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1773463500000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1773464700000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2026-05-03 11:45",
+   "confirm_i": 52623,
+   "confirm_ts": 1777779900000,
+   "evidence": {
+    "band_hi": 78147.7461,
+    "band_lo": 78067.6052,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 52623,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 78147.7461,
+    "e169": 78067.6052,
+    "engine_exit_supported": false,
+    "entry": 78115.1154,
+    "entry_line": 78115.1154,
+    "exit_cross_mode": "chan",
+    "fill_i": 52623,
+    "fill_ts": 1777779900000,
+    "gap_pct": -0.0982,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 78067.6052,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.2599,
+    "side": "up",
+    "stop": 77912.1154,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 52622
+   },
+   "exit_price": 80765.3,
+   "exit_reason": "chan_time_horizon",
+   "exit_ts": 1777953600000,
+   "fill_px": 78115.68976660937,
+   "fill_ts": 1777781100000,
+   "final_state": "CLOSED_THESIS",
+   "held": 192,
+   "plan": {
+    "bar_index": 52623,
+    "bar_space": "15m",
+    "bar_ts": 1777779900000,
+    "claim_ts": 1777779900000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 78115.11539337577,
+    "stop_price": 77912.11539337577,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1777779900000,
+     "EXPECTED"
+    ],
+    [
+     1777780800000,
+     "ARMED"
+    ],
+    [
+     1777781700000,
+     "FILLED"
+    ],
+    [
+     1777782600000,
+     "FILLED"
+    ],
+    [
+     1777783500000,
+     "FILLED"
+    ],
+    [
+     1777784400000,
+     "FILLED"
+    ],
+    [
+     1777785300000,
+     "FILLED"
+    ],
+    [
+     1777786200000,
+     "FILLED"
+    ],
+    [
+     1777787100000,
+     "FILLED"
+    ],
+    [
+     1777788000000,
+     "FILLED"
+    ],
+    [
+     1777788900000,
+     "FILLED"
+    ],
+    [
+     1777789800000,
+     "FILLED"
+    ],
+    [
+     1777790700000,
+     "FILLED"
+    ],
+    [
+     1777791600000,
+     "FILLED"
+    ],
+    [
+     1777792500000,
+     "FILLED"
+    ],
+    [
+     1777793400000,
+     "FILLED"
+    ],
+    [
+     1777794300000,
+     "FILLED"
+    ],
+    [
+     1777795200000,
+     "FILLED"
+    ],
+    [
+     1777796100000,
+     "FILLED"
+    ],
+    [
+     1777797000000,
+     "FILLED"
+    ],
+    [
+     1777797900000,
+     "FILLED"
+    ],
+    [
+     1777798800000,
+     "FILLED"
+    ],
+    [
+     1777799700000,
+     "FILLED"
+    ],
+    [
+     1777800600000,
+     "FILLED"
+    ],
+    [
+     1777801500000,
+     "FILLED"
+    ],
+    [
+     1777802400000,
+     "FILLED"
+    ],
+    [
+     1777803300000,
+     "FILLED"
+    ],
+    [
+     1777804200000,
+     "FILLED"
+    ],
+    [
+     1777805100000,
+     "FILLED"
+    ],
+    [
+     1777806000000,
+     "FILLED"
+    ],
+    [
+     1777806900000,
+     "FILLED"
+    ],
+    [
+     1777807800000,
+     "FILLED"
+    ],
+    [
+     1777808700000,
+     "FILLED"
+    ],
+    [
+     1777809600000,
+     "FILLED"
+    ],
+    [
+     1777810500000,
+     "FILLED"
+    ],
+    [
+     1777811400000,
+     "FILLED"
+    ],
+    [
+     1777812300000,
+     "FILLED"
+    ],
+    [
+     1777813200000,
+     "FILLED"
+    ],
+    [
+     1777814100000,
+     "FILLED"
+    ],
+    [
+     1777815000000,
+     "FILLED"
+    ],
+    [
+     1777815900000,
+     "FILLED"
+    ],
+    [
+     1777816800000,
+     "FILLED"
+    ],
+    [
+     1777817700000,
+     "FILLED"
+    ],
+    [
+     1777818600000,
+     "FILLED"
+    ],
+    [
+     1777819500000,
+     "FILLED"
+    ],
+    [
+     1777820400000,
+     "FILLED"
+    ],
+    [
+     1777821300000,
+     "FILLED"
+    ],
+    [
+     1777822200000,
+     "FILLED"
+    ],
+    [
+     1777823100000,
+     "FILLED"
+    ],
+    [
+     1777824000000,
+     "FILLED"
+    ],
+    [
+     1777824900000,
+     "FILLED"
+    ],
+    [
+     1777825800000,
+     "FILLED"
+    ],
+    [
+     1777826700000,
+     "FILLED"
+    ],
+    [
+     1777827600000,
+     "FILLED"
+    ],
+    [
+     1777828500000,
+     "FILLED"
+    ],
+    [
+     1777829400000,
+     "FILLED"
+    ],
+    [
+     1777830300000,
+     "FILLED"
+    ],
+    [
+     1777831200000,
+     "FILLED"
+    ],
+    [
+     1777832100000,
+     "FILLED"
+    ],
+    [
+     1777833000000,
+     "FILLED"
+    ],
+    [
+     1777833900000,
+     "FILLED"
+    ],
+    [
+     1777834800000,
+     "FILLED"
+    ],
+    [
+     1777835700000,
+     "FILLED"
+    ],
+    [
+     1777836600000,
+     "FILLED"
+    ],
+    [
+     1777837500000,
+     "FILLED"
+    ],
+    [
+     1777838400000,
+     "FILLED"
+    ],
+    [
+     1777839300000,
+     "FILLED"
+    ],
+    [
+     1777840200000,
+     "FILLED"
+    ],
+    [
+     1777841100000,
+     "FILLED"
+    ],
+    [
+     1777842000000,
+     "FILLED"
+    ],
+    [
+     1777842900000,
+     "FILLED"
+    ],
+    [
+     1777843800000,
+     "FILLED"
+    ],
+    [
+     1777844700000,
+     "FILLED"
+    ],
+    [
+     1777845600000,
+     "FILLED"
+    ],
+    [
+     1777846500000,
+     "FILLED"
+    ],
+    [
+     1777847400000,
+     "FILLED"
+    ],
+    [
+     1777848300000,
+     "FILLED"
+    ],
+    [
+     1777849200000,
+     "FILLED"
+    ],
+    [
+     1777850100000,
+     "FILLED"
+    ],
+    [
+     1777851000000,
+     "FILLED"
+    ],
+    [
+     1777851900000,
+     "FILLED"
+    ],
+    [
+     1777852800000,
+     "FILLED"
+    ],
+    [
+     1777853700000,
+     "FILLED"
+    ],
+    [
+     1777854600000,
+     "FILLED"
+    ],
+    [
+     1777855500000,
+     "FILLED"
+    ],
+    [
+     1777856400000,
+     "FILLED"
+    ],
+    [
+     1777857300000,
+     "FILLED"
+    ],
+    [
+     1777858200000,
+     "FILLED"
+    ],
+    [
+     1777859100000,
+     "FILLED"
+    ],
+    [
+     1777860000000,
+     "FILLED"
+    ],
+    [
+     1777860900000,
+     "FILLED"
+    ],
+    [
+     1777861800000,
+     "FILLED"
+    ],
+    [
+     1777862700000,
+     "FILLED"
+    ],
+    [
+     1777863600000,
+     "FILLED"
+    ],
+    [
+     1777864500000,
+     "FILLED"
+    ],
+    [
+     1777865400000,
+     "FILLED"
+    ],
+    [
+     1777866300000,
+     "FILLED"
+    ],
+    [
+     1777867200000,
+     "FILLED"
+    ],
+    [
+     1777868100000,
+     "FILLED"
+    ],
+    [
+     1777869000000,
+     "FILLED"
+    ],
+    [
+     1777869900000,
+     "FILLED"
+    ],
+    [
+     1777870800000,
+     "FILLED"
+    ],
+    [
+     1777871700000,
+     "FILLED"
+    ],
+    [
+     1777872600000,
+     "FILLED"
+    ],
+    [
+     1777873500000,
+     "FILLED"
+    ],
+    [
+     1777874400000,
+     "FILLED"
+    ],
+    [
+     1777875300000,
+     "FILLED"
+    ],
+    [
+     1777876200000,
+     "FILLED"
+    ],
+    [
+     1777877100000,
+     "FILLED"
+    ],
+    [
+     1777878000000,
+     "FILLED"
+    ],
+    [
+     1777878900000,
+     "FILLED"
+    ],
+    [
+     1777879800000,
+     "FILLED"
+    ],
+    [
+     1777880700000,
+     "FILLED"
+    ],
+    [
+     1777881600000,
+     "FILLED"
+    ],
+    [
+     1777882500000,
+     "FILLED"
+    ],
+    [
+     1777883400000,
+     "FILLED"
+    ],
+    [
+     1777884300000,
+     "FILLED"
+    ],
+    [
+     1777885200000,
+     "FILLED"
+    ],
+    [
+     1777886100000,
+     "FILLED"
+    ],
+    [
+     1777887000000,
+     "FILLED"
+    ],
+    [
+     1777887900000,
+     "FILLED"
+    ],
+    [
+     1777888800000,
+     "FILLED"
+    ],
+    [
+     1777889700000,
+     "FILLED"
+    ],
+    [
+     1777890600000,
+     "FILLED"
+    ],
+    [
+     1777891500000,
+     "FILLED"
+    ],
+    [
+     1777892400000,
+     "FILLED"
+    ],
+    [
+     1777893300000,
+     "FILLED"
+    ],
+    [
+     1777894200000,
+     "FILLED"
+    ],
+    [
+     1777895100000,
+     "FILLED"
+    ],
+    [
+     1777896000000,
+     "FILLED"
+    ],
+    [
+     1777896900000,
+     "FILLED"
+    ],
+    [
+     1777897800000,
+     "FILLED"
+    ],
+    [
+     1777898700000,
+     "FILLED"
+    ],
+    [
+     1777899600000,
+     "FILLED"
+    ],
+    [
+     1777900500000,
+     "FILLED"
+    ],
+    [
+     1777901400000,
+     "FILLED"
+    ],
+    [
+     1777902300000,
+     "FILLED"
+    ],
+    [
+     1777903200000,
+     "FILLED"
+    ],
+    [
+     1777904100000,
+     "FILLED"
+    ],
+    [
+     1777905000000,
+     "FILLED"
+    ],
+    [
+     1777905900000,
+     "FILLED"
+    ],
+    [
+     1777906800000,
+     "FILLED"
+    ],
+    [
+     1777907700000,
+     "FILLED"
+    ],
+    [
+     1777908600000,
+     "FILLED"
+    ],
+    [
+     1777909500000,
+     "FILLED"
+    ],
+    [
+     1777910400000,
+     "FILLED"
+    ],
+    [
+     1777911300000,
+     "FILLED"
+    ],
+    [
+     1777912200000,
+     "FILLED"
+    ],
+    [
+     1777913100000,
+     "FILLED"
+    ],
+    [
+     1777914000000,
+     "FILLED"
+    ],
+    [
+     1777914900000,
+     "FILLED"
+    ],
+    [
+     1777915800000,
+     "FILLED"
+    ],
+    [
+     1777916700000,
+     "FILLED"
+    ],
+    [
+     1777917600000,
+     "FILLED"
+    ],
+    [
+     1777918500000,
+     "FILLED"
+    ],
+    [
+     1777919400000,
+     "FILLED"
+    ],
+    [
+     1777920300000,
+     "FILLED"
+    ],
+    [
+     1777921200000,
+     "FILLED"
+    ],
+    [
+     1777922100000,
+     "FILLED"
+    ],
+    [
+     1777923000000,
+     "FILLED"
+    ],
+    [
+     1777923900000,
+     "FILLED"
+    ],
+    [
+     1777924800000,
+     "FILLED"
+    ],
+    [
+     1777925700000,
+     "FILLED"
+    ],
+    [
+     1777926600000,
+     "FILLED"
+    ],
+    [
+     1777927500000,
+     "FILLED"
+    ],
+    [
+     1777928400000,
+     "FILLED"
+    ],
+    [
+     1777929300000,
+     "FILLED"
+    ],
+    [
+     1777930200000,
+     "FILLED"
+    ],
+    [
+     1777931100000,
+     "FILLED"
+    ],
+    [
+     1777932000000,
+     "FILLED"
+    ],
+    [
+     1777932900000,
+     "FILLED"
+    ],
+    [
+     1777933800000,
+     "FILLED"
+    ],
+    [
+     1777934700000,
+     "FILLED"
+    ],
+    [
+     1777935600000,
+     "FILLED"
+    ],
+    [
+     1777936500000,
+     "FILLED"
+    ],
+    [
+     1777937400000,
+     "FILLED"
+    ],
+    [
+     1777938300000,
+     "FILLED"
+    ],
+    [
+     1777939200000,
+     "FILLED"
+    ],
+    [
+     1777940100000,
+     "FILLED"
+    ],
+    [
+     1777941000000,
+     "FILLED"
+    ],
+    [
+     1777941900000,
+     "FILLED"
+    ],
+    [
+     1777942800000,
+     "FILLED"
+    ],
+    [
+     1777943700000,
+     "FILLED"
+    ],
+    [
+     1777944600000,
+     "FILLED"
+    ],
+    [
+     1777945500000,
+     "FILLED"
+    ],
+    [
+     1777946400000,
+     "FILLED"
+    ],
+    [
+     1777947300000,
+     "FILLED"
+    ],
+    [
+     1777948200000,
+     "FILLED"
+    ],
+    [
+     1777949100000,
+     "FILLED"
+    ],
+    [
+     1777950000000,
+     "FILLED"
+    ],
+    [
+     1777950900000,
+     "FILLED"
+    ],
+    [
+     1777951800000,
+     "FILLED"
+    ],
+    [
+     1777952700000,
+     "FILLED"
+    ],
+    [
+     1777953600000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 78067.6052,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1777779900000",
+    "order_price": 78115.11539337577,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 77912.11539337577,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1777779900000|78115.1154"
+   },
+   "transitions": [
+    [
+     1777779900000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1777781100000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1777953600000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2026-05-11 11:30",
+   "confirm_i": 53390,
+   "confirm_ts": 1778470200000,
+   "evidence": {
+    "band_hi": 80976.8945,
+    "band_lo": 80922.7752,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 53390,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 80976.8945,
+    "e169": 80922.7752,
+    "engine_exit_supported": false,
+    "entry": 80958.8101,
+    "entry_line": 80958.8101,
+    "exit_cross_mode": "chan",
+    "fill_i": 53390,
+    "fill_ts": 1778470200000,
+    "gap_pct": 0.0111,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 80922.7752,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.7316,
+    "side": "up",
+    "stop": 80366.5101,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 53389
+   },
+   "exit_price": 80641.5,
+   "exit_reason": "chan_break_low_stop",
+   "exit_ts": 1778472000000,
+   "fill_px": 80955.24676057241,
+   "fill_ts": 1778471100000,
+   "final_state": "CLOSED_THESIS",
+   "held": 1,
+   "plan": {
+    "bar_index": 53390,
+    "bar_space": "15m",
+    "bar_ts": 1778470200000,
+    "claim_ts": 1778470200000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 80958.81007256747,
+    "stop_price": 80366.51007256747,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1778470200000,
+     "EXPECTED"
+    ],
+    [
+     1778471100000,
+     "ARMED"
+    ],
+    [
+     1778472000000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 80922.7752,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1778470200000",
+    "order_price": 80958.81007256747,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 80366.51007256747,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1778470200000|80958.8101"
+   },
+   "transitions": [
+    [
+     1778470200000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1778471100000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1778471100000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1778472000000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2026-05-25 06:00",
+   "confirm_i": 54712,
+   "confirm_ts": 1779660000000,
+   "evidence": {
+    "band_hi": 76512.6657,
+    "band_lo": 76499.2872,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 54712,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 76512.6657,
+    "e169": 76499.2872,
+    "engine_exit_supported": false,
+    "entry": 76501.552,
+    "entry_line": 76501.552,
+    "exit_cross_mode": "chan",
+    "fill_i": 54712,
+    "fill_ts": 1779660000000,
+    "gap_pct": -0.1144,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 76499.2872,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.5938,
+    "side": "up",
+    "stop": 76047.252,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 54711
+   },
+   "exit_price": 0.0,
+   "exit_reason": "",
+   "exit_ts": 1779665400000,
+   "fill_px": 0.0,
+   "fill_ts": 0,
+   "final_state": "EXPIRED",
+   "held": 0,
+   "plan": {
+    "bar_index": 54712,
+    "bar_space": "15m",
+    "bar_ts": 1779660000000,
+    "claim_ts": 1779660000000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 76501.551991842,
+    "stop_price": 76047.251991842,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1779660000000,
+     "EXPECTED"
+    ],
+    [
+     1779660900000,
+     "ARMED"
+    ],
+    [
+     1779661800000,
+     "ARMED"
+    ],
+    [
+     1779662700000,
+     "ARMED"
+    ],
+    [
+     1779663600000,
+     "ARMED"
+    ],
+    [
+     1779664500000,
+     "ARMED"
+    ],
+    [
+     1779665400000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 76499.2872,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1779660000000",
+    "order_price": 76501.551991842,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 76047.251991842,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1779660000000|76501.5520"
+   },
+   "transitions": [
+    [
+     1779660000000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1779665400000,
+     "ARMED",
+     "EXPIRED"
+    ]
+   ]
+  },
+  {
+   "at": "2026-06-17 02:00",
+   "confirm_i": 56904,
+   "confirm_ts": 1781632800000,
+   "evidence": {
+    "band_hi": 65990.8081,
+    "band_lo": 65909.4907,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 56904,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 65990.8081,
+    "e169": 65909.4907,
+    "engine_exit_supported": false,
+    "entry": 65956.3906,
+    "entry_line": 65956.3906,
+    "exit_cross_mode": "chan",
+    "fill_i": 56904,
+    "fill_ts": 1781632800000,
+    "gap_pct": -0.0333,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 65909.4907,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.4511,
+    "side": "up",
+    "stop": 65658.8906,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 56888
+   },
+   "exit_price": 65839.0,
+   "exit_reason": "chan_break_low_stop",
+   "exit_ts": 1781634900000,
+   "fill_px": 65958.28113002167,
+   "fill_ts": 1781634000000,
+   "final_state": "CLOSED_THESIS",
+   "held": 1,
+   "plan": {
+    "bar_index": 56904,
+    "bar_space": "15m",
+    "bar_ts": 1781632800000,
+    "claim_ts": 1781632800000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 65956.39056419033,
+    "stop_price": 65658.89056419033,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1781632800000,
+     "EXPECTED"
+    ],
+    [
+     1781633700000,
+     "ARMED"
+    ],
+    [
+     1781634600000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 65909.4907,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1781632800000",
+    "order_price": 65956.39056419033,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 65658.89056419033,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1781632800000|65956.3906"
+   },
+   "transitions": [
+    [
+     1781632800000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1781634000000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1781633700000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1781634900000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2026-07-08 06:30",
+   "confirm_i": 58938,
+   "confirm_ts": 1783463400000,
+   "evidence": {
+    "band_hi": 63424.2678,
+    "band_lo": 63378.9746,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 58938,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 63424.2678,
+    "e169": 63378.9746,
+    "engine_exit_supported": false,
+    "entry": 63403.914,
+    "entry_line": 63403.914,
+    "exit_cross_mode": "chan",
+    "fill_i": 58938,
+    "fill_ts": 1783463400000,
+    "gap_pct": 0.0869,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 63378.9746,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.6126,
+    "side": "up",
+    "stop": 63015.514,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 58935
+   },
+   "exit_price": 63288.0,
+   "exit_reason": "chan_break_low_stop",
+   "exit_ts": 1783468800000,
+   "fill_px": 63412.888444060205,
+   "fill_ts": 1783467900000,
+   "final_state": "CLOSED_THESIS",
+   "held": 1,
+   "plan": {
+    "bar_index": 58938,
+    "bar_space": "15m",
+    "bar_ts": 1783463400000,
+    "claim_ts": 1783463400000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 63403.91402951878,
+    "stop_price": 63015.51402951878,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1783463400000,
+     "EXPECTED"
+    ],
+    [
+     1783464300000,
+     "ARMED"
+    ],
+    [
+     1783465200000,
+     "ARMED"
+    ],
+    [
+     1783466100000,
+     "ARMED"
+    ],
+    [
+     1783467000000,
+     "ARMED"
+    ],
+    [
+     1783467900000,
+     "ARMED"
+    ],
+    [
+     1783468800000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 63378.9746,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1783463400000",
+    "order_price": 63403.91402951878,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 63015.51402951878,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1783463400000|63403.9140"
+   },
+   "transitions": [
+    [
+     1783463400000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1783467900000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1783467900000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1783468800000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2026-07-19 20:45",
+   "confirm_i": 60051,
+   "confirm_ts": 1784465100000,
+   "evidence": {
+    "band_hi": 64390.2378,
+    "band_lo": 64349.066,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 60051,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 64390.2378,
+    "e169": 64349.066,
+    "engine_exit_supported": false,
+    "entry": 64373.2144,
+    "entry_line": 64373.2144,
+    "exit_cross_mode": "chan",
+    "fill_i": 60051,
+    "fill_ts": 1784465100000,
+    "gap_pct": -0.0747,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 64349.066,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.2602,
+    "side": "up",
+    "stop": 64205.7144,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 60049
+   },
+   "exit_price": 64320.0,
+   "exit_reason": "chan_break_low_stop",
+   "exit_ts": 1784466900000,
+   "fill_px": 64373.76909364865,
+   "fill_ts": 1784466000000,
+   "final_state": "CLOSED_THESIS",
+   "held": 1,
+   "plan": {
+    "bar_index": 60051,
+    "bar_space": "15m",
+    "bar_ts": 1784465100000,
+    "claim_ts": 1784465100000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 64373.214443946934,
+    "stop_price": 64205.714443946934,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1784465100000,
+     "EXPECTED"
+    ],
+    [
+     1784466000000,
+     "ARMED"
+    ],
+    [
+     1784466900000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 64349.066,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1784465100000",
+    "order_price": 64373.214443946934,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 64205.714443946934,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1784465100000|64373.2144"
+   },
+   "transitions": [
+    [
+     1784465100000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1784466000000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1784466000000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1784466900000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2026-08-06 22:00",
+   "confirm_i": 61784,
+   "confirm_ts": 1786024800000,
+   "evidence": {
+    "band_hi": 64468.5736,
+    "band_lo": 64418.7989,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 61784,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 64468.5736,
+    "e169": 64418.7989,
+    "engine_exit_supported": false,
+    "entry": 64448.7841,
+    "entry_line": 64448.7841,
+    "exit_cross_mode": "chan",
+    "fill_i": 61784,
+    "fill_ts": 1786024800000,
+    "gap_pct": -0.133,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 64418.7989,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.4137,
+    "side": "up",
+    "stop": 64182.1841,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 61783
+   },
+   "exit_price": 64391.6,
+   "exit_reason": "chan_break_low_stop",
+   "exit_ts": 1786026600000,
+   "fill_px": 64448.663729581574,
+   "fill_ts": 1786025700000,
+   "final_state": "CLOSED_THESIS",
+   "held": 1,
+   "plan": {
+    "bar_index": 61784,
+    "bar_space": "15m",
+    "bar_ts": 1786024800000,
+    "claim_ts": 1786024800000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 64448.78413563618,
+    "stop_price": 64182.184135636184,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1786024800000,
+     "EXPECTED"
+    ],
+    [
+     1786025700000,
+     "ARMED"
+    ],
+    [
+     1786026600000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 64418.7989,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1786024800000",
+    "order_price": 64448.78413563618,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 64182.184135636184,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1786024800000|64448.7841"
+   },
+   "transitions": [
+    [
+     1786024800000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1786025700000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1786025700000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1786026600000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2026-08-19 16:30",
+   "confirm_i": 63010,
+   "confirm_ts": 1787128200000,
+   "evidence": {
+    "band_hi": 64291.0363,
+    "band_lo": 64240.0147,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 63010,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 64291.0363,
+    "e169": 64240.0147,
+    "engine_exit_supported": false,
+    "entry": 64268.6515,
+    "entry_line": 64268.6515,
+    "exit_cross_mode": "chan",
+    "fill_i": 63010,
+    "fill_ts": 1787128200000,
+    "gap_pct": -0.0727,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 64240.0147,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.2004,
+    "side": "up",
+    "stop": 64139.8515,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 62989
+   },
+   "exit_price": 0.0,
+   "exit_reason": "",
+   "exit_ts": 1787133600000,
+   "fill_px": 0.0,
+   "fill_ts": 0,
+   "final_state": "EXPIRED",
+   "held": 0,
+   "plan": {
+    "bar_index": 63010,
+    "bar_space": "15m",
+    "bar_ts": 1787128200000,
+    "claim_ts": 1787128200000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 64268.651542356456,
+    "stop_price": 64139.85154235645,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1787128200000,
+     "EXPECTED"
+    ],
+    [
+     1787129100000,
+     "ARMED"
+    ],
+    [
+     1787130000000,
+     "ARMED"
+    ],
+    [
+     1787130900000,
+     "ARMED"
+    ],
+    [
+     1787131800000,
+     "ARMED"
+    ],
+    [
+     1787132700000,
+     "ARMED"
+    ],
+    [
+     1787133600000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 64240.0147,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1787128200000",
+    "order_price": 64268.651542356456,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 64139.85154235645,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1787128200000|64268.6515"
+   },
+   "transitions": [
+    [
+     1787128200000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1787133600000,
+     "ARMED",
+     "EXPIRED"
+    ]
+   ]
+  },
+  {
+   "at": "2026-08-25 22:15",
+   "confirm_i": 63609,
+   "confirm_ts": 1787667300000,
+   "evidence": {
+    "band_hi": 78971.4198,
+    "band_lo": 78814.8614,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 63609,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 78971.4198,
+    "e169": 78814.8614,
+    "engine_exit_supported": false,
+    "entry": 78905.3626,
+    "entry_line": 78905.3626,
+    "exit_cross_mode": "chan",
+    "fill_i": 63609,
+    "fill_ts": 1787667300000,
+    "gap_pct": -0.3722,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 78814.8614,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.7916,
+    "side": "up",
+    "stop": 78280.7626,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 63606
+   },
+   "exit_price": 0.0,
+   "exit_reason": "",
+   "exit_ts": 1787672700000,
+   "fill_px": 0.0,
+   "fill_ts": 0,
+   "final_state": "EXPIRED",
+   "held": 0,
+   "plan": {
+    "bar_index": 63609,
+    "bar_space": "15m",
+    "bar_ts": 1787667300000,
+    "claim_ts": 1787667300000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 78905.36255935363,
+    "stop_price": 78280.76255935364,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1787667300000,
+     "EXPECTED"
+    ],
+    [
+     1787668200000,
+     "ARMED"
+    ],
+    [
+     1787669100000,
+     "ARMED"
+    ],
+    [
+     1787670000000,
+     "ARMED"
+    ],
+    [
+     1787670900000,
+     "ARMED"
+    ],
+    [
+     1787671800000,
+     "ARMED"
+    ],
+    [
+     1787672700000,
+     "ARMED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 78814.8614,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1787667300000",
+    "order_price": 78905.36255935363,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 78280.76255935364,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1787667300000|78905.3626"
+   },
+   "transitions": [
+    [
+     1787667300000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1787672700000,
+     "ARMED",
+     "EXPIRED"
+    ]
+   ]
+  },
+  {
+   "at": "2026-09-15 09:15",
+   "confirm_i": 65573,
+   "confirm_ts": 1789434900000,
+   "evidence": {
+    "band_hi": 77972.7018,
+    "band_lo": 77899.9425,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 65573,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 77972.7018,
+    "e169": 77899.9425,
+    "engine_exit_supported": false,
+    "entry": 77945.1405,
+    "entry_line": 77945.1405,
+    "exit_cross_mode": "chan",
+    "fill_i": 65573,
+    "fill_ts": 1789434900000,
+    "gap_pct": -0.0272,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 77899.9425,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.3146,
+    "side": "up",
+    "stop": 77699.9405,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 65571
+   },
+   "exit_price": 77878.3,
+   "exit_reason": "chan_effective_break",
+   "exit_ts": 1789440900000,
+   "fill_px": 77943.59810293118,
+   "fill_ts": 1789435800000,
+   "final_state": "CLOSED_THESIS",
+   "held": 5,
+   "plan": {
+    "bar_index": 65573,
+    "bar_space": "15m",
+    "bar_ts": 1789434900000,
+    "claim_ts": 1789434900000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 77945.14049854588,
+    "stop_price": 77699.94049854588,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1789434900000,
+     "EXPECTED"
+    ],
+    [
+     1789435800000,
+     "ARMED"
+    ],
+    [
+     1789436700000,
+     "FILLED"
+    ],
+    [
+     1789437600000,
+     "FILLED"
+    ],
+    [
+     1789438500000,
+     "FILLED"
+    ],
+    [
+     1789439400000,
+     "FILLED"
+    ],
+    [
+     1789440300000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 77899.9425,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1789434900000",
+    "order_price": 77945.14049854588,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 77699.94049854588,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1789434900000|77945.1405"
+   },
+   "transitions": [
+    [
+     1789434900000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1789435800000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1789436700000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1789437600000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1789439400000,
+     "FILLED",
+     "FILLED"
+    ],
+    [
+     1789440900000,
+     "FILLED",
+     "CLOSED_THESIS"
+    ]
+   ]
+  },
+  {
+   "at": "2026-10-14 18:30",
+   "confirm_i": 68394,
+   "confirm_ts": 1791973800000,
+   "evidence": {
+    "band_hi": 83334.5624,
+    "band_lo": 83315.0356,
+    "break_confirm_bars": 3,
+    "break_confirm_ms": 5,
+    "chan_exit_be": "none",
+    "chan_exit_mode": "low_stop",
+    "confirm_i": 68394,
+    "cost_pct": 0.07,
+    "detector": "chan_pb_long.detect_long",
+    "e144": 83334.5624,
+    "e169": 83315.0356,
+    "engine_exit_supported": false,
+    "entry": 83326.3767,
+    "entry_line": 83326.3767,
+    "exit_cross_mode": "chan",
+    "fill_i": 68394,
+    "fill_ts": 1791973800000,
+    "gap_pct": -0.0145,
+    "horizon_bars": 192,
+    "horizon_min_research": 2880,
+    "invalid_price": 83315.0356,
+    "kind": "15m回调通道多",
+    "risk_pct": 0.7083,
+    "side": "up",
+    "stop": 82736.1767,
+    "stop_src": "atr",
+    "weak_blocked": false,
+    "wick_i": 68393
+   },
+   "exit_price": 82736.17668037894,
+   "exit_reason": "stop",
+   "exit_ts": 1791981000000,
+   "fill_px": 83328.08897400323,
+   "fill_ts": 1791975600000,
+   "final_state": "CLOSED_SL",
+   "held": 6,
+   "plan": {
+    "bar_index": 68394,
+    "bar_space": "15m",
+    "bar_ts": 1791973800000,
+    "claim_ts": 1791973800000,
+    "direction": "up",
+    "family": "trend",
+    "kind": "15m回调通道多",
+    "order_type": "LIMIT"
+   },
+   "plan_prices": {
+    "order_price": 83326.37668037895,
+    "stop_price": 82736.17668037894,
+    "target_price": 0.0
+   },
+   "states": [
+    [
+     1791973800000,
+     "EXPECTED"
+    ],
+    [
+     1791974700000,
+     "ARMED"
+    ],
+    [
+     1791975600000,
+     "ARMED"
+    ],
+    [
+     1791976500000,
+     "FILLED"
+    ],
+    [
+     1791977400000,
+     "FILLED"
+    ],
+    [
+     1791978300000,
+     "FILLED"
+    ],
+    [
+     1791979200000,
+     "FILLED"
+    ],
+    [
+     1791980100000,
+     "FILLED"
+    ],
+    [
+     1791981000000,
+     "FILLED"
+    ]
+   ],
+   "step_agrees": true,
+   "thesis": {
+    "chan_break_ts": 0,
+    "chan_confirm_ts": 0,
+    "chan_exit_mode": "",
+    "chan_horizon_bars": 0,
+    "chan_level": 83315.0356,
+    "chan_stop_price": 0.0,
+    "chase_base_price": 0.0,
+    "chase_every_bars": 1,
+    "chase_max_pts": 0.0,
+    "chase_step_pts": 0.0,
+    "direction": "up",
+    "family": "trend",
+    "fill_price": 0.0,
+    "horizon_bars": 0,
+    "horizon_min": 90,
+    "invalid_close_price": 0.0,
+    "kind": "15m回调通道多",
+    "note": "bar_ts=1791973800000",
+    "order_price": 83326.37668037895,
+    "order_type": "LIMIT",
+    "postfill_stall_bars": 0,
+    "s5_breakeven_r": 1.0,
+    "s5_panic_exit": true,
+    "s5_stall_exit": false,
+    "stale_distance": 0.0,
+    "stop_price": 82736.17668037894,
+    "surprise_pts": 500.0,
+    "target_price": 0.0,
+    "thesis_id": "15m回调通道多|up|1791973800000|83326.3767"
+   },
+   "transitions": [
+    [
+     1791973800000,
+     "EXPECTED",
+     "ARMED"
+    ],
+    [
+     1791975600000,
+     "ARMED",
+     "FILLED"
+    ],
+    [
+     1791981000000,
+     "FILLED",
+     "CLOSED_SL"
+    ]
+   ]
+  }
+ ],
+ "note": "states = 每根 15m **开始处理时**的状态机状态（thesis.run(trace=True)）；fill_ts = 成交那根 **5m** 的开盘时刻；fill_px = FILLED 转移里的 order_price；held = (exit_ts - 成交那根所在 15m 桶起点) / 15m；transitions = [bar_ts, from_state, to_state] 逐条有序（不含文案）",
+ "recorded_at": "2026-12-15",
+ "schema": 1,
+ "source": {
+  "bars15": 74082,
+  "bars5": 222666,
+  "candidates": 29,
+  "db": "data/mp_klines.db",
+  "pending_params": {
+   "horizon_min": 90,
+   "max_stop_pct": 0.244444,
+   "surprise_pts": 500.0
+  },
+  "signals": 55
+ },
+ "title": "「15m回调通道多」29 条候选（成交根==确认根）的成交口径行为快照"
+}

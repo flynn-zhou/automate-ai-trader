@@ -62,8 +62,7 @@ class Params(object):
     __slots__ = ("wick_strong", "wick_any", "above_tol", "touch_tol",
                  "vol_min", "lookback", "max_wait", "entry_wait",
                  "stop_frac", "tick", "max_hold", "require_precondition",
-                 "direction", "same_bar_stop", "stop_basis", "stop_bars",
-                 "min_stop_pct")
+                 "direction", "same_bar_stop", "stop_basis", "stop_bars")
 
     def __init__(self, wick_strong: float = 0.65, wick_any: float = 0.35,
                  above_tol: float = 0.0015, touch_tol: float = 0.0015,
@@ -72,12 +71,10 @@ class Params(object):
                  tick: float = 0.1, max_hold: int = 8,
                  require_precondition: bool = True,
                  direction: str = "short", same_bar_stop: bool = False,
-                 stop_basis: str = "15m", stop_bars: int = 2,
-                 min_stop_pct: float = 0.0):
+                 stop_basis: str = "15m", stop_bars: int = 2):
         self.same_bar_stop = same_bar_stop
         self.stop_basis = stop_basis
         self.stop_bars = stop_bars
-        self.min_stop_pct = min_stop_pct
         self.wick_strong = wick_strong
         self.wick_any = wick_any
         self.above_tol = above_tol
@@ -271,14 +268,11 @@ def find_signals(bars: Sequence[Dict], p: Params) -> List[Dict]:
         stop = entry + stop_dist if short else entry - stop_dist
         rec["stop_pct"] = stop_dist / entry * 100.0
 
-        # ---- 最小止损距离闸 ----
-        # 用户的形态是"好几百点的 5m 突破"，对应的止损不可能只有几十点。
-        # 止损距离太小的信号说明抓到的是噪声而不是那个形态 —— 直接筛掉，
-        # 而不是硬着头皮算它的胜率。
-        if p.min_stop_pct > 0 and rec["stop_pct"] < p.min_stop_pct:
-            rec["status"] = "filtered"
-            out.append(rec)
-            continue
+        # ★★ 2026-12-14 用户裁决：「最小止损这个参数从全系统删除！！！！」
+        #   这里曾有一道「最小止损距离闸」：止损距离小于 Params 上的下限字段
+        #   的信号直接判 filtered。那个参数已随概念一起删除 ——
+        #   回放必须看到**所有**止损宽度，否则「窄止损的信号能不能活」
+        #   这个问题永远没有数据回答。
 
         # ---- 走完 max_hold 根：先判止损，再按收盘平 ----
         #

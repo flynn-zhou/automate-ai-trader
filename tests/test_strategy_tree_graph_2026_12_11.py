@@ -51,20 +51,35 @@ def test_every_tower_slot_has_a_leaf():
     assert not extra, ("策略树里有 account_flow.js 根本不认的塔位：%r" % sorted(extra))
 
 
-def test_fourteen_decision_points():
-    """11 个塔位 + 3 条不进塔的执行链 = 14。
+def test_fifteen_decision_points():
+    """12 个塔位 + 3 条不进塔的执行链 = 15。
 
     2026-12-13：多针吞没（MPIN）新增第 11 格塔位，13 → 14。
+    2026-12-14：「15m回调通道多」作为第 4 条**非塔链**进来，14 → 15。
+      ★ 当时不进塔是**事实**不是遗漏：plan_source 里只有适配器骨架、
+        plans() 没有调用点，加一格只会显示「永远为 0 的空转」。
+    2026-12-15：T265/T266 已把产单与执行侧都接上（plans() 有调用点、
+      thesis 有 chan_pb 分支），那个理由失效 → 它进塔
+      （tower = "chan_pb"，与 CHANNELS 的键逐字相同）：
+      塔位 11 → 12、非塔链 4 → 3，总数仍是 15。
+      ★ 这三行数字跟事实走：漏加 CHANNELS 会先让
+        test_every_tower_slot_has_a_leaf 红；漏改这里则本条红。
     """
     towers = [l for l in S.LEAVES if l["tower"] != "—"]
     others = [l for l in S.LEAVES if l["tower"] == "—"]
-    assert len(towers) == 11, len(towers)
+    assert len(towers) == 12, len(towers)
     assert len(others) == 3, [l["alias"] for l in others]
-    assert len(S.LEAVES) == 14
+    assert len(S.LEAVES) == 15
 
 
 def test_non_tower_leaves_are_the_three_other_chains():
-    """不进塔的三条必须正好是 4h SMA / 1h 唐奇安 / 剥头皮。"""
+    """不进塔的三条必须正好是 4h SMA / 1h 唐奇安 / 剥头皮。
+
+    ★ 2026-12-14 这里曾有第 4 条「15m回调通道多」：它当时未接线，
+      不属于生产塔的任何一格。2026-12-15 接线确认后它归塔
+      （tower = "chan_pb"），非塔链回到三条 —— 这一条跟着事实走，
+      不跟着「谁记得去改」走。
+    """
     others = {l["alias"] for l in S.LEAVES if l["tower"] == "—"}
     assert others == {"S-TREND", "S-DONCHIAN", "S-SCALP"}, others
 
@@ -197,7 +212,7 @@ def test_page_renders_the_tree_and_the_animation_hooks():
     with app.test_request_context("/admin/strategy"):
         html = app.jinja_env.get_template("dash_strategy.html").render(
             request=request, **S.build_context())
-    assert "策略树（13" in html
+    assert "策略树（15" in html
     assert "塔位 ↔ 策略树 对照" in html
     #: 每个叶子都得能在 DOM 里被点到。
     for leaf in S.LEAVES:

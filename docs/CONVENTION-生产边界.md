@@ -85,7 +85,7 @@ rm data/KILL                              # 恢复
 | 口径 | 值 | 载体 |
 |------|-----|------|
 | 单日亏损上限 | **60%**（按当日基准权益） | `policy.MAX_DAILY_LOSS_PCT` |
-| 总名义金额上限 | **100× 权益（派生值）** | `policy.MAX_NOTIONAL_MULTIPLE = RISK_PCT_ENGULF ÷ MIN_STOP_PCT_ENGULF` |
+| 总名义金额上限 | **100× 权益（派生值）** | `policy.MAX_NOTIONAL_MULTIPLE = RISK_PCT_ENGULF ÷ ENGULF_MARGIN_FLOOR_PCT` |
 
 ### 名义上限为什么是派生值（2026-12-01 改）
 
@@ -103,7 +103,7 @@ rm data/KILL                              # 恢复
 于是上限不再写数字，而是从策略参数算出来：
 
 ```
-MAX_NOTIONAL_MULTIPLE = RISK_PCT_ENGULF ÷ MIN_STOP_PCT_ENGULF = 0.20 ÷ 0.002 = 100
+MAX_NOTIONAL_MULTIPLE = RISK_PCT_ENGULF ÷ ENGULF_MARGIN_FLOOR_PCT = 0.20 ÷ 0.002 = 100
 ```
 
 即「风险占满 + 止损压到策略下限」这个最坏情况。这样**策略自己的公式
@@ -117,7 +117,7 @@ MAX_NOTIONAL_MULTIPLE = RISK_PCT_ENGULF ÷ MIN_STOP_PCT_ENGULF = 0.20 ÷ 0.002 =
 
 ### 顺带补上的第二个门禁漏洞
 
-`MIN_STOP_PCT_ENGULF`（0.200% 保证金可行性下限）原先**只活在
+`ENGULF_MARGIN_FLOOR_PCT`（0.200% 保证金可行性下限）原先**只活在
 `engulf.py` 的注释和 SPEC §2.5 里**，代码中没有常量 ——
 一个数住在文档里，却决定着实盘仓位有多大。已提到 `policy.py` 并进门禁。
 

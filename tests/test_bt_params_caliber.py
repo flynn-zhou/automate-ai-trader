@@ -149,34 +149,36 @@ def test_pending_params_也会透传杠杆():
     assert p83.max_stop_pct < p22.max_stop_pct
 
 
-# ------------------------------------------------ 与实盘配置的矛盾
-def test_83倍杠杆下_min_stop_与_max_stop_已经交叉():
-    """★ 记录一个**还没修**的矛盾，防止它被忘掉。
+# ------------------------------------------------ 与实盘配置的矛盾（已消失）
+def test_最小止损删除后_下限与杠杆上限不再交叉():
+    """★ 那个「两条界限交叉」的矛盾已经**消失**，这条测试改成钉住它消失的原因。
 
-    配置里 `min_stop_pct = 0.40%`（止损不得窄于它），
-    而 83x 杠杆推出来的 `max_stop_pct = 0.2819%`（不得宽于它）。
+    历史（2026-12-14 早间）：配置里 `min_stop_pct = 0.40%`（止损不得窄于它），
+    而 83x 推出来的 `max_stop_pct = 0.2819%`（不得宽于它）——
+    **0.40% > 0.2819%，没有任何止损能同时满足**。当时没炸，只是因为
+    挂单链路根本不检查下限，于是配置页那个数对挂单策略完全无效。
 
-    **0.40% > 0.2819% —— 两条界限交叉了，没有任何止损能同时满足。**
+    用户同日裁决「DEFAULT_MIN_STOP_PCT 从全系统删除！！！！」之后：
+    下限这个旋钮**不存在了**，交叉也就不存在了 —— 剩下的只有上界
+    （止损不能宽到爆仓先于止损），而上界仍按杠杆逐档推导。所以这里改成：
 
-    当前没有炸，是因为挂单链路**根本不检查 `min_stop_pct`**
-    （只有 `risk.py` 的 15m反包路径检查）。所以这个矛盾是**无声的**：
-    配置页上的 0.40% 对挂单策略完全无效。
-
-    这条测试的作用是把这个状态写成可执行的记录：
-      哪天有人给挂单链路补上 `min_stop_pct` 检查，
-      83x 下所有挂单会被全拒 —— 那时这条测试会先变红，提醒他先解决杠杆。
+      1. `TradingCfg` 上不许再有 `min_stop_pct`（下限被删除，不是改 0）；
+      2. 上界仍随杠杆逐档变化，且**永远为正**（去掉下限后不需要再和谁比大小）；
+      3. 那个「0.40% > 0.2819%」的算术关系不再成立 —— 因为 0.40% 这一侧没了。
     """
     bt = _bt()
     from ai_trader.config import AppCfg
 
-    min_stop = float(AppCfg().trading.min_stop_pct)
-    max_stop = bt.prod_max_stop_pct(leverage=83, verbose=False)
-    assert min_stop > max_stop, (
-        "矛盾消失了（min=%.2f%% max=%.4f%%）—— 如果是因为改了杠杆或下限，"
-        "请同时更新这条测试和报告里的记录" % (min_stop, max_stop))
-    # 22x 下是不矛盾的，说明 22x 才是设计包线内的值
+    trading = AppCfg().trading
+    assert not hasattr(trading, "min_stop_pct"), (
+        "min_stop_pct 又回到 TradingCfg 上了 —— 2026-12-14 用户裁决已删除该概念")
+
+    max_stop83 = bt.prod_max_stop_pct(leverage=83, verbose=False)
     max_stop22 = bt.prod_max_stop_pct(leverage=22, verbose=False)
-    assert min_stop < max_stop22
+    assert max_stop83 > 0 and max_stop22 > 0
+    # 上界仍按杠杆推导：杠杆越大，允许的止损越窄（这条没变）
+    assert max_stop83 < max_stop22, (max_stop83, max_stop22)
+    assert max_stop83 == pytest.approx(0.28192771084337354, rel=1e-9)
 
 
 # ============================================================ 甲方案（T4）

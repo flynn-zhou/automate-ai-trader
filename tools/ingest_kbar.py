@@ -513,6 +513,15 @@ def _load_bars(args, since_ts: int, warmup_bars: int = 0,
 
 
 def main() -> int:
+    # ★ 2026-12-14：管道/重定向时 Python 用 locale 首选编码（中文 Windows = cp936/GBK）
+    #   写 stdout，而本工具的提示里含 "✗"/"⚠"/"→" 这类 GBK 编不出来的字符 ——
+    #   子进程会抛 UnicodeEncodeError 直接中止（rc=1），调用方按 UTF-8 解码又全是
+    #   替换字符。通道编码与内容编码是两件事，这里显式钉住 UTF-8 + replace。
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     args = _argp()
     label = L.period_label(args.interval_ms)
     cutoff = LAYERS.index(args.until) + 1 if args.until else len(LAYERS)

@@ -76,9 +76,20 @@ def test_产单非空且字段自洽(drill):
     assert plan.stop_price < plan.order_price, "做多：止损必须在挂单价下方"
     # 决策时刻 = 确认根（不是成交根、不是下一根）
     assert int(plan.effective_claim_ts) == int(drill.b15[drill.ci].ts)
-    # 探测器的价原样落到计划上（产单侧不许自己重算）
-    assert abs(float(plan.order_price) - float(drill.sig.entry)) < 1e-9
-    assert abs(float(plan.stop_price) - float(drill.sig.stop)) < 1e-9
+    # ★★ 2026-12-16：计划上的价是**锚点桶收盘**口径（方案 A），不是研究跑道那份
+    #   （方案 B：成交根口径）。两者只在「成交根 == 锚点 + 1」时取值相同，
+    #   所以这里钉的是**方案 A 的独立复算**（drill.prefill = 真函数），
+    #   而不是「必须等于研究口径」—— 后者等于要求挂单时知道未来的成交根。
+    assert drill.prefill is not None
+    assert abs(float(plan.order_price) - float(drill.prefill.entry)) < 1e-9, (
+        "计划挂单价 %.6f != 方案A 独立复算 %.6f"
+        % (plan.order_price, drill.prefill.entry))
+    assert abs(float(plan.stop_price) - float(drill.prefill.stop)) < 1e-9, (
+        "计划止损 %.6f != 方案A 独立复算 %.6f"
+        % (plan.stop_price, drill.prefill.stop))
+    # 默认信号的成交根正好是锚点 + 1，两种口径在这一笔上取值相同 ——
+    # 这条钉的是「样本选得对」（A 与 B 在这一笔不可区分），不是策略口径。
+    assert int(drill.sig.fill_i) == int(drill.ci) + 1
 
 
 def test_通道线接进chan_level而不是复用单根越界键(drill):

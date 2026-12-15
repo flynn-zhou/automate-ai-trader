@@ -15,23 +15,42 @@
 不成交 —— 29 条候选研究侧 29 笔可成交、生产侧只有 19 笔，差的那 10 笔里有一笔
 是 +1525U。
 
-本文件在那次抽取**之前**录下基线：29 条候选（`chan_pb_long.detect_long` 的 55
-条信号里 `fill_i == confirm_i` 的那批，`plan_source` 只收这一种）逐条记下
+本文件在 2026-12-15 那次抽取**之前**录下基线，逐条记下
 
     fill_bar_ts / fill_px / 每一根 15m 的状态 / 全部状态转移 /
     最终 exit_reason / exit_price / 持仓根数 / 终态
 
-抽取后必须**逐位一致**。所以它同时是这次重构的安全网，和「这条策略的成交/出场
+抽取后必须**逐位一致**。所以它同时是那次重构的安全网，和「这条策略的成交/出场
 分布长什么样」的可核对底稿。
 
-★ 快照怎么录的（可复现）
+★★ 2026-12-16 重录（候选集与止损口径同时换了，旧基线已不适用）
+
+    旧基线 = 29 条「`fill_i == confirm_i`」的候选。那个子集冻结的是**前视口径**：
+    挂单价按成交根算、生产只收「成交根 == 确认根」。2026-12-15 删掉那对前视后
+    `fill_i > confirm_i` 成了常态，2026-12-16 又把产单时刻提前到**锚点桶收盘**
+    （待成交候选），于是：
+      · 候选集 = `detect_long` 的**全部 47 笔**成交信号（不是子集）；
+      · 止损与通道线 = **方案 A**（锚点桶收盘时算定，生产真正挂出去的那套），
+        不再是研究跑道的成交根口径（方案 B）。两者的逐笔差见
+        `reports/prefill_plan_ab_1216.md`。
+    **断言一条都没放宽**：条数精确相等，47 条的每一根状态与每一次转移逐位比对。
+
+★ 快照怎么录的（可复现，一条命令）
+
+    python tools/drill_chan_pb_1215.py --record-snapshot \
+        tests/fixtures/fill_caliber_snapshot_1215.json
+
+    （一条候选要跑一次 run() 加一次逐根 step()，全程约 20 分钟；
+      可加 --snapshot-skip/--snapshot-limit 分块录再拼，拼的时候只拼 json、
+      每个数都出自它自己那一次真实运行。）
+
     行情：data/mp_klines.db 的 15m（74082 根）+ 5m（222666 根），只读
     产单：plan_source.plans()（`_chan_pb_plans` 分支）→ pending_plan.to_thesis()
     推进：thesis.run(trace=True) 一次跑完，start_at=确认根下标，
           entry_bars=截至 ci+260 根的 5m，chan_band=engine._pending_chan_band_fn
-    ★ 录制时同时用 tools/drill_chan_pb_1215.py 的**逐根 step() + pending 库往返**
-      跑了一遍（生产增量口径），两条路的 transitions 与成交时刻/价逐条一致
-      —— 基线文件里 `step_agrees: true` 就是这条证据（29/29）。
+    ★ 录制时同时用**逐根 step() + pending 库往返**（生产增量口径）跑了一遍，
+      两条路的 transitions 与成交时刻/价逐条一致 —— 基线文件里
+      `step_agrees: true` 就是这条证据（47/47）。
       「step ≡ run」是本仓的硬不变式，所以这里用 run() 录快照不是偷懒。
 
 ★ 这份快照**故意不钉文案**：transitions 只存 [bar_ts, from, to]，不存 reason
@@ -143,20 +162,29 @@ def _replay(rec, bars):
 
 # ══════════════════════════════════════════════════════ 0. 基线本身
 
-def test_基线是29条候选且录制时step与run一致():
-    """快照的完整性：29 条、全部 step_agrees、全部出自真库。
+def test_基线是47条候选且录制时step与run一致():
+    """快照的完整性：47 条、全部 step_agrees、全部出自真库。
+
+    ★★ 2026-12-16：候选数从 29 改成 **47**，不是放宽、是换了候选集的定义。
+      旧 29 = `detect_long` 的 55 条里「`fill_i == confirm_i`」的那批 ——
+      那个子集来自改造前的前视口径（挂单价按成交根算 + 生产只收
+      「成交根 == 确认根」）。那对前视在 2026-12-15 删掉之后 `fill_i > confirm_i`
+      是常态，29 这个数字就再也表达不了「生产会产单的那批」。
+      新候选集 = **全部 47 笔成交信号**，每笔用产单侧当轮真实产出那条计划
+      （方案 A：止损/通道线在锚点桶收盘时算定）推进。
+      断言一条都没松：条数精确相等、每条的每一根状态与每一次转移仍逐位比对。
 
     ★ 为什么这条也要测：如果哪天有人把 fixture 删了几条、或者录的时候
-      step 和 run 就不一致，后面 29 条逐位比对就变成了「和一份坏底稿比」。
+      step 和 run 就不一致，后面 47 条逐位比对就变成了「和一份坏底稿比」。
     """
     assert _DOC["schema"] == 1
-    assert len(_CANDIDATES) == 29, (
-        "候选数不是 29：%d（detect_long 55 条里 fill_i == confirm_i 的那批）"
+    assert len(_CANDIDATES) == 47, (
+        "候选数不是 47：%d（detect_long 的全部成交信号）"
         % len(_CANDIDATES))
     bad = [c["at"] for c in _CANDIDATES if not c["step_agrees"]]
     assert not bad, "录制时 step() 与 run() 就不一致的候选：%r" % (bad,)
-    assert _DOC["source"]["candidates"] == 29
-    assert _DOC["source"]["signals"] == 55
+    assert _DOC["source"]["candidates"] == 47
+    assert _DOC["source"]["signals"] == 47
     # 每条都必须有成交事实或明确的终态，不许有「什么都没发生」
     for c in _CANDIDATES:
         assert c["final_state"] in T.TERMINAL_STATES, (
@@ -353,7 +381,13 @@ def test_产单链路仍产出快照里那份计划与预期(bars):
         "%s 的 chan_pb 计划数不是 1（统计见 %r）" % (rec["at"], stats))
     plan = chan[0]
     assert int(plan.bar_index) == ci
-    assert int(plan.bar_ts) == int(rec["confirm_ts"])
+    # ★★ 2026-12-16：比的是 `bucket_ts`（确认事件所在的 15m 桶 = 计划的锚点），
+    #   不是 `confirm_ts`（5m 确认事件的**收盘**时刻）。改造前两者相等，
+    #   因为确认还跑在 15m 上；确认改到 5m 之后它们必然差 5~15 分钟。
+    #   计划的 bar_ts 定义没变（= 下单锚点那根 15m 的开盘时刻），只是不再等于
+    #   `confirm_ts` 了。
+    assert int(rec["bucket_ts"]) == int(rec["plan"]["bar_ts"])
+    assert int(plan.bar_ts) == int(rec["bucket_ts"])
     assert int(plan.effective_claim_ts) == int(rec["plan"]["claim_ts"])
     assert abs(float(plan.order_price)
                - float(rec["plan_prices"]["order_price"])) < 1e-6, (

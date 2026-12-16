@@ -252,8 +252,8 @@ def test_记账行写回净R与priced(drill):
 # ════════════════════════════════════════════════════ 6. 仓位口径
 
 def test_仓位按形态全额且限价单挂在计划价上(drill):
-    assert D.P.position_mult_for(D.CH.KIND) == 1.0, (
-        "15m回调通道多不再全额（2026-12-15 用户裁决已取消 0.2 降档）")
+    assert D.P.position_mult_for(D.CH.KIND) == 0.6, (
+        "15m回调通道多不是 6 折（2026-12-16 用户裁决：系统 risk_pct 不动，这只打 6 折 = 12%）")
     assert drill.qty > 0, "手数为 0，定仓链没走通"
     o = drill.pbook.open_orders()[0] if drill.pbook.open_orders() else None
     # 成交之后挂单簿里那张单已经变成终态，但它的价必须是计划价

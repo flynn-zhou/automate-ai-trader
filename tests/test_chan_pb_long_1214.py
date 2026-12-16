@@ -205,17 +205,18 @@ def test_plan_plumbing():
     assert pending_plan.standalone_enabled(None) is False
     assert pending_plan.standalone_enabled("不存在的形态") is False
 
-    # ★ 仓位系数：**不降档 = 1.0**（2026-12-15 用户裁决「我要真实上线，
-    #   该多少仓位就多少仓位！」推翻了 12-14 的 0.2 倍首段降档）。
-    #   ★ 断言「表里没有条目」而不是「条目等于 1.0」：无条目 = 全额是**规则**，
-    #     写死一行 1.0 会多出一个可以被改小的旋钮。
-    assert CH.KIND not in pending_plan.POSITION_MULT, (
-        "KIND_CHAN_PB 又被登记进 POSITION_MULT 了：%r —— 用户 12-15 裁决取消"
-        " 0.2 倍降档，且『无条目 = 全额』不许改成写死 1.0"
-        % ({CH.KIND: pending_plan.POSITION_MULT[CH.KIND]},))
-    assert pending_plan.position_mult_for(CH.KIND) == 1.0, (
-        "15m回调通道多的仓位倍数不是全额：%r"
+    # ★ 仓位系数：**6 折 = 0.6**（2026-12-16 用户裁决「单笔风险是系统级的……
+    #   仓位可以打 6 折！也就是 12%，我愿意冒这个风险」）。
+    #   系统 `sizing.risk_pct` 保持 20 不动，只在本表给这条 kind 0.6 → 12U。
+    assert pending_plan.POSITION_MULT.get(CH.KIND) == 0.6, (
+        "KIND_CHAN_PB 的仓位系数不是 0.6：%r"
+        % (pending_plan.POSITION_MULT.get(CH.KIND),))
+    assert pending_plan.position_mult_for(CH.KIND) == 0.6, (
+        "15m回调通道多的仓位倍数不是 0.6：%r"
         % (pending_plan.position_mult_for(CH.KIND),))
+    # 反证：别的 kind 不受影响（改的是「单独这只」）
+    assert pending_plan.position_mult_for(pending_plan.KIND_MPIN) == 0.2
+    assert pending_plan.position_mult_for(pending_plan.KIND_EMA_REJECT) == 1.0
 
     # ★ 公共止盈豁免（无固定止盈 + 右尾肥，任何固定点数止盈都会砍掉期望）
     assert policy.is_public_tp_exempt(CH.KIND) is True

@@ -431,9 +431,9 @@ class Drill:
                               float(cfg.capital), cap=float(sz["sizing.leverage"]),
                               allow_shrink=True)
         _ok(lp.ok, "resolve_leverage 拒绝这一笔：%s" % (lp.reason or "?"))
-        _ok(pos_mult == 1.0,
-            "position_mult_for(%r) = %r，应为 1.0（2026-12-15 用户裁决："
-            "取消 0.2 降档，POSITION_MULT 里没有这条 kind）"
+        _ok(pos_mult == 0.6,
+            "position_mult_for(%r) = %r，应为 0.6（2026-12-16 用户裁决："
+            "系统 risk_pct 不动，这只打 6 折 = 12%% 单笔风险）"
             % (CH.KIND, pos_mult))
         use_cfg = SizingConfig(
             capital=float(cfg.capital),

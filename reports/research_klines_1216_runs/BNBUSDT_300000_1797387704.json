@@ -1,0 +1,56 @@
+{
+  "symbol": "BNBUSDT",
+  "interval_ms": 300000,
+  "interval": "5m",
+  "from_ms": 1730419200000,
+  "to_ms": 1797387686229,
+  "last_closed_ms": 1797387300000,
+  "pages": 80,
+  "fetched": 120000,
+  "dropped_forming": 0,
+  "written": 120000,
+  "dup": 0,
+  "failures": [],
+  "ok": true,
+  "segments": 1,
+  "empty_pages": 0,
+  "existing_before": 0,
+  "budget_hit": true,
+  "elapsed_s": 18.09,
+  "run_requests": 80,
+  "run_retry_429": 0,
+  "run_retry_5xx": 0,
+  "run_retry_net": 0,
+  "run_slept_s": 0.0,
+  "transport": "requests-session",
+  "started_at": "2026-12-16 02:21:26",
+  "prod_db_before": {
+    "data/market.db": {
+      "size": 5394432,
+      "mtime": 1794904483
+    },
+    "data/kbar.db": {
+      "size": 485916672,
+      "mtime": 1794885434
+    },
+    "data/mp_klines.db": {
+      "size": 73027584,
+      "mtime": 1797227099
+    }
+  },
+  "prod_db_after": {
+    "data/market.db": {
+      "size": 5394432,
+      "mtime": 1794904483
+    },
+    "data/kbar.db": {
+      "size": 485916672,
+      "mtime": 1794885434
+    },
+    "data/mp_klines.db": {
+      "size": 73027584,
+      "mtime": 1797227099
+    }
+  },
+  "db": "data\\research_klines.db"
+}

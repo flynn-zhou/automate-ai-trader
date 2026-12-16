@@ -1,0 +1,55 @@
+{
+  "symbol": "BTCUSDT",
+  "interval_ms": 900000,
+  "interval": "15m",
+  "from_ms": 1730419200000,
+  "to_ms": 1797387911367,
+  "last_closed_ms": 1797386400000,
+  "pages": 0,
+  "fetched": 0,
+  "dropped_forming": 0,
+  "written": 0,
+  "dup": 0,
+  "failures": [],
+  "ok": true,
+  "segments": 0,
+  "empty_pages": 0,
+  "existing_before": 74409,
+  "elapsed_s": 0.07,
+  "run_requests": 0,
+  "run_retry_429": 0,
+  "run_retry_5xx": 0,
+  "run_retry_net": 0,
+  "run_slept_s": 0.0,
+  "transport": "requests-session",
+  "started_at": "2026-12-16 02:25:11",
+  "prod_db_before": {
+    "data/market.db": {
+      "size": 5394432,
+      "mtime": 1794904483
+    },
+    "data/kbar.db": {
+      "size": 485916672,
+      "mtime": 1794885434
+    },
+    "data/mp_klines.db": {
+      "size": 73027584,
+      "mtime": 1797227099
+    }
+  },
+  "prod_db_after": {
+    "data/market.db": {
+      "size": 5394432,
+      "mtime": 1794904483
+    },
+    "data/kbar.db": {
+      "size": 485916672,
+      "mtime": 1794885434
+    },
+    "data/mp_klines.db": {
+      "size": 73027584,
+      "mtime": 1797227099
+    }
+  },
+  "db": "data\\research_klines.db"
+}

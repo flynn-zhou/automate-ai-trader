@@ -523,8 +523,10 @@ def test_T9_ast_the_stop_price_can_only_come_from_the_bar_extremes():
         "thesis.py 里有 %d 处用 K 线价给 _chan_stop 定价：%s —— "
         "low_stop 的挂单价必须只有一个来源" % (len(priced), priced))
     lineno, srcs = priced[0]
-    assert lineno == 2442, (
-        "定价那行挪到了 %d（原 2442）—— 这份测试的行号锚点要跟着更新" % lineno)
+    # 2026-12-16：上面插入了「熊市1h反弹ema200做空」的持仓期分支（18 行），
+    #   定价行 2442 → 2460；语义断言（只住 h/l、不含 c）一字没改。
+    assert lineno == 2460, (
+        "定价那行挪到了 %d（原 2460）—— 这份测试的行号锚点要跟着更新" % lineno)
     assert "c" not in srcs, (
         "thesis.py:%d 的 _chan_stop 读了 bar.c（收盘）—— 用户要的是"
         "「挂最低点价格」，读收盘就变成「按收盘平」：%s" % (lineno, srcs))

@@ -145,6 +145,13 @@ KIND_MPIN = "多针吞没通道回踩限价单"
 #:   `tests/test_chan_pb_long_1214.py` 有一条断言钉住这个相等关系。
 KIND_CHAN_PB = "15m回调通道多"
 
+#: ★★ 2026-12-16：「熊市1h反弹ema200做空」（用户指定名，用户裁决**单独上线**）。
+#:   与 MPIN / 15m回调通道多 同理**不进 `KINDS` / `ENABLED_KINDS`**：它没有
+#:   PATTERN_SPEC，只做空，入场（1h 事件收盘价 LIMIT 单）/止损/出场（30m 放量）
+#:   独立一套。值的字符串必须与 `bear_1h_short.KIND` 一致
+#:   （tests/test_bear_1h_short_1216.py 有一条断言钉住这个相等关系）。
+KIND_BEAR_1H_SHORT = "熊市1h反弹ema200做空"
+
 KINDS = (KIND_WICKS, KIND_INVERSE_V, KIND_EMA_REJECT)
 
 #: 每条形态的方向与订单类型（用户 2026-11-17 定，别自己改）。
@@ -1017,14 +1024,17 @@ def plan_prices(order_price: float, direction: str,
 class _Bar:
     """内部统一 K 线形状：既吃 Bar(NamedTuple)，也吃 (ts,o,h,l,c) 元组。"""
 
-    __slots__ = ("ts", "o", "h", "l", "c")
+    __slots__ = ("ts", "o", "h", "l", "c", "v")
 
-    def __init__(self, ts, o, h, l, c):
+    def __init__(self, ts, o, h, l, c, v=0.0):
         self.ts = int(ts)
         self.o = float(o)
         self.h = float(h)
         self.l = float(l)
         self.c = float(c)
+        # ★★ 2026-12-16：volume 透传（「熊市1h反弹ema200做空」的 30m 放量出场
+        #   靠 15m 的 v 求和）。默认 0.0 → 其余形态/调用点逐位不变。
+        self.v = float(v or 0.0)
 
     def __repr__(self):      # pragma: no cover
         return "Bar(%d,%.2f,%.2f,%.2f,%.2f)" % (
@@ -1037,7 +1047,8 @@ def _norm(b: Any) -> Any:
         return b
     if hasattr(b, "ts") and hasattr(b, "o"):
         return b
-    return _Bar(b[0], b[1], b[2], b[3], b[4])
+    return _Bar(b[0], b[1], b[2], b[3], b[4],
+                (b[5] if len(b) > 5 else 0.0))
 
 
 class OpenWindow:
@@ -1353,6 +1364,12 @@ MPIN_ENABLED = False
 #:     ④ 挂单每根收盘按新通道重定价（撤单重挂）。
 CHAN_PB_ENABLED = True
 
+#: ★★ 2026-12-16：「熊市1h反弹ema200做空」的生产开关（用户裁决「单独上」）。
+#:   产单分支在 plan_source.PlanSource._bear_1h_short_plans()（受本开关 +
+#:   standalone_enabled() 双闸）；出场侧由 thesis 的 is_bear_1h_short 分支负责
+#:   （止损 + 30m 放量；没有时间闸 / ema 失效 / 固定止盈）。置 True 会真的产单。
+BEAR_1H_SHORT_ENABLED = True
+
 #: ★★ 2026-12-14：**独立通道形态**的启用白名单（不进 `detect_all`）。
 #:
 #:   `ENABLED_KINDS` 是「`detect_all` 按 `PATTERN_SPEC` 跑的那几条」的启用集合。
@@ -1363,7 +1380,7 @@ CHAN_PB_ENABLED = True
 #:
 #:   两道闸必须**一起查**：本元组（它属于独立通道）+ `standalone_enabled()`（开关）。
 #:   只查开关 = 没登记的 kind 也能启用；只查白名单 = 已下线的形态还在名单上。
-STANDALONE_KINDS: tuple = (KIND_MPIN, KIND_CHAN_PB)
+STANDALONE_KINDS: tuple = (KIND_MPIN, KIND_CHAN_PB, KIND_BEAR_1H_SHORT)
 
 
 def standalone_enabled(kind: Any) -> bool:
@@ -1383,6 +1400,8 @@ def standalone_enabled(kind: Any) -> bool:
         return bool(MPIN_ENABLED)
     if k == KIND_CHAN_PB:
         return bool(CHAN_PB_ENABLED)
+    if k == KIND_BEAR_1H_SHORT:
+        return bool(BEAR_1H_SHORT_ENABLED)
     return False
 
 
@@ -1478,6 +1497,11 @@ POSITION_MULT: Dict[str, float] = {
     #:   ⚠ 与 MPIN **无关**：上面的 `KIND_MPIN: 0.2` 是另一条策略、另一次裁决
     #:     （2026-12-14「先小额跑，跑通再加」），**仍然有效，不许跟着一起删**。
     KIND_CHAN_PB: 0.6,
+    #: ★★ 2026-12-16 用户裁决「单独上」：「熊市1h反弹ema200做空」**全额 1.0**
+    #:   （用户未要求折扣；研究的 sizing 口径 R=20% 与系统 risk_pct=20 同量级）。
+    #:   统计强度（因果口径 v13、4h 枢轴门控）：2026 n=23 +463.7U 去最大 +361.9U t=3.45；
+    #:   2025 n=9 −7.8U t=−0.40 —— §6 未达标，用户 2026-12-16 知情裁决上线。
+    KIND_BEAR_1H_SHORT: 1.0,
 }
 
 
@@ -4046,7 +4070,12 @@ def to_thesis(plan: Plan, thesis_id: str = "",
     tid = thesis_id or "%s-%s-%s-%.4f" % (
         plan.direction, plan.kind, plan.bar_ts, float(plan.order_price or 0.0))
     stale = 0.0
-    if plan.family == T.FAMILY_REVERSAL:
+    # ★★ 2026-12-16：「熊市1h反弹ema200做空」借反转家族（= 不判 ema 失效），
+    #   但**不要**挂单期 stale 衰减：它的定义就是事件 1h 收盘价挂单等成交，
+    #   价格远离触发价在它这里是「这笔不做」，不是「形态过期」；研究口径里
+    #   挂单只活到下一根 15m（arm 之后由 thesis 的 ARMED 分支判成交）。
+    if (plan.family == T.FAMILY_REVERSAL
+            and str(plan.kind or "") != KIND_BEAR_1H_SHORT):
         sd = float(plan.evidence.get("stop_distance") or 0.0)
         stale = round(sd * float(params.stale_stop_mult), 4)
     # ★★ T189：追价配置从计划透传到预期。
@@ -4099,7 +4128,11 @@ def to_thesis(plan: Plan, thesis_id: str = "",
                           "postfill_stall_bars", 0) or 0),
                   # ★ HORIZON-1：新行只写分钟口径；`horizon_bars` 留给
                   #   2026-12-02 之前落库的老行退回旧语义（见 Thesis 注释）。
-                  horizon_min=int(params.horizon_min),
+                  # ★★ 2026-12-16：这条策略没有时间闸（研究口径：只在止损 / 30m 放量
+                  #   时平仓）。horizon_min 默认 90 会让每条单在 90 分钟后被「过期」
+                  #   撤单或平仓 —— 那是别族的口径，必须显式置 0。
+                  horizon_min=(0 if str(plan.kind or "") == KIND_BEAR_1H_SHORT
+                               else int(params.horizon_min)),
                   horizon_bars=0,
                   stale_distance=stale,
                   surprise_pts=params.surprise_pts,

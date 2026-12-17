@@ -11027,7 +11027,10 @@ class DecisionEngine:
         out = []
         for b in (seq or ()):
             if hasattr(b, "open_time") and hasattr(b, "close"):
-                out.append(_Bar(b.open_time, b.open, b.high, b.low, b.close))
+                # ★★ 2026-12-16：volume 也带过去（「熊市1h反弹ema200做空」的
+                #   30m 放量出场需要 15m 的 v；其余形态不读它，逐位不变）。
+                out.append(_Bar(b.open_time, b.open, b.high, b.low, b.close,
+                                getattr(b, "volume", 0.0)))
             elif hasattr(b, "ts") and hasattr(b, "c"):
                 out.append(b)
             else:

@@ -218,6 +218,17 @@ STALL_REASON = "mpin_time_stall"
 #: kind 字符串在两处各写一份时，改一处另一处的规则就静默失效（本模块的老坑）。
 CHAN_PB_KIND: str = _chan_pb.KIND
 
+#: ★★ 2026-12-16：「熊市1h反弹ema200做空」的 kind（字符串必须等于
+#:   bear_1h_short.KIND / pending_plan.KIND_BEAR_1H_SHORT，守门测试钉住）。
+BEAR_1H_SHORT_KIND: str = "熊市1h反弹ema200做空"
+
+#: 它的唯一专属出场 reason（30m 放量 → 该 30m 收盘平）。
+BEAR_VOL_REASON = "bear_vol_spike"
+
+#: 15m / 30m 毫秒数（放量出场的桶对齐用）。
+_BEAR_15M_MS = 900_000
+_BEAR_30M_MS = 1_800_000
+
 #: 有效跌破要几根 **5m** 收盘连续在外（用户口径：「3 根 5m 仍在其外」）。
 CHAN_CONFIRM_BARS: int = 3
 
@@ -817,6 +828,11 @@ class Thesis:
         #   0 是合法哨兵值（= 没有成交事实，退回挂单价）。
         if float(self.fill_price or 0.0) < 0:
             raise ValueError("fill_price 不能为负（0 = 还没有成交事实）")
+
+
+def is_bear_1h_short(thesis: Any) -> bool:
+    """这条预期是否属于「熊市1h反弹ema200做空」（按 kind，不按方向）。"""
+    return str(getattr(thesis, "kind", "") or "") == BEAR_1H_SHORT_KIND
 
 
 def is_chan_pb(thesis: Any) -> bool:
@@ -1751,6 +1767,8 @@ def run(thesis: Thesis,
     #     由 RunResult 交出去，绝不只当局部变量 —— 引擎每根 K 都重建 Thesis，
     #     局部变量等于「每根都从零开始」，两条规则会**静默失效**。
     _chan = is_chan_pb(thesis)
+    # ★★ 2026-12-16：「熊市1h反弹ema200做空」（只认 kind）。
+    _bear = is_bear_1h_short(thesis)
     _chan_mode_x = chan_exit_mode_of(thesis)
     _chan_hz = chan_horizon_bars_of(thesis)
     #: 通道失效线（做多 = 下沿）。计划侧只有这一个价位载体，直接拿它当判据。
@@ -2182,7 +2200,7 @@ def run(thesis: Thesis,
                         # ★ T266：chan_pb 只留「原止损」这一条价格事实闸 ——
                         #   棘轮/恐慌盘/惊喜K/收盘越界/EXIT-1/观察线全是别的
                         #   形态的口径，混进来会静默改掉这条策略的出场分布。
-                        chan=_chan)
+                        chan=bool(_chan or _bear))
                     if not _closed_fill:
                         best_fav = _update_best_fav(thesis, best_fav, sb)
                 continue
@@ -2202,7 +2220,7 @@ def run(thesis: Thesis,
                     close_ms=sb_ts + int(entry_interval_ms),
                     bars5=_b5_for_read, fill_bar_ts=_fill_bar_ts,
                     bar_ms=int(entry_interval_ms),
-                    chan=_chan)
+                    chan=bool(_chan or _bear))
                 # ★★ T266：chan_pb 的三条持仓期规则（只有这条 kind 会进来）。
                 if not _closed and _chan:
                     _closed = _chan_hold_5m(
@@ -2506,6 +2524,29 @@ def run(thesis: Thesis,
                     _chan_closed = True
                 if _chan_closed:
                     continue
+                continue
+
+            # ★★ 2026-12-16：「熊市1h反弹ema200做空」—— 持仓期只有两条出场：
+            #   ① 止损（15m high ≥ stop，子循环里的 _close_position 已经判过，
+            #      同根先到止损算止损）；② **30m 放量**（本分支，15m 收盘判一次）。
+            #   没有时间闸、没有 ema 失效（family=reversal）、没有固定止盈
+            #   （target_price=0）；chan=bool(_chan or _bear) 把其它形态的
+            #   通用出场（棘轮/惊喜K/恐慌/停滞/EXIT-1/观察线）全部关掉。
+            if _bear:
+                _bx = _bear_vol_exit(bars, i, int(_fill_15m_ts or 0))
+                if _bx is not None:
+                    emit(CLOSED_THESIS, SATISFIED,
+                         "30m 放量 %.4f ≥ 前 %d 根 30m 最大量 %.4f →"
+                         " 按该 30m 收盘 %.2f 平"
+                         % (_bx["vol"], _bx["n_hist"], _bx["thr"],
+                            float(bar.c)),
+                         {"exit_price": float(bar.c),
+                          "close_reason": BEAR_VOL_REASON, **_bx},
+                         ts,
+                         Action(kind="close", thesis_id=thesis.thesis_id,
+                                reason=BEAR_VOL_REASON,
+                                price=float(bar.c),
+                                state_after=CLOSED_THESIS))
                 continue
 
             closed = False
@@ -3073,6 +3114,59 @@ def _chan_hold_5m(thesis: Thesis, bar: Any, sb_ts: int, emit: Callable[..., None
             # 去」不算有效跌破；锚点保留，下一根 5m 重新开始数。
             out["confirm_ts"] = 0
     return out
+
+def _bear_vol_exit(bars: Sequence[Any], i: int,
+                   fill_15m_ts: int) -> Optional[Dict[str, Any]]:
+    """「熊市1h反弹ema200做空」的 **30m 放量出场**（纯函数，None=不触发）。
+
+    口径（唯一来源 reports/bear_1h_short_params_2026-12-16.md §2）：
+      · 只在 **30m 桶收盘**时判：第 i 根 15m 必须是桶的第二根
+        （ts % 30m == 15m），且与第 i-1 根连续（ts 差 15m）；
+      · 桶量 = 两根 15m 的 v 之和；必须 **晚于成交那根 15m**
+        （ts > fill_15m_ts）—— 成交那根所在的 30m 桶不参与；
+      · 门槛 = 前至多 **48** 个 30m 桶量的**最大值**（rank 1）；历史桶遇到缺口 /
+        缺 v 就停止向前收集（不拿残缺历史当门槛）；一个历史桶都没有 → 不触发；
+      · 桶量 ≥ 门槛 → 触发（等于也算，与研究的比较符一致）。
+
+    ★ 已知近似：研究用的是完整历史 30m 量序列的最大值；生产只用当前 15m 序列里
+      连续的桶（遇到缺口就截断），缺口后可能提前触发。
+    """
+    if i < 1 or i >= len(bars):
+        return None
+    bar = bars[i]
+    ts = int(getattr(bar, "ts", 0) or 0)
+    if ts <= 0 or ts % _BEAR_30M_MS != _BEAR_15M_MS:
+        return None
+    if ts <= int(fill_15m_ts or 0):
+        return None
+    b0 = bars[i - 1]
+    ts0 = int(getattr(b0, "ts", 0) or 0)
+    if ts0 != ts - _BEAR_15M_MS:
+        return None
+    v = (float(getattr(b0, "v", 0.0) or 0.0)
+         + float(getattr(bar, "v", 0.0) or 0.0))
+    if v <= 0:
+        return None
+    hist = []
+    j = i - 2
+    while j >= 1 and len(hist) < 48:
+        bb = bars[j]
+        bb0 = bars[j - 1]
+        tbb = int(getattr(bb, "ts", 0) or 0)
+        if (tbb % _BEAR_30M_MS != _BEAR_15M_MS
+                or int(getattr(bb0, "ts", 0) or 0) != tbb - _BEAR_15M_MS):
+            break
+        hist.append(float(getattr(bb0, "v", 0.0) or 0.0)
+                    + float(getattr(bb, "v", 0.0) or 0.0))
+        j -= 2
+    if not hist:
+        return None
+    thr = max(hist)
+    if v < thr:
+        return None
+    return {"vol": v, "thr": thr, "n_hist": len(hist),
+            "bucket_ts": ts - _BEAR_15M_MS, "bar_ts": ts}
+
 
 def _close_position(thesis: Thesis, bar: Any, verdict: str,
                     ev: Dict[str, Any], i: int, emit, ts: int,

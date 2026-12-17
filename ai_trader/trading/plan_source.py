@@ -572,6 +572,104 @@ class PlanSource:
     #: 「15m回调通道多」的 claim 时钟步长：15m 一根（互斥占位的换算用它）。
     CHAN_PB_BAR_MS: int = 900_000
 
+    def _bear_1h_short_plans(self, ctx):
+        """「熊市1h反弹ema200做空」的信号 → 计划（plans() 的追加分支）。
+
+        只读 ctx.bars15（最近 600 根 15m）与 ctx.bars_1h（全历史），不碰库、不碰网络。
+        口径（唯一来源 reports/bear_1h_short_params_2026-12-16.md）：
+          · 只在 **1h 收盘**那一刻判：最后一根已收盘 15m 必须是 :45（整点后第 45 分），
+            此时 1h 事件才刚刚成立（事件 1h 的收盘价 = 这根 15m 的收盘价）；
+          · 当前 1h bar 用最后 4 根 15m 现拼（o=第一根 open，h/l=极值，c=最后一根 close）；
+            若 bars_1h 里已有同一根，必须与拼出来的逐位对账（对不上 = 同一事实两个来源
+            → 本轮不产单、留计数）；
+          · 事件存在 且 自上一个已确认 4h 枢轴高回撤 ≤ −30% → 计划：
+            SELL **LIMIT** @ 事件 1h 收盘价（= 与研究的「收盘价做空」最贴近的可挂单价：
+            市价在挂单价上方 → 立即成交；在下方 → 等反弹回该价成交），止损 = 事件止损
+            （反弹高点），无固定止盈（target_price=0），family=reversal（状态机不判
+            ema 失效），horizon/stale 在 to_thesis 里对本 kind 置 0；
+          · claim_ts = bar_ts = 最后一根已收盘 15m 的 ts（:45 的桶）→ 引擎在这一根
+            收盘（= 1h 收盘）把计划变 ARMED 并挂单，下一根 15m 起判成交。
+        """
+        from . import bear_1h_short as BS
+        plans: List[P.Plan] = []
+        stats: Dict[str, int] = {}
+        kk = BS.KIND
+        if not P.standalone_enabled(kk):
+            stats["%s:未启用" % kk] = 1
+            return plans, stats
+        b15 = list(getattr(ctx, "bars15", ()) or ())
+        b1h = list(getattr(ctx, "bars_1h", ()) or ())
+        if len(b15) < 4 or not b1h:
+            stats["%s:no_bars" % kk] = 1
+            return plans, stats
+        last = b15[-1]
+        lts = int(last.ts)
+        HOUR = 3_600_000
+        if lts % HOUR != 45 * 60_000:
+            stats["%s:非整点收盘" % kk] = 1
+            return plans, stats
+        hour_ts = lts - 45 * 60_000
+        q = b15[-4:]
+        if any(int(x.ts) != hour_ts + k * 900_000 for k, x in enumerate(q)):
+            stats["%s:15m不连续" % kk] = 1
+            return plans, stats
+        cur = (hour_ts, float(q[0].o), max(float(x.h) for x in q),
+               min(float(x.l) for x in q), float(last.c))
+        eff = [(int(x.ts), float(x.o), float(x.h), float(x.l), float(x.c))
+               for x in b1h]
+        if eff and eff[-1][0] == hour_ts:
+            prev = eff[-1]
+            if any(abs(prev[k] - cur[k]) > 1e-9 for k in (1, 2, 3, 4)):
+                stats["%s:1h对账失败" % kk] = 1
+                logger.warning(
+                    "%s 当前 1h 与 15m 拼出来的那根对不上（%.4f/%.4f/%.4f/%.4f vs"
+                    " %.4f/%.4f/%.4f/%.4f），本轮不产单",
+                    kk, prev[1], prev[2], prev[3], prev[4],
+                    cur[1], cur[2], cur[3], cur[4])
+                return plans, stats
+        elif not eff or eff[-1][0] < hour_ts:
+            eff.append(cur)
+        else:
+            stats["%s:1h时间倒挂" % kk] = 1
+            return plans, stats
+        stats["%s:扫描总数" % kk] = 1
+        try:
+            r = BS.evaluate(eff, t=lts)
+        except Exception as e:
+            logger.warning("%s 评估异常，本轮跳过：%s", kk, str(e)[:120])
+            stats["%s:detect_failed" % kk] = 1
+            return plans, stats
+        sig = r.get("signal")
+        if not sig:
+            return plans, stats
+        stats["%s:信号" % kk] = 1
+        if not r.get("gate_ok"):
+            stats["%s:门控关闭" % kk] = 1
+            return plans, stats
+        entry = float(r["entry_price"])
+        stop = float(r["stop_price"])
+        if not (stop > entry > 0):
+            stats["%s:止损不合法" % kk] = 1
+            return plans, stats
+        plan = P.Plan(
+            kind=kk, direction=P.DOWN, order_type=T.ORDER_LIMIT,
+            bar_index=len(b15) - 1, bar_ts=lts,
+            order_price=entry, stop_price=stop, target_price=0.0,
+            bar_space="15m", claim_ts=lts, claim_on_entry=False,
+            family=T.FAMILY_REVERSAL,
+            evidence={
+                "detector": "bear_1h_short.evaluate",
+                "event_kind": sig.get("kind"), "event_i": sig.get("i"),
+                "reb": sig.get("reb"), "gap": sig.get("gap"),
+                "dd": r.get("dd"), "gate_ok": True,
+                "entry_price": entry, "stop_price": stop,
+                "signal_ts": hour_ts + HOUR,
+                "docs": "reports/bear_1h_short_params_2026-12-16.md",
+            })
+        plans.append(plan)
+        stats["%s:产出" % kk] = 1
+        return plans, stats
+
     def _chan_pb_plans(self, ctx, params=None):
         """把「15m回调通道多」的信号翻成计划（`plans()` 的追加分支）。
 
@@ -865,6 +963,18 @@ class PlanSource:
         plans.extend(_cp_plans)
         for _cp_k, _cp_v in _cp_stats.items():
             stats[_cp_k] = stats.get(_cp_k, 0) + _cp_v
+        # ---- 熊市1h反弹ema200做空（独立通道，追加分支；只在 1h 收盘那一根判）----
+        try:
+            _bs_plans, _bs_stats = self._bear_1h_short_plans(ctx)
+        except Exception as _bs_e:
+            logger.warning(
+                "%s 产单异常，本轮跳过（其余形态不受影响）：%s",
+                P.KIND_BEAR_1H_SHORT, str(_bs_e)[:160])
+            _bs_plans = []
+            _bs_stats = {"%s:produce_failed" % P.KIND_BEAR_1H_SHORT: 1}
+        plans.extend(_bs_plans)
+        for _bs_k, _bs_v in _bs_stats.items():
+            stats[_bs_k] = stats.get(_bs_k, 0) + _bs_v
         # ---- 15m反包K（单档限价，**不进窗口闸**）----
         #
         # ★ 为什么是「追加」而不是「加进 detect_all」：

@@ -164,4 +164,4 @@ def test_stale_check_runs_before_any_cancel():
 def test_zombie_cap_is_finite():
     from ai_trader.trading import engine as ENG
     assert 0 < ENG.MAX_PLACE_ATTEMPTS <= 24, (
-        "重试上限必须是个有限的小整数（15m 节奏下 12 次≈3 小时）")
+        "重试上限必须是个有限的小整数（2026-12-17 S4 裁决 12→3，15m 节奏下≈45 分钟）")

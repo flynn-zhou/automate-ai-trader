@@ -152,3 +152,35 @@ async def test_参数可配_阈值调大后差五十点就算冲突():
     r, st = await _go(st, _intent("short", 47050.0))
     assert r is not None and not r.ok
     assert "200" in r.detail
+
+
+@pytest.mark.asyncio
+async def test_生产真实行字段_direction和order_price_也要识别():
+    """★ 2026-12-17 S4 抓到：生产的 `pending_theses` 行没有 side/entry 列
+    （只有 `direction` up/down + `order_price`）。旧闸直接读 side/entry →
+    生产里 rows 恒为空 → 同向限制在实盘**从未生效**（测试桩喂的正是
+    side/entry 才一直是绿的）。现在两种字段都认，这里钉生产真实形状。
+    """
+    # too_close：DOWN 行（direction="down"）= 做空，order_price 47585.6
+    st = _st([{"thesis_id": "a", "direction": "down",
+               "order_price": 47585.6}])
+    r, st = await _go(st, _intent("short", 47528.6))
+    assert r is not None and not r.ok, "生产行没被认出来 → 同向过近闸空转"
+    assert "57" in r.detail
+    assert "pending_same_dir_too_close" in st.db.kinds()
+    # capped：两张同向存活 → 第三张拒
+    st2 = _st([{"thesis_id": "a", "direction": "down", "order_price": 47000.0},
+               {"thesis_id": "b", "direction": "down", "order_price": 46500.0}])
+    r2, st2 = await _go(st2, _intent("short", 45000.0))
+    assert r2 is not None and not r2.ok
+    assert "pending_same_dir_capped" in st2.db.kinds()
+    # 反向：up 行 = 做多，不该拦做空
+    r3, _ = await _go(
+        _st([{"thesis_id": "a", "direction": "up", "order_price": 47585.6}]),
+        _intent("short", 47528.6))
+    assert r3 is None or r3.ok, "反向单被同向限制误拦：%r" % (getattr(r3, "detail", r3),)
+    # LONG 侧：up 行 + 做多 intent 同样要拦住
+    r4, _ = await _go(
+        _st([{"thesis_id": "a", "direction": "up", "order_price": 47585.6}]),
+        _intent("long", 47528.6))
+    assert r4 is not None and not r4.ok

@@ -67,6 +67,20 @@ KIND_FBK = "区间突破失败·反包延续"
 #: 不在代码里写死 True —— 这条策略还没有任何实盘样本。
 ENABLED: bool = False
 
+#: ★★★ 2026-12-17（用户裁决 S1）：STOP 追突破族**暂停实盘、下线重新研究**。
+#:   本条（区间突破失败·反包延续）入场是 `T.ORDER_STOP`（追突破、taker），
+#:   属于 S1 下线名单；与 `pending_plan.RETIRED_KINDS`（倒V / EMA拒绝）同一次裁决。
+#:   依据 reports/strategy_game_theory_analysis_2026-12-17.md：本条 what-if
+#:   6 笔毛 −3.14R / 净 −4.14R；STOP 族合计 19 笔毛 −3.04R / 净 −5.46R。
+#:   用户原话：「S1：暂停，下线重新研究！」
+#:
+#:   ★ 下线判据只管这一处：`OFFLINE=True` 时 `enabled_from()` / `is_enabled()`
+#:     一律返回 False（生产 env `AI_FBK_CONTINUE=1` 也不再生效）；
+#:     `plans()` 留 `反包tag:已下线` 统计，main.py 日志打「已下线」。
+#:   ★ 重新研究通过后要再上线：把 OFFLINE 改回 False 一处即可（单一来源）。
+OFFLINE: bool = True
+OFFLINE_REASON = "2026-12-17 用户裁决 S1：STOP 追突破族暂停、下线重新研究"
+
 #: ★★★ 2026-12-03：总开关原来有**两个判据**，而且互相矛盾。
 #:
 #:   现场证据（生产 12-03 08:20 日志）：
@@ -86,7 +100,9 @@ ENABLED: bool = False
 #:   （测试用 `monkeypatch.setattr(F, "ENABLED", True)` 仍然有效），
 #:   生产一律以环境变量为准 —— 和 `main.py` 打日志用的是同一份。
 def is_enabled(env=None) -> bool:
-    """总开关的唯一判据：显式覆盖 or 环境变量。"""
+    """总开关的唯一判据：下线 > 显式覆盖 or 环境变量。"""
+    if OFFLINE:
+        return False
     if ENABLED:
         return True
     return enabled_from(os.environ if env is None else env)
@@ -176,6 +192,11 @@ class FbkSource:
            选的就是「ts ≥ tag_ts + 1h 的第一根」，同一件事。
         """
         stats: Dict[str, int] = {}
+        if OFFLINE:
+            # ★ 2026-12-17 S1 下线：与「未启用」分开记 —— 「已下线」是裁决，
+            #   「未启用」是开关没开，两者处置不同（下线 = 重新研究，未启用 = 打开）。
+            stats["反包tag:已下线"] = 1
+            return [], stats
         if not is_enabled():
             # ★ 不许静默：以前这里 `return [], stats` 什么都不留，
             #   于是"没启用"和"没信号"在日志里长得一模一样。
@@ -290,12 +311,16 @@ class FbkSource:
 
 
 def enabled_from(env: Dict[str, str]) -> bool:
-    """从环境变量读开关：`AI_FBK_CONTINUE=1|true|on`。
+    """从环境变量读开关：`AI_FBK_CONTINUE=1|true|on`（下线时恒 False）。
 
     ★ 为什么用环境变量而不是配置文件：开关必须能在不改代码、不改仓库的
       情况下关掉。实盘事故时「改配置 + 重启」和「改代码 + 重新部署」
       是几分钟和十几分钟的差别。
+    ★ 2026-12-17 S1：`OFFLINE=True` 时这里恒 False —— main.py 打日志与
+      `plans()` 闸门走的都是本函数，下线判据只有这一处。
     """
+    if OFFLINE:
+        return False
     v = str((env or {}).get("AI_FBK_CONTINUE") or "").strip().lower()
     return v in ("1", "true", "on", "yes")
 

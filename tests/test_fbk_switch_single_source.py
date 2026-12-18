@@ -70,6 +70,7 @@ def _mk_kbar_db(tmp_path):
 
 def test_环境变量打开时真的产出计划(tmp_path, monkeypatch):
     """★ 事故主体：日志说已启用，就必须真的跑。"""
+    monkeypatch.setattr(F, "OFFLINE", False)   # S1 下线总闸，本测开关链
     monkeypatch.setattr(F, "ENABLED", False)
     monkeypatch.setenv("AI_FBK_CONTINUE", "1")
     src = F.FbkSource(kbar_db=_mk_kbar_db(tmp_path),
@@ -82,6 +83,7 @@ def test_环境变量打开时真的产出计划(tmp_path, monkeypatch):
 
 def test_关闭时必须留下拒绝原因(tmp_path, monkeypatch):
     """不许静默：没启用也要让日志能看见。"""
+    monkeypatch.setattr(F, "OFFLINE", False)
     monkeypatch.setattr(F, "ENABLED", False)
     monkeypatch.delenv("AI_FBK_CONTINUE", raising=False)
     src = F.FbkSource(kbar_db=_mk_kbar_db(tmp_path),
@@ -93,10 +95,21 @@ def test_关闭时必须留下拒绝原因(tmp_path, monkeypatch):
 
 
 def test_ENABLED_仍可显式覆盖(monkeypatch):
-    """测试/紧急开关的逃生门必须保留。"""
+    """测试/紧急开关的逃生门必须保留（下线开关关闭时）。"""
+    monkeypatch.setattr(F, "OFFLINE", False)
     monkeypatch.setattr(F, "ENABLED", True)
     monkeypatch.delenv("AI_FBK_CONTINUE", raising=False)
     assert F.is_enabled() is True
+
+
+def test_OFFLINE下线优先于一切开关(monkeypatch):
+    """★ 2026-12-17 S1：下线是总闸 —— ENABLED=True + env=1 也必须 False。"""
+    monkeypatch.setattr(F, "OFFLINE", True)
+    monkeypatch.setattr(F, "ENABLED", True)
+    monkeypatch.setenv("AI_FBK_CONTINUE", "1")
+    assert F.is_enabled() is False
+    assert F.enabled_from({"AI_FBK_CONTINUE": "1"}) is False
+    assert F.OFFLINE_REASON and "S1" in F.OFFLINE_REASON
 
 
 def test_判据与_main_一致():

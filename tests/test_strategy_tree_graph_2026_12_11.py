@@ -64,12 +64,14 @@ def test_fifteen_decision_points():
       塔位 11 → 12、非塔链 4 → 3，总数仍是 15。
       ★ 这三行数字跟事实走：漏加 CHANNELS 会先让
         test_every_tower_slot_has_a_leaf 红；漏改这里则本条红。
+    2026-12-16：T272「熊市1h反弹ema200做空」进塔（tower = "bear_1h_short"，
+      CHANNELS 键逐字相同）：塔位 12 → 13、非塔链 3、总数 15 → 16。
     """
     towers = [l for l in S.LEAVES if l["tower"] != "—"]
     others = [l for l in S.LEAVES if l["tower"] == "—"]
-    assert len(towers) == 12, len(towers)
+    assert len(towers) == 13, len(towers)
     assert len(others) == 3, [l["alias"] for l in others]
-    assert len(S.LEAVES) == 15
+    assert len(S.LEAVES) == 16
 
 
 def test_non_tower_leaves_are_the_three_other_chains():
@@ -212,7 +214,8 @@ def test_page_renders_the_tree_and_the_animation_hooks():
     with app.test_request_context("/admin/strategy"):
         html = app.jinja_env.get_template("dash_strategy.html").render(
             request=request, **S.build_context())
-    assert "策略树（15" in html
+    # 2026-12-16：15 → 16（新增「熊市1h反弹ema200做空」决策点 S-BEAR1H）
+    assert "策略树（16" in html
     assert "塔位 ↔ 策略树 对照" in html
     #: 每个叶子都得能在 DOM 里被点到。
     for leaf in S.LEAVES:

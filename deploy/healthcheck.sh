@@ -72,10 +72,34 @@ try:
         out.append("无 3s K 线")
 except Exception as e:
     out.append("读行情库失败:" + str(e)[:60])
+# ★ 2026-12-17：kbar 演化（kbar.db.kbar_evolution）新鲜度。
+#   事故：12-16 13:46 增量部署把 tools/kbar_tick.sh 权限覆盖成 0666，
+#   systemd 每 5 分钟 203/EXEC，kbar 停摆 31.9h；而 kbar 自带的
+#   freshness 哨兵（tools/kbar_freshness.py）写在 kbar_tick.sh 里面
+#   （in-band）—— 脚本起不来，哨兵也不跑。这里在**带外**补一道。
+try:
+    c = sqlite3.connect("data/kbar.db", timeout=5)
+    for _iv, _nm in ((900000, "15m"), (300000, "5m")):
+        mx = (c.execute(
+            "SELECT COALESCE(MAX(ts),0) FROM kbar_evolution"
+            " WHERE interval_ms=? AND symbol='BTCUSDT'", (_iv,)).fetchone()[0] or 0)
+        if mx and now - mx > 20 * 60 * 1000:
+            out.append("kbar %s 停滞 %ds" % (_nm, (now - mx) // 1000))
+        elif not mx:
+            out.append("无 kbar %s 演化" % _nm)
+except Exception as e:
+    out.append("读 kbar 库失败:" + str(e)[:60])
 print(";".join(out))
 PY
 )
 if [ -n "$DATA_CHK" ]; then PROBLEMS="${PROBLEMS}${DATA_CHK};"; fi
+# kbar 定时任务：timer 没在跑 / oneshot 服务上一次失败 → 告警（带外，不依赖 kbar_tick.sh 本身）
+if ! systemctl is-active --quiet ai-trader-kbar.timer; then
+  PROBLEMS="${PROBLEMS}kbar 定时器未运行;"
+fi
+if systemctl is-failed --quiet ai-trader-kbar.service; then
+  PROBLEMS="${PROBLEMS}kbar 定时任务失败(203/EXEC?);"
+fi
 # ---- 持续停滞必须【自愈】，不能只报警 ----
 #
 # 为什么加这一段：上面的检查只把"行情停滞/决策停滞"写进 PROBLEMS，然后记一条日志。

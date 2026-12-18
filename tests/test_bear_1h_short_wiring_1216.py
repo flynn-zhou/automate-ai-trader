@@ -74,7 +74,35 @@ def _ctx_from_1h(t1h):
         P._Bar(ts + 3 * Q15, o, h, o, c),
     ]
     b1h = [P._Bar(*x) for x in t1h[:-1]]
-    return types.SimpleNamespace(bars15=b15, bars_1h=b1h)
+    # ★ 2026-12-17：必须用**真实** PlanContext（此前用 SimpleNamespace 伪造
+    #   bars_1h 属性，把「PlanContext 没有 bars_1h」这个 bug 整个盖住了 ——
+    #   生产里 getattr(ctx, "bars_1h", ()) 恒为 ()，新策略每轮 :no_bars）。
+    return P.PlanContext(bars15=b15, book=T.LineBook(), bars_1h=b1h)
+
+
+def test_plan_context_exposes_bars_1h_property():
+    """2026-12-17 修复：PlanContext 必须有公开的 `bars_1h`（= `_h1`）。
+
+    事故：plan_source 读 `getattr(ctx, "bars_1h", ())`，而 PlanContext 只有 `_h1`
+    → 恒为 () → 新策略上线后每轮 `:no_bars`、0 次真实扫描。
+    """
+    t1h = _touch_tuples()
+    ctx = _ctx_from_1h(t1h)
+    assert isinstance(ctx, P.PlanContext)
+    assert len(ctx.bars_1h) == len(t1h) - 1
+    assert [int(b.ts) for b in ctx.bars_1h] == [int(x[0]) for x in t1h[:-1]]
+    assert ctx.bars_1h is ctx._h1, "bars_1h 必须就是 _h1 这份存储（不是拷贝）"
+
+
+def test_plan_source_no_bars_when_1h_empty(monkeypatch):
+    """1h 序列为空 → `:no_bars`（防回归：这个计数是「没数据」的唯一痕迹）。"""
+    t1h = _touch_tuples()
+    ctx = _ctx_from_1h(t1h)
+    ctx.set_bars_1h([])
+    monkeypatch.setattr(B, "gate_open", lambda *a, **k: (True, -0.40))
+    plans, stats = PS.PlanSource._bear_1h_short_plans(types.SimpleNamespace(), ctx)
+    assert plans == []
+    assert stats.get("%s:no_bars" % B.KIND) == 1
 
 
 # ---------------------------------------------------------------- 1. 登记
@@ -222,6 +250,30 @@ def test_thesis_no_vol_no_exit_then_stop():
     rs = "".join(res.reasons())
     assert "30m 放量" not in rs, rs
     assert "105.00" in rs, rs
+
+
+def test_vol_exit_skips_bucket_containing_fill():
+    """★ 2026-12-16 回归（增强 Bug 审查）：成交根在 30m 桶的第一根（:00/:30）时，
+    成交根所在的桶**不参与**放量判定（桶量含成交根的量 → 会提前误触发放量出场）。
+    口径：桶起点 ts0 > fill_15m_ts（与 docstring + 研究 bi0+1 一致）。"""
+    bars = _flat15(130, v=10.0)
+    # claim 在第 99 根（奇数），第 100 根（偶数 = 30m 桶第一根）上影摸到挂单价 → 成交
+    bars[100] = P._Bar(100 * Q15, 100.0, 100.5, 99.5, 100.0, 10.0)
+    # 成交桶 [100,101] 量 = 10 + 60 = 70（≥ 历史最大 20）—— 但含成交根，**不许触发**
+    bars[101] = P._Bar(101 * Q15, 100.0, 100.2, 99.8, 100.0, 60.0)
+    # 下一个桶 [102,103] 量 = 50 + 50 = 100 ≥ 历史最大 70 → 在第 103 根收盘平
+    bars[102] = P._Bar(102 * Q15, 100.0, 100.2, 99.8, 100.0, 50.0)
+    bars[103] = P._Bar(103 * Q15, 100.0, 100.2, 99.8, 100.0, 50.0)
+    bars[103] = P._Bar(103 * Q15, 100.0, 100.2, 99.8, 99.3, 50.0)
+    th = _bear_thesis()
+    res = T.run(th, bars, T.LineBook(), claim=_claim_at(99))
+    assert res.states() == ["EXPECTED", "ARMED", "FILLED", "CLOSED_THESIS"], res.states()
+    rs = "".join(res.reasons())
+    assert "30m 放量" in rs, rs
+    assert "99.30" in rs, ("成交桶被误判成放量桶（应排除）：%s" % rs)
+    # 直接对纯函数钉一次：成交在桶第一根 → 该桶第二根 i=101 不触发
+    assert T._bear_vol_exit(bars, 101, 100 * Q15) is None
+    assert T._bear_vol_exit(bars, 103, 100 * Q15) is not None
 
 
 def test_thesis_volume_threshold_not_met():

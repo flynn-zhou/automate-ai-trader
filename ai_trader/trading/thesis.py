@@ -320,6 +320,42 @@ def triggers_when_price_falls(direction: str, order_type: str) -> bool:
     return direction == UP
 
 
+def entry_stale_reason(entry: float, direction: str, order_type: str,
+                       ref: float) -> str:
+    """挂单价相对参考价已经「跑偏」时返回原因；没跑偏返回空串。
+
+    ★ 唯一实现（2026-12-17 S4，用户裁决「计划出生即预检侧向」）：
+      执行端现价闸（engine._stale_entry_reason）与计划出生预检
+      （engine._birth_precheck）共用这一份判据 —— 方向/类型判类的那条
+      `triggers_when_price_falls()` 也在这里统一委托。
+
+      · LIMIT 买 / STOP 卖 = 「价格往下走到挂单价才成交」
+          → 挂单价已在现价**上方** = 提交即按市价成交（交易所超价格带 -4016 拒）
+      · LIMIT 卖 / STOP 买 = 「往上走到才成交」
+          → 挂单价已在现价**下方** = 同上
+
+      两种都说明这张计划的入场位已经失效（它的止损/止盈是按挂单价推出来的）。
+      ref <= 0（取不到现价）不判失效 —— 未知 ≠ 不行。
+    """
+    try:
+        entry = float(entry or 0.0)
+        ref = float(ref or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    if not (entry > 0 and ref > 0):
+        return ""
+    falls = triggers_when_price_falls(direction, order_type)
+    if falls and entry > ref:
+        return ("入场 %.2f 高于现价 %.2f，而 %s %s 是「往下成交」→ "
+                "提交会立即按市价成交（超价格带会被 -4016 拒）"
+                % (entry, ref, direction, order_type))
+    if (not falls) and entry < ref:
+        return ("入场 %.2f 低于现价 %.2f，而 %s %s 是「往上成交」→ "
+                "提交会立即按市价成交（超价格带会被 -4016 拒）"
+                % (entry, ref, direction, order_type))
+    return ""
+
+
 # ════════════════════════════════════════════════════════════════════
 # 成交判定：**唯一实现**（2026-12-15）
 #
@@ -417,7 +453,17 @@ def _touch_price(side: str, order_price: float, bar_o: float,
     """
     lo = min(float(order_price), float(bar_o))
     hi = max(float(order_price), float(bar_o))
-    return lo if ((side == "buy") == bool(falls)) else hi
+    # ★★ 2026-12-17 修复（增强 Bug 模式）：原来条件是
+    #   `lo if ((side == "buy") == bool(falls)) else hi` —— `falls` 已经由
+    #   (方向, 订单类型) 唯一决定，再带一个 side 项把 **sell 两格弄反了**：
+    #     · DOWN+LIMIT（反弹卖）：应为 max(order, open)（跳空高开按开盘价，
+    #       更优）；旧式给 min → 开盘在挂单价下方时按 open 记（偏乐观/偏悲观都错）
+    #     · DOWN+STOP（跌破追空）：应为 min(order, open)（跳空低开按开盘价，
+    #       更差）；旧式给 max → 开盘在挂单价上方时按 open 记（对做空乐观）
+    #   buy 两格旧式恰好正确，所以只错做空。只影响 `fill_allowed()` 的返回值
+    #   （目前仅当 bool 用）与 `_entry_ref_price()`（成交当根惊喜K/棘轮基准）；
+    #   生产记账成交价 = 挂单价（fill_at_limit_price）不受影响。
+    return lo if bool(falls) else hi
 
 
 def fill_allowed(side: str, order_type: str, order_price: float,
@@ -3122,8 +3168,9 @@ def _bear_vol_exit(bars: Sequence[Any], i: int,
     口径（唯一来源 reports/bear_1h_short_params_2026-12-16.md §2）：
       · 只在 **30m 桶收盘**时判：第 i 根 15m 必须是桶的第二根
         （ts % 30m == 15m），且与第 i-1 根连续（ts 差 15m）；
-      · 桶量 = 两根 15m 的 v 之和；必须 **晚于成交那根 15m**
-        （ts > fill_15m_ts）—— 成交那根所在的 30m 桶不参与；
+      · 桶量 = 两根 15m 的 v 之和；桶起点必须 **晚于成交那根 15m**
+        （ts0 > fill_15m_ts）—— 成交那根所在的 30m 桶不参与
+        （2026-12-16 修复：原来比的是桶的第二根 ts，成交在 :00/:30 时会误用成交桶）；
       · 门槛 = 前至多 **48** 个 30m 桶量的**最大值**（rank 1）；历史桶遇到缺口 /
         缺 v 就停止向前收集（不拿残缺历史当门槛）；一个历史桶都没有 → 不触发；
       · 桶量 ≥ 门槛 → 触发（等于也算，与研究的比较符一致）。
@@ -3137,11 +3184,15 @@ def _bear_vol_exit(bars: Sequence[Any], i: int,
     ts = int(getattr(bar, "ts", 0) or 0)
     if ts <= 0 or ts % _BEAR_30M_MS != _BEAR_15M_MS:
         return None
-    if ts <= int(fill_15m_ts or 0):
-        return None
     b0 = bars[i - 1]
     ts0 = int(getattr(b0, "ts", 0) or 0)
     if ts0 != ts - _BEAR_15M_MS:
+        return None
+    # ★★ 2026-12-16 修复（增强 Bug 模式审查）：必须用**桶起点** ts0 与成交根比。
+    #   原来比的是桶的第二根 ts：成交根若是 :00/:30（桶第一根），成交桶
+    #   （含成交根的量）会被当成有效桶判放量 → 比研究早/易触发。
+    #   口径（docstring + 研究从 bi0+1 开始）：成交根所在的 30m 桶不参与。
+    if ts0 <= int(fill_15m_ts or 0):
         return None
     v = (float(getattr(b0, "v", 0.0) or 0.0)
          + float(getattr(bar, "v", 0.0) or 0.0))

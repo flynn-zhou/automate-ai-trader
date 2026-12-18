@@ -707,7 +707,10 @@ def detect(ctx: P.PlanContext,
     else:
         dirs = (direction,)
     for d in dirs:
-        for i in range(len(bars)):
+        # ★ 2026-12-17：从 i=1 起（i=0 没有前一根，detect_engulf 必然返回
+        #   `no_bar`；从 0 起扫会让 scan_stats 每轮恒出现一条误导性的
+        #   `15m反包K:no_bar: 1`，看起来像「没有 K 线」，其实只是首根跳过）。
+        for i in range(1, len(bars)):
             sub, why = detect_engulf(i, ctx, params, d)
             key = "%s:%s" % (KIND_ENGULF, why or "ok")
             if d == T.DOWN:

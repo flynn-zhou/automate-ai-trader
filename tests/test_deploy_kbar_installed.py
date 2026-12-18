@@ -116,3 +116,49 @@ def test_kbar_freshness_watchdog_is_in_the_tick():
     with open(tick, encoding="utf-8") as f:
         body = f.read()
     assert "kbar_freshness.py" in body, "kbar_tick.sh 没有过 freshness 哨兵"
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 2026-12-17 事故：12-16 13:46 增量部署覆盖 tools/kbar_tick.sh 后变成 0666，
+# systemd ExecStart 每 5 分钟 203/EXEC，kbar_evolution 停摆 31.9h、
+# 策略无新计划；in-band 哨兵（在 kbar_tick.sh 里）跟着不跑。
+# 这组测试钉住「可执行位丢了也能跑」+「带外告警」。
+# ══════════════════════════════════════════════════════════════════════
+
+def test_kbar_unit_runs_via_bash_not_direct_exec():
+    """ExecStart 必须经 /bin/bash 解释执行 —— 不再依赖脚本可执行位。"""
+    unit = os.path.join(DEPLOY, "ai-trader-kbar.service")
+    with open(unit, encoding="utf-8") as f:
+        body = f.read()
+    assert "ExecStart=/bin/bash /home/cryptobot/ai-trader/tools/kbar_tick.sh" in body, (
+        "ai-trader-kbar.service 仍是直接 exec 脚本：文件权限被覆盖成 0666 就 203/EXEC")
+
+
+def test_healthcheck_has_out_of_band_kbar_alert():
+    """healthcheck.sh（cron 带外）必须查 kbar 新鲜度 + kbar 服务失败。"""
+    hc = os.path.join(DEPLOY, "healthcheck.sh")
+    with open(hc, encoding="utf-8") as f:
+        body = f.read()
+    assert "kbar_evolution" in body, "healthcheck.sh 不查 kbar 演化新鲜度"
+    assert "ai-trader-kbar.service" in body and "is-failed" in body, (
+        "healthcheck.sh 不查 kbar 定时任务是否 failed")
+    assert "ai-trader-kbar.timer" in body, "healthcheck.sh 不查 kbar 定时器是否在跑"
+
+
+def test_verify_alive_checks_kbar():
+    """verify_alive.py 的「服务」与「kbar 新鲜度」都要覆盖 kbar。"""
+    va = os.path.join(ROOT, "tools", "verify_alive.py")
+    with open(va, encoding="utf-8") as f:
+        body = f.read()
+    assert "ai-trader-kbar.timer" in body, "verify_alive 服务清单缺 kbar 定时器"
+    assert "ai-trader-kbar.service" in body, "verify_alive 缺 kbar 服务 failed 检查"
+    assert "kbar_evolution" in body, "verify_alive 缺 kbar 演化新鲜度检查"
+
+
+def test_deploy_doc_has_exec_bit_step():
+    """部署文档必须写明 tar 解包后补 chmod +x（可执行位丢失的根因）。"""
+    doc = os.path.join(ROOT, "docs", "DEPLOY.md")
+    with open(doc, encoding="utf-8") as f:
+        body = f.read()
+    assert "chmod +x tools/*.sh deploy/*.sh" in body, "DEPLOY.md 缺 tar 解包后 chmod +x 步骤"
+    assert "kbar_tick.sh" in body, "DEPLOY.md 缺 kbar_tick.sh 可执行位事故说明"

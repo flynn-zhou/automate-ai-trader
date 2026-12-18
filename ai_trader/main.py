@@ -186,7 +186,12 @@ def pending_source_for(cfg, book_provider, sample_state=None):
 
     fbk_enabled = _FBK.enabled_from(os.environ)
     fbk_allowed = _FBK.allowed_from(os.environ)
-    if fbk_enabled:
+    if _FBK.OFFLINE:
+        # ★ 2026-12-17 用户裁决 S1：STOP 追突破族暂停、下线重新研究。
+        #   日志必须写明「已下线」而不是「未启用」—— 前者是裁决，后者是没开开关。
+        logger.warning("计划源：区间反包延续**已下线**（%s）",
+                       _FBK.OFFLINE_REASON)
+    elif fbk_enabled:
         logger.warning("计划源：区间反包延续**已启用**（品种=%s，1R=%.2f%%，RR=%.1f）",
                        ",".join(fbk_allowed) or "-",
                        _FBK.RISK_FRAC * 100.0, _FBK.RR)
@@ -195,7 +200,10 @@ def pending_source_for(cfg, book_provider, sample_state=None):
 
     def _produce(params, cur15=0):
         plans, stats = src.plans(params)
-        if fbk_enabled:
+        if _FBK.OFFLINE:
+            # 下线也要在扫描统计里留一格，塔上显示「已下线」而不是「空转」。
+            stats["反包tag:已下线"] = 1
+        elif fbk_enabled:
             try:
                 fs = _FBK.FbkSource(kbar_db=kbar_db, range_db=range_db,
                                     symbol=symbol)

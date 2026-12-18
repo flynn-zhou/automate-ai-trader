@@ -81,6 +81,7 @@
     },
     {
       "id": "fbk",
+      "status": "已下线（2026-12-17 用户裁决 S1：STOP 追突破族暂停、下线重新研究；OFFLINE=True 总闸，AI_FBK_CONTINUE 也不生效）",
       "alias": "S-FBK",
       "short": "区间反包延续",
       "name": "区间突破失败·反包延续（区间标签驱动，隔夜持仓）",
@@ -88,7 +89,7 @@
       "order_type": "STOP（挂在现价外一个 tick，触发即成交 = 等价 taker 市价）",
       "clock": "15m（查 cur15−1h 向下取整到整点那一行的区间标签）",
       "family": "trend（延续型：失效判据走 ema 打脸）",
-      "src": "ai_trader/trading/fbk_continue.py:165 plans",
+      "src": "ai_trader/trading/fbk_continue.py:181 plans",
       "one_line": "区间引擎（<code>range_evolution</code>）给某个整点打了「反包」标签 —— 说明那小时冲高/砸低失败，赌它沿着反方向延续。",
       "sections": [
         [
@@ -97,7 +98,7 @@
         ],
         [
           "触发判据",
-          "<ol><li><b>总开关</b> <code>is_enabled()</code>（<code>ai_trader/trading/fbk_continue.py:88</code>）：显式覆盖 or 环境变量 <code>AI_FBK_CONTINUE=1</code>。<b>默认关</b>。</li><li><b>品种白名单</b>：只允许 <code>BTCUSDT</code>（<code>:191</code>）。研究里只有 BTC/ETH/SOL 过四条腿检验；BNB 毛 R 0.218 ≈ 成本 0.200，明确排除。</li><li><b>标签闸</b>：查 <code>cur15 − 1h</code> 向下取整到整点那一行，tag 必须等于「反包」，方向必须明确（<code>:214-226</code>）。</li><li><b>时钟闸</b>：必须有这根 15m 的收盘价，取不到就<b>不出计划</b>，绝不拿别的价格顶数（<code>:228</code>）。</li></ol>"
+          "<ol><li><b>总开关</b> <code>is_enabled()</code>（<code>ai_trader/trading/fbk_continue.py:102</code>）：显式覆盖 or 环境变量 <code>AI_FBK_CONTINUE=1</code>。<b>默认关</b>。</li><li><b>品种白名单</b>：只允许 <code>BTCUSDT</code>（<code>:212</code>）。研究里只有 BTC/ETH/SOL 过四条腿检验；BNB 毛 R 0.218 ≈ 成本 0.200，明确排除。</li><li><b>标签闸</b>：查 <code>cur15 − 1h</code> 向下取整到整点那一行，tag 必须等于「反包」，方向必须明确（<code>:237-247</code>）。</li><li><b>时钟闸</b>：必须有这根 15m 的收盘价，取不到就<b>不出计划</b>，绝不拿别的价格顶数（<code>:205-207</code>）。</li></ol>"
         ],
         [
           "价位结构",
@@ -196,7 +197,7 @@
       "sections": [
         [
           "背景：这是回退分支，不是「默认策略」",
-          "<p><code>_step</code> 的分派顺序是：<code>_is_chan()</code>（trend/donchian）→ <code>_is_pending()</code> → <b>剩下的都落进剥头皮</b>。</p><p class=\"note\">★ 2026-11-17 之前 <code>strategy</code> 白名单里已有 <code>pending</code> 但 <code>_step</code> 里没有对应分支，于是配了 pending 的环境<b>直接落进这一段</b>：3s 动量 + 可达性门，那是一个已被回测证伪的负期望策略。不报错、不告警，日志里能看到策略是 pending，实际跑的是 scalp（<code>ai_trader/trading/engine.py:5213-5225</code>）。</p>"
+          "<p><code>_step</code> 的分派顺序是：<code>_is_chan()</code>（trend/donchian）→ <code>_is_pending()</code> → <b>剩下的都落进剥头皮</b>。</p><p class=\"note\">★ 2026-11-17 之前 <code>strategy</code> 白名单里已有 <code>pending</code> 但 <code>_step</code> 里没有对应分支，于是配了 pending 的环境<b>直接落进这一段</b>：3s 动量 + 可达性门，那是一个已被回测证伪的负期望策略。不报错、不告警，日志里能看到策略是 pending，实际跑的是 scalp（<code>ai_trader/trading/engine.py:5663-5675</code>）。</p>"
         ],
         [
           "两条信号的真实判据",
@@ -400,6 +401,15 @@
       "detail": "chan_pb",
       "dir": "只做多",
       "note": "15m 通道回踩·入场确认跑在 5m 网格·只做多·不设固定止盈（塔位由 account_flow.js 的 CHANNELS 认）"
+    },
+    {
+      "alias": "S-BEAR1H",
+      "name": "熊市1h反弹ema200做空",
+      "tower": "bear_1h_short",
+      "parent": "S-BEAR1H",
+      "detail": "bear_1h_short",
+      "dir": "只做空",
+      "note": "1h 反弹到 EMA200 跌破做空·4h 已确认枢轴高回撤≥30% 门控·30m 放量（前 48 根最大量）出场·不设固定止盈（塔位由 account_flow.js 的 CHANNELS 认）"
     }
   ],
   "backgrounds": [

@@ -525,8 +525,12 @@ def test_T9_ast_the_stop_price_can_only_come_from_the_bar_extremes():
     lineno, srcs = priced[0]
     # 2026-12-16：上面插入了「熊市1h反弹ema200做空」的持仓期分支（18 行），
     #   定价行 2442 → 2460；语义断言（只住 h/l、不含 c）一字没改。
-    assert lineno == 2460, (
-        "定价那行挪到了 %d（原 2460）—— 这份测试的行号锚点要跟着更新" % lineno)
+    # 2026-12-17：`_touch_price()` 补做空侧修复注释（+10 行），2460 → 2470；
+    #   语义断言一字没改。
+    # 2026-12-17 S4：thesis.py 新增 `entry_stale_reason()`（+36 行），2470 → 2506；
+    #   语义断言仍一字没改。
+    assert lineno == 2506, (
+        "定价那行挪到了 %d（原 2506）—— 这份测试的行号锚点要跟着更新" % lineno)
     assert "c" not in srcs, (
         "thesis.py:%d 的 _chan_stop 读了 bar.c（收盘）—— 用户要的是"
         "「挂最低点价格」，读收盘就变成「按收盘平」：%s" % (lineno, srcs))

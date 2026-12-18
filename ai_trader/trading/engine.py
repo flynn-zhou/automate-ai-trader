@@ -356,7 +356,34 @@ _ROUND_CN = {
     "lag_2_5": "偏移:2~5根",
     "lag_gt5": "偏移:>5根",
     "lag_late_ok": "偏移:迟到但收下",
+    #: ★★ 2026-12-17 S4（用户裁决「计划出生即预检侧向 + 同向多单限制 +
+    #:   保证金预检」）：出生预检不过、不落库的四类出口。
+    "stale_side": "价格带外",
+    "same_dir": "同向受限",
+    "sizing_fail": "定仓不可行",
+    "margin_short": "保证金不足",
 }
+
+
+def _bar_close(bars) -> float:
+    """取一组 K 线最后一根的收盘价（取不到返回 0.0）。出生预检用来取参考价。"""
+    if not bars:
+        return 0.0
+    try:
+        b = bars[-1]
+    except Exception:                          # noqa: BLE001
+        return 0.0
+    val = None
+    if isinstance(b, dict):
+        val = b.get("c", b.get("close"))
+    else:
+        val = getattr(b, "c", None)
+        if val is None:
+            val = getattr(b, "close", None)
+    try:
+        return float(val or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _detect_bars() -> int:
@@ -582,6 +609,43 @@ def _capital_or_zero(engine: Any) -> float:
     except Exception:
         return 0.0
 
+
+def _effective_capital(engine: Any, params: Any = None) -> float:
+    """风险预算本金（2026-12-17 用户裁决 S5）：`capital = min(配置本金, 实时权益)`。
+
+    用户原话：「S5：风险预算跟随实时权益（capital = min(配置本金, 实时权益)）」。
+
+    · 配置本金：`sizing.capital`（params 传入优先，否则 _capital_or_zero 读配置）
+    · 实时权益：`engine._last_equity`（引擎每轮 `ex.equity()` 刷新）
+    · 只缩不放大：权益 ≥ 配置本金时仍按配置本金 —— 配置本金是风险上限，
+      权益涨了自动放大本金等于偷偷加杠杆（用户只要求「跟随权益缩」）。
+    · 未知 ≠ 不行：权益从未取到（0.0）或本轮标记 stale（`_equity_stale`）→
+      退回配置本金（过期权益不能当缩仓依据，也不能当加仓依据）。
+    · 任何读取失败都退回配置本金，绝不让定仓路径抛异常（`_pending_size` 的
+      except 会把异常变成「仓位参数不可用」= 拒单）。
+    """
+    try:
+        cfg_cap = _capital_or_zero(engine)
+    except Exception:                          # noqa: BLE001
+        cfg_cap = 0.0
+    if params is not None:
+        try:
+            v = float((params or {}).get("sizing.capital", 0) or 0)
+            if v > 0:
+                cfg_cap = v
+        except (TypeError, ValueError, AttributeError):
+            pass
+    if not (cfg_cap > 0):
+        return cfg_cap
+    try:
+        eq = float(getattr(engine, "_last_equity", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        eq = 0.0
+    if not (eq > 0) or bool(getattr(engine, "_equity_stale", False)):
+        return cfg_cap
+    return min(cfg_cap, eq)
+
+
 #: 人工仓在交易所侧那张保护性止损单的 clientOrderId 前缀。
 #:
 #: ★ A1（2026-11-25 交易域审查）：这张单是**进程外的第二道保护**。
@@ -713,10 +777,12 @@ def _system_target_cid(entry_ts) -> str:
 #:   危害不是"日志难看"：只要用户手工单占着保证金，它每一轮都会
 #:   **先撤用户的单腾保证金、再撞墙**（20:00:20 与 20:15:05 两次）。
 #:
-#:   12 次 ≈ 3 小时（15m 节奏）。正常计划第一次就挂上了；
-#:   会被重挂的是「撤旧单按新价重挂」那种，次数很少。
-#:   所以这个上限只可能咬到真僵尸，不会误伤正常计划。
-MAX_PLACE_ATTEMPTS = 12
+#:   ★★ 2026-12-17 用户裁决 S4：「重试上限 12→2~3，超限即 INVALIDATED」。
+#:   12 次 ≈ 3 小时空转（3 天里 1 条计划空转 3 小时）。出生侧预检
+#:   （_birth_precheck）已经把侧向/同向/定仓不可行/保证金不足的计划
+#:   拦在落库之前；能走到重试的只剩「本来能挂、放置端偶发失败或撤旧单
+#:   重挂」→ 3 次（≈ 45 分钟）够正常重挂，也能让真僵尸在一根小时线内收口。
+MAX_PLACE_ATTEMPTS = 3
 
 #: 「持续失效」判定阈值：失效判据成立、且**已经失败挂单**这么多次 →
 #: 落 INVALIDATED。
@@ -725,11 +791,12 @@ MAX_PLACE_ATTEMPTS = 12
 #: 排在它前面 —— 生产上那条最该收口的行（10 小时旧信号、失败 28 次）每 15
 #: 分钟在失效这里被软拒绝一次，永远停在 EXPECTED，压根走不到僵尸判据。
 #:
-#: 为什么是 3 而不是 1：失效比的是**当下标记价**，一根插针或一次旧价就能让它
-#: 成立一次，而计划下一根可能就好了。3 次是「持续性」的最低证据
-#: （每次失败才 +1，且失败会把状态退回 EXPECTED 重来）。生产那条 28 次、
-#: 横跨 11 小时 —— 真僵尸一定会攒够。
-STALE_KILL_AFTER_FAILURES = 3
+#: 为什么是 2 而不是 1（2026-12-17 S4）：失效比的是**当下标记价**，一根插针
+#: 或一次旧价就能让它成立一次；2 次是「持续性」的最低证据（每次失败才 +1，
+#: 失败会把状态退回 EXPECTED 重来）。出生侧预检已把「出生即侧向」挡在落库前，
+#: 这里只收「落库后行情跨过挂单价」的残余。且必须**严格小于** MAX_PLACE_ATTEMPTS
+#: （3），否则失效收口永远走在僵尸收口之后，行会先被僵尸判据拿走。
+STALE_KILL_AFTER_FAILURES = 2
 
 
 def pending_client_id(thesis_id) -> str:
@@ -7039,7 +7106,10 @@ class DecisionEngine:
         _round = {"checked": 0, "clock_mismatch": 0, "cand": 0,
                   "invalid": 0, "dup": 0, "added": 0,
                   "lag_noclock": 0, "lag_future": 0,
-                  "lag_2_5": 0, "lag_gt5": 0, "lag_late_ok": 0}
+                  "lag_2_5": 0, "lag_gt5": 0, "lag_late_ok": 0,
+                  # ★ 2026-12-17 S4：出生预检四个出口（同样不许静默过滤）
+                  "stale_side": 0, "same_dir": 0,
+                  "sizing_fail": 0, "margin_short": 0}
         #: 按**变体名**（区分基准版/镜像版）分组 —— 不能按 `pl.kind` 分：
         #: `kind` 不带方向，上涨/下跌两条通道同名，按它分组会把镜像方向
         #: 整批并进基准方向（ZERO-5 踩过：n=448 只覆盖做多方向）。
@@ -7090,7 +7160,9 @@ class DecisionEngine:
             _label = _P.variant_label(pl)
             _round["cand"] += 1
             _lab = _by_label.setdefault(
-                _label, {"cand": 0, "invalid": 0, "dup": 0, "added": 0})
+                _label, {"cand": 0, "invalid": 0, "dup": 0, "added": 0,
+                         "stale_side": 0, "same_dir": 0,
+                         "sizing_fail": 0, "margin_short": 0})
             _lab["cand"] += 1
             try:
                 pl.validate()
@@ -7098,6 +7170,32 @@ class DecisionEngine:
                 _round["invalid"] += 1
                 _lab["invalid"] += 1
                 logger.warning("[挂单] 计划自洽性不过，丢弃 %s：%s", _label, e)
+                continue
+            # ★★ 2026-12-17 S4（用户裁决：「计划出生即预检侧向 + 同向多单限制
+            #   + 保证金预检」）：落库前就用执行端同一份判据预检。
+            #   以前出生不做任何预检：3 天 10 条计划里 4 条侧向跑偏、1 条
+            #   保证金不足空转 3 小时 —— 执行链记录的是「闸门拒绝」，而不是
+            #   「这个信号本身已经不可执行」。预检不过**不落库**，但每一条都
+            #   必须留计数 + risk 事件 + 日志（静默过滤是最贵的一类 bug）。
+            try:
+                _pcode, _pwhy = DecisionEngine._birth_precheck(self, pl, b15, b5)
+            except Exception as e:          # noqa: BLE001
+                logger.warning("[挂单] 计划出生预检异常（放行 %s）：%s", _label, e)
+                _pcode, _pwhy = "", ""
+            if _pcode:
+                if _pcode in _round:
+                    _round[_pcode] += 1
+                if _pcode in _lab:
+                    _lab[_pcode] += 1
+                logger.warning("[挂单] 出生即不可执行（%s），不落库 %s：%s",
+                               _ROUND_CN.get(_pcode, _pcode), _label, _pwhy)
+                try:
+                    _db = getattr(self, "db", None)
+                    if _db is not None:
+                        _db.log_risk("pending_birth_" + _pcode,
+                                     "%s: %s" % (_label, str(_pwhy)[:240]))
+                except Exception:           # noqa: BLE001
+                    pass
                 continue
             tid = self._pending_plan_key(pl)
             # ★★ P1（2026-11-25 交易域审查）：**必须**走 `to_thesis()`。
@@ -7155,6 +7253,12 @@ class DecisionEngine:
                         stats["本轮:%s:自洽不过" % _lbl] = _c["invalid"]
                     if _c["dup"]:
                         stats["本轮:%s:重复" % _lbl] = _c["dup"]
+                    for _bk, _bcn in (("stale_side", "价格带外"),
+                                      ("same_dir", "同向受限"),
+                                      ("sizing_fail", "定仓不可行"),
+                                      ("margin_short", "保证金不足")):
+                        if _c.get(_bk):
+                            stats["本轮:%s:%s" % (_lbl, _bcn)] = _c[_bk]
         except Exception as e:  # noqa: BLE001  观测绝不许影响交易
             logger.warning("[挂单] 本轮统计汇总失败（不影响交易）：%s", e)
         # ★ 必须写清「检视 N 里有多少是历史计划、多少是本轮候选」。
@@ -7166,11 +7270,17 @@ class DecisionEngine:
                     % (_round["lag_noclock"], _round["lag_future"],
                        _round["lag_2_5"], _round["lag_gt5"],
                        _round["lag_late_ok"]))
+        _btext = ""
+        if any(_round.get(_k, 0) for _k in ("stale_side", "same_dir",
+                                            "sizing_fail", "margin_short")):
+            _btext = ("｜出生不可执行 侧向 %d｜同向 %d｜定仓 %d｜保证金 %d"
+                      % (_round["stale_side"], _round["same_dir"],
+                         _round["sizing_fail"], _round["margin_short"]))
         _rtext = ("检视 %d（历史计划 %d｜候选 %d）｜"
-                  "自洽不过 %d｜重复 %d｜落库 %d｜%s"
+                  "自洽不过 %d｜重复 %d｜落库 %d%s｜%s"
                   % (_round["checked"], _round["clock_mismatch"],
                      _round["cand"], _round["invalid"], _round["dup"],
-                     _round["added"], _lagtext))
+                     _round["added"], _btext, _lagtext))
         if added:
             logger.warning("[挂单] 采集到 %d 条新计划（bar_ts=%s）。本轮：%s",
                            added, cur15, _rtext)
@@ -11174,6 +11284,14 @@ class DecisionEngine:
 
     # ---------------- 挂单策略：仓位与执行 ----------------
 
+    def _sizing_capital(self, params: Any = None) -> float:
+        """S5：这一笔定仓用的风险本金 = min(配置本金, 实时权益)。
+
+        唯一实现是模块函数 `_effective_capital`（`_pending_size` 直接调它，
+        桩上没有本方法也不会 AttributeError）。
+        """
+        return _effective_capital(self, params)
+
     def _pending_size(self, entry: float, stop: float,
                       order_type: str = "",
                       risk_scale: float = 1.0,
@@ -11299,7 +11417,17 @@ class DecisionEngine:
             #      正解是「风险小 3 倍，止损还是那个止损」—— 改 `risk_pct`。
             #
             #    系数 1.0 时 `risk_pct` 原样不变，行为与改前逐字一致。
-            capital = float(params["sizing.capital"])
+            # ★★ 2026-12-17 用户裁决 S5：「风险预算跟随实时权益
+            #   （capital = min(配置本金, 实时权益)）」。
+            #   配置本金是上限（不因权益上涨放大）；权益低于配置本金时按权益缩，
+            #   亏损自动降风险预算。权益未知/过期 → 退回配置本金（见 _effective_capital）。
+            _cap_cfg = float(params["sizing.capital"])
+            capital = _effective_capital(self, params)
+            if capital < _cap_cfg - 1e-9:
+                logger.info("[定仓] S5 风险本金跟随实时权益：配置 %.2fU → 采用 %.2fU"
+                            "（实时权益 %.2fU）",
+                            _cap_cfg, capital,
+                            float(getattr(self, "_last_equity", 0.0) or 0.0))
             _margin_cap_pct = float(
                 params.get("sizing.margin_cap_pct", DEFAULT_MARGIN_CAP_PCT))
             # ★★ 2026-12-04（用户裁决「去掉 22X 和 83X 之类的硬杠杆倍数」）：
@@ -11426,6 +11554,11 @@ class DecisionEngine:
             out["risk_usd"] = float(lp.risk_usd)
             out["leverage_reason"] = str(lp.reason or "")
             out["stop_pct"] = float(risk_frac * 100.0)
+            # ★ S5 留痕：这一笔用的是哪个本金（配置 / 实时权益取小）——
+            #   不写出来，界面/复盘只看到手数变小，看不出是权益缩了。
+            out["capital_used"] = float(capital)
+            out["capital_configured"] = float(_cap_cfg)
+            out["equity_live"] = float(getattr(self, "_last_equity", 0.0) or 0.0)
 
         # ★★ 兜底使实际风险超过设定 R 时，必须**留下痕迹**。
         #
@@ -11684,6 +11817,77 @@ class DecisionEngine:
     MAX_SAME_DIR_LIVE = 2
     SAME_DIR_MIN_GAP_PTS = 100.0
 
+    def _same_dir_reason(self, side: str, want_px: float,
+                         tid: str) -> Tuple[str, str]:
+        """同向多单判据的**唯一实现**（2026-12-09 用户裁决；2026-12-17 S4 抽出）。
+
+        返回 `(code, why)`。code=`""` 放行；`"capped"` = 同向活单已达上限；
+        `"too_close"` = 与同向活单限价相差不到阈值。
+
+        ★ 执行端闸门（`_gate_pending_same_dir`）与计划出生预检
+          （`_birth_precheck`）共用本函数 —— 不许各写一份「读 live() 比
+          side/entry」，那正是同向限制在测试里绿、生产里空转的原因（见下）。
+
+        ★★ 2026-12-17 S4 修复（生产行字段错位，随手抓到）：
+          生产 `pending_theses` 行的字段是 `direction`（up/down）+ `order_price`，
+          **没有** `side` / `entry` 列。旧实现直接读 `r["side"]` / `r["entry"]`，
+          生产里每行都取到空串 → rows=[] → 同向闸在实盘**从未生效**；
+          test_same_dir_limit_2026_12_09 的桩喂的正是 side/entry，所以一直是绿的。
+          现在两个字段都认：优先 side/entry（老桩），缺失时由
+          direction/order_price 派生（生产真实行）。两套测试都钉住。
+
+        异常向上抛，由调用方决定「放行并留痕」（本函数不吞）。
+        """
+        store = getattr(self, "pending", None) or getattr(self, "pending_store", None)
+        if store is None:
+            return "", ""
+        side = str(side or "").strip().upper()
+        if not side:
+            return "", ""
+        # 参数优先级：cfg 覆盖 > 类常量 > 内置缺省。
+        # 一律 getattr 兜底：单测桩是 SimpleNamespace，取不到类属性。
+        _cfg = getattr(self, "tcfg", None)
+        cap = (int(getattr(_cfg, "max_same_dir_live", 0) or 0)
+               or int(getattr(self, "MAX_SAME_DIR_LIVE", 0) or 0) or 2)
+        gap = float(getattr(_cfg, "same_dir_min_gap_pts", 0.0) or 0.0)
+        if gap <= 0:
+            gap = float(getattr(self, "SAME_DIR_MIN_GAP_PTS", 0.0) or 0.0) or 100.0
+        rows = []
+        for r in (store.live() or []):
+            _rs = str(r.get("side") or "").strip().upper()
+            if not _rs:
+                _dir = str(r.get("direction") or "").strip().lower()
+                if _dir == "up":
+                    _rs = "LONG"
+                elif _dir == "down":
+                    _rs = "SHORT"
+            if _rs != side or str(r.get("thesis_id", "")) == str(tid):
+                continue
+            rows.append(r)
+        live_n = len(rows)
+        if live_n >= cap:
+            why = ("同向（%s）已有 %d 张挂单存活（上限 %d），本单不挂：%s"
+                   % (side, live_n, cap,
+                      "、".join(str(r.get("thesis_id", ""))[:40]
+                               for r in rows[:4])))
+            return "capped", why
+        want_px = float(want_px or 0.0)
+        if want_px > 0:
+            for r in rows:
+                try:
+                    px = float(r.get("entry") or r.get("order_price") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if px <= 0:
+                    continue
+                if abs(px - want_px) < gap:
+                    why = ("与同向已挂单 %s 的限价 %.1f 相差仅 %.1f 点"
+                           "（阈值 %.0f）→ 保留先挂的那张，本单不挂"
+                           % (str(r.get("thesis_id", ""))[:40], px,
+                              abs(px - want_px), gap))
+                    return "too_close", why
+        return "", ""
+
     async def _gate_pending_same_dir(self, intent, ctx) -> Optional[GateResult]:
         """同向多单限制：不许把同一个观点下两次注（2026-12-09 用户裁决）。
 
@@ -11693,6 +11897,7 @@ class DecisionEngine:
           用户随时可能在交易所手工撤单/加单，拿内存当依据就是今天一整天
           那些"对不上"的来源。这里的判据只关心「系统自己还打算挂几张」，
           所以用计划表是对的；真实敞口由 `_gate_pending_margin` 与对账负责。
+        ★ 判据本体在 `_same_dir_reason`（与出生预检共用一份）。
         """
         try:
             store = getattr(self, "pending", None) or getattr(self, "pending_store", None)
@@ -11703,46 +11908,20 @@ class DecisionEngine:
                 return None
             want_px = float(getattr(intent, "entry", 0.0) or 0.0)
             tid = str(getattr(intent, "thesis_id", "") or "")
-            # 参数优先级：cfg 覆盖 > 类常量 > 内置缺省。
-            # 一律 getattr 兜底：单测桩是 SimpleNamespace，取不到类属性；
-            # 「取不到就当作没配」比 AttributeError 更合适。
-            cap = (int(getattr(self.tcfg, "max_same_dir_live", 0) or 0)
-                   or int(getattr(self, "MAX_SAME_DIR_LIVE", 0) or 0) or 2)
-            gap = float(getattr(self.tcfg, "same_dir_min_gap_pts", 0.0) or 0.0)
-            if gap <= 0:
-                gap = float(getattr(self, "SAME_DIR_MIN_GAP_PTS", 0.0) or 0.0) or 100.0
-            rows = [r for r in (store.live() or [])
-                    if str(r.get("side", "") or "").upper() == side
-                    and str(r.get("thesis_id", "")) != tid]
-            live_n = len(rows)
-            if live_n >= cap:
-                why = ("同向（%s）已有 %d 张挂单存活（上限 %d），本单不挂：%s"
-                       % (side, live_n, cap,
-                          "、".join(str(r.get("thesis_id", ""))[:40] for r in rows[:4])))
+            code, why = DecisionEngine._same_dir_reason(self, side, want_px, tid)
+            if code == "capped":
                 logger.warning("[挂单] %s %s", tid, why)
                 self.db.log_risk("pending_same_dir_capped", "%s: %s" % (tid, why))
                 self._push("【同向上限】本单不挂", "%s\n%s" % (tid, why),
                            key="pending_same_dir_capped", min_gap_s=3600)
                 return GateResult(gate=GATE_SIZING, ok=False, detail=why)
-            if want_px > 0:
-                for r in rows:
-                    try:
-                        px = float(r.get("entry") or 0.0)
-                    except (TypeError, ValueError):
-                        continue
-                    if px <= 0:
-                        continue
-                    if abs(px - want_px) < gap:
-                        why = ("与同向已挂单 %s 的限价 %.1f 相差仅 %.1f 点"
-                               "（阈值 %.0f）→ 保留先挂的那张，本单不挂"
-                               % (str(r.get("thesis_id", ""))[:40], px,
-                                  abs(px - want_px), gap))
-                        logger.warning("[挂单] %s %s", tid, why)
-                        self.db.log_risk("pending_same_dir_too_close",
-                                         "%s: %s" % (tid, why))
-                        self._push("【同向过近】本单不挂", "%s\n%s" % (tid, why),
-                                   key="pending_same_dir_too_close", min_gap_s=3600)
-                        return GateResult(gate=GATE_SIZING, ok=False, detail=why)
+            if code == "too_close":
+                logger.warning("[挂单] %s %s", tid, why)
+                self.db.log_risk("pending_same_dir_too_close",
+                                 "%s: %s" % (tid, why))
+                self._push("【同向过近】本单不挂", "%s\n%s" % (tid, why),
+                           key="pending_same_dir_too_close", min_gap_s=3600)
+                return GateResult(gate=GATE_SIZING, ok=False, detail=why)
         except Exception as e:                                  # noqa: BLE001
             # 判不出来就放行：这条闸是"少下注"，误拦会丢掉真实信号；
             # 但必须留痕，别让它安静失效 ——「安全闸静默失效」正是本项目
@@ -11907,6 +12086,108 @@ class DecisionEngine:
         return GateResult(gate=GATE_SIZING, ok=True,
                           detail="%.6f 张" % qty)
 
+    def _birth_precheck(self, pl, b15=None, b5=None) -> Tuple[str, str]:
+        """计划「出生」落库前的预检（2026-12-17 S4，用户裁决）。返回 (code, why)。
+
+        code="" 放行；四类出口（与 `_pending_harvest` 的统计桶同名）：
+          * `stale_side`   挂单价已在现价错误一侧 → 提交即市价成交（-4016）
+          * `same_dir`     同向活单已达上限 / 与同向活单限价过近
+          * `sizing_fail`  按当前定仓口径算不出正手数（>0 才可挂）
+          * `margin_short` 可用保证金不足**且**撤人工单凭证也不批（见下）
+
+        设计纪律：
+        · 判据全部复用执行端的**同一份实现**（`thesis.entry_stale_reason` /
+          `_same_dir_reason` / `_pending_size` / `judge_cancel_warrant`），
+          这里不写第二份比较式 —— 那正是「测试绿、生产错」的老路。
+        · ★ S3 保持原样：保证金只拦「连撤人工单凭证都批不出来」的单。
+          凭证能批（差钱但风险没超、可以撤外来单腾保证金）→ 放行，
+          留给放置端 `_gate_pending_margin` 去走那条 reclaim 流程；
+          出生端硬拦会悄悄废掉它（用户明示 S3 先保持原样）。
+        · 未知 ≠ 不行：取不到现价 / 账户镜像 stale / 桩上没有定仓能力 →
+          该道预检不适用（放行），硬约束仍由放置端闸门兜底。
+        · 本函数不吞异常给调用方；调用方（harvest）在 try/except 里放行并留日志。
+        """
+        from . import thesis as _T
+        from .cancel_warrant import judge as judge_cancel_warrant
+        entry = float(getattr(pl, "order_price", 0.0) or 0.0)
+        stop = float(getattr(pl, "stop_price", 0.0) or 0.0)
+        direction = str(getattr(pl, "direction", "") or "")
+        otype = str(getattr(pl, "order_type", "") or "LIMIT").upper()
+        kind = str(getattr(pl, "kind", "") or "")
+
+        # ── ① 侧向（价格带外）：现价优先取 feed.last_price，退回最后一根收盘 ──
+        ref = 0.0
+        try:
+            ref = float(getattr(getattr(self, "feed", None), "last_price", 0.0)
+                        or 0.0)
+        except (TypeError, ValueError):
+            ref = 0.0
+        if not (ref > 0):
+            ref = _bar_close(b15) or _bar_close(b5)
+        if ref > 0 and entry > 0:
+            why = _T.entry_stale_reason(entry, direction, otype, ref)
+            if why:
+                return "stale_side", why
+
+        # ── ② 同向多单限制（与放置端同一份判据） ──
+        if entry > 0 and direction in (_T.UP, _T.DOWN):
+            try:
+                side = "LONG" if direction == _T.UP else "SHORT"
+                code, why = DecisionEngine._same_dir_reason(self, side, entry, "")
+            except Exception as e:              # noqa: BLE001
+                logger.warning("[挂单] 出生预检：同向判据不可用（放行 %s）：%s",
+                               kind, e)
+                code, why = "", ""
+            if code:
+                return "same_dir", why
+
+        # ── ③ 定仓 + ④ 保证金（放置端同一套；能力缺失 = 预检不适用） ──
+        qty = 0.0
+        out: Dict[str, Any] = {}
+        size_fn = getattr(self, "_pending_size", None)
+        if callable(size_fn) and entry > 0 and stop > 0:
+            try:
+                sample_on = bool(_sample_mode_state(self).get("on"))
+                qty, why_s = size_fn(
+                    entry, stop, otype,
+                    risk_scale=_risk_scale_for(kind),
+                    min_qty=_min_qty_for(kind, _capital_or_zero(self)),
+                    position_mult=_P_sample_scale(kind, sample_on),
+                    out=out)
+            except Exception as e:              # noqa: BLE001
+                logger.warning("[挂单] 出生预检：定仓不可用（放行 %s）：%s",
+                               kind, e)
+                qty, why_s = 0.0, ""
+            if not (qty > 0):
+                if why_s:
+                    return "sizing_fail", str(why_s)
+                return "", ""
+        acct = getattr(self, "account", None)
+        snap_fn = getattr(acct, "snapshot", None)
+        need_fn = getattr(self, "_pending_need_margin", None)
+        if qty > 0 and callable(snap_fn) and callable(need_fn):
+            try:
+                snap = snap_fn() or {}
+                if (not snap.get("stale")) and snap.get("available") is not None:
+                    avail = float(snap.get("available") or 0.0)
+                    need = float(need_fn(qty, entry, out.get("leverage")) or 0.0)
+                    if avail >= 0 and need > 0 and need > avail + 1e-9:
+                        cw = judge_cancel_warrant(
+                            thesis_id="", purpose="计划出生预检（%s）" % kind,
+                            need_margin=need, avail_margin=avail,
+                            risk_u=float(out.get("risk_actual") or 0.0),
+                            risk_cap_u=float(out.get("risk_cap") or 0.0))
+                        if not cw.granted:
+                            return "margin_short", (
+                                "可用保证金 %.2fU < 本单需要 %.2fU"
+                                "（qty=%.6f 杠杆=%s），且不满足撤人工单凭证：%s"
+                                % (avail, need, qty, out.get("leverage"),
+                                   cw.deny_reason))
+            except Exception as e:              # noqa: BLE001
+                logger.warning("[挂单] 出生预检：保证金判据不可用（放行 %s）：%s",
+                               kind, e)
+        return "", ""
+
     async def _stale_entry_reason(self, tid: str, intent) -> str:
         """入场价是否已经被现价跨过（计划失效）？返回原因，空串 = 没失效。
 
@@ -11945,16 +12226,10 @@ class DecisionEngine:
         direction = _T.UP if str(getattr(intent, "side", "")).upper() == "LONG" \
             else _T.DOWN
         otype = str(getattr(intent, "order_type", "") or "LIMIT").upper()
-        falls = _T.triggers_when_price_falls(direction, otype)
-        if falls and entry > ref:
-            return ("入场 %.2f 高于现价 %.2f，而 %s %s 是「往下成交」→ "
-                    "提交会立即按市价成交（超价格带会被 -4016 拒），"
-                    "计划已失效" % (entry, ref, direction, otype))
-        if (not falls) and entry < ref:
-            return ("入场 %.2f 低于现价 %.2f，而 %s %s 是「往上成交」→ "
-                    "提交会立即按市价成交（超价格带会被 -4016 拒），"
-                    "计划已失效" % (entry, ref, direction, otype))
-        return ""
+        # ★ 2026-12-17 S4：判据本体挪进 thesis.entry_stale_reason（唯一实现），
+        #   出生预检也调它 —— 这里只负责取标记价 + 尾缀「计划已失效」。
+        why = _T.entry_stale_reason(entry, direction, otype, ref)
+        return (why + "，计划已失效") if why else ""
 
     def _place_attempts(self, tid: str) -> int:
         """这条计划已经**失败**挂单多少次。读不到就返回 0。

@@ -111,10 +111,18 @@
 
     ssh -p 2222 -i $k root@127.0.0.1 "cd /home/cryptobot/ai-trader && `
         tar -xzf /tmp/ai-trader-dist.tar.gz && `
-        chown -R cryptobot:cryptobot ai_trader tests tools deploy config docs"
+        chown -R cryptobot:cryptobot ai_trader tests tools deploy config docs && `
+        chmod +x tools/*.sh deploy/*.sh && systemctl daemon-reload"
 
 > **tar 的风险**：它是整体覆盖，解错一层就会大面积替换。
 > 改动少时优先逐文件 scp。
+> **★ 可执行位**：tar 从 Windows 检出打包**不带可执行位**（解出来 0666）。
+> `tools/kbar_tick.sh` 被 systemd 直接 ExecStart，丢执行位 → 每 5 分钟
+> `203/EXEC Permission denied`（2026-12-16 13:46 部署后 kbar 停摆 31.9h、
+> 策略无新计划，且 in-band 哨兵跟着不跑）。解包后**必须**补 `chmod +x`；
+> unit 已改成 `ExecStart=/bin/bash …/kbar_tick.sh` 兜底（不依赖执行位）。
+> 改过 `deploy/ai-trader-kbar.service` 这类 unit 后要 `cp` 到
+> `/etc/systemd/system/` 并 `systemctl daemon-reload`（改 unit 不会自动生效）。
 
 ### 4.3 核对 md5
 
@@ -166,6 +174,7 @@
 | `ai-trader-sentinel` | **active** | 哨兵守护，`--interval 300` |
 | `ai-trader-snapshot.timer` | **inactive** | 已停用 |
 | `ai-trader-healthcheck.timer` | **inactive** | 已停用，改用 cron |
+| `ai-trader-kbar.timer` | **active** | K 线演化（每 5 分钟触发的 oneshot service；`203/EXEC` 会在 healthcheck 里告警） |
 
 **注意：旧文档写“四个全 active”，那是过期信息。**
 

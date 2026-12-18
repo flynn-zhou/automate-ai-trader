@@ -18,6 +18,7 @@ from ai_trader.config import AppCfg
 from ai_trader.exchange.paper import PaperExecutor
 from ai_trader.trade_db import TradeDB
 from ai_trader.trading.engine import DecisionEngine
+from ai_trader.trading import research_fees as RF
 from ai_trader.trading.trend import TrendStrategy
 
 NL = 200
@@ -52,15 +53,21 @@ async def main():
     cfg.trading.sma_lookback = NL
     cfg.trading.trend_stop_pct = 25.0
     cfg.trading.trend_leverage = 1.0
-    cfg.trading.taker_fee = 0.001
+    # ★★ 2026-12-17 用户裁决 S2：「回放/研究统一加费（maker 0.02%/taker 0.05%/
+    #   滑点 1 点），策略准入=净 R>0」。这里原来写死 `taker_fee = 0.001`（现货口径），
+    #   和 tools/backtest.py 的 TAKER=0.0005 互相矛盾 —— 现在两处都走
+    #   research_fees 的唯一来源（常数 = 生产 PendingParams）。
+    cfg.trading.taker_fee = RF.fee_rates()["taker"]
     cfg.trading.paper_balance = 100.0
-    cfg.trading.exec_market = "spot"      # 与生产部署一致：现货 1x
+    cfg.trading.exec_market = "spot"      # 本回放模拟的是现货 1x 趋势策略（与挂单链无关）
 
     feed = Feed(rows[NL][4]); feed.cfg = cfg
     tmp = tempfile.mkdtemp()
     tdb = TradeDB(os.path.join(tmp, "t.db")); tdb.start()
     ex = PaperExecutor(feed, cfg); ex.restore_from_db(tdb)
-    ex._slip = lambda s, p: p            # 回放期间不计滑点，与回测同口径
+    # ★ S2：滑点也统一（1 点、按不利方向）—— 原来这里直接不计滑点，
+    #   和回测（每腿记滑点）不是同一个口径。
+    ex._slip = lambda s, p: RF.apply_slip(p, s)
     eng = DecisionEngine(cfg, feed, ex, tdb)
     eng.trend = TrendStrategy(cfg.trading, symbol="BTCUSDT")
     eng.trend.seeded = True

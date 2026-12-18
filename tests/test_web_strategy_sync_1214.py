@@ -68,7 +68,8 @@ def _kind():
 #: ★ 用 re.S：条目可以跨行（新策略那条就是两行），格式一改这里会先炸。
 _ENTRY = re.compile(
     r'\{\s*key:\s*"([a-z0-9_]+)",\s*name:\s*"([^"]+)",\s*match:\s*"([^"]+)"'
-    r'(?:,\s*scan:\s*"([^"]+)")?(?:,\s*okKey:\s*"([^"]+)")?\s*\}',
+    r'(?:,\s*scan:\s*"([^"]+)")?(?:,\s*okKey:\s*"([^"]+)")?'
+    r'(?:,\s*retired:\s*(?:true|false))?\s*\}',
     re.S)
 
 

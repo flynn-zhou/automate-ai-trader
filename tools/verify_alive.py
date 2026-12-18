@@ -26,10 +26,15 @@ def chk(name, cond, detail=""):
 
 print("=" * 70)
 print("1. 服务")
-for u in ("ai-trader", "ai-trader-sentinel", "ai-trader-healthcheck.timer",
-          "ai-trader-snapshot.timer"):
+for u in ("ai-trader", "ai-trader-sentinel", "ai-trader-kbar.timer",
+          "ai-trader-healthcheck.timer", "ai-trader-snapshot.timer"):
     r = subprocess.run(["systemctl", "is-active", u], capture_output=True, text=True)
     chk(u, r.stdout.strip() == "active", r.stdout.strip())
+# ★ 2026-12-17：kbar oneshot 服务上一次是否失败（203/EXEC 静默停摆 31.9h 的教训）
+r = subprocess.run(["systemctl", "is-failed", "ai-trader-kbar.service"],
+                   capture_output=True, text=True)
+chk("ai-trader-kbar.service", r.stdout.strip() != "failed",
+    r.stdout.strip() or "?")
 
 print()
 print("2. 日志 ERROR（应用日志，不是 journalctl）")
@@ -73,6 +78,23 @@ try:
           (st.get("decisions"), st.get("trades"), d.get("equity")))
 except Exception as e:
     chk("大屏 API", False, str(e)[:80])
+
+print()
+print("3b. kbar 演化（15m/5m 新鲜度）")
+try:
+    import time as _time
+    c = sqlite3.connect(os.path.join(ROOT, "data", "kbar.db"))
+    _now = int(_time.time() * 1000)
+    for _iv, _nm in ((900000, "15m"), (300000, "5m")):
+        _mx = (c.execute(
+            "select coalesce(max(ts),0) from kbar_evolution"
+            " where interval_ms=? and symbol='BTCUSDT'", (_iv,)).fetchone()[0] or 0)
+        _lag = (_now - _mx) / 1000.0 if _mx else -1
+        chk("kbar %s 新鲜度" % _nm, bool(_mx) and _now - _mx <= 20 * 60 * 1000,
+            "落后 %.0f 秒" % _lag if _mx else "无数据")
+    c.close()
+except Exception as e:
+    chk("kbar 库", False, str(e)[:80])
 
 print()
 print("4. env 回读（读文件，不读内存）")

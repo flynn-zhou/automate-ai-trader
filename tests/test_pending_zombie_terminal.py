@@ -264,6 +264,6 @@ def test_stale_alone_does_not_kill_the_plan(tmp_path):
 
 
 def test_stale_uses_its_own_threshold_not_the_zombie_one(tmp_path):
-    """两道判据的阈值必须分开：失效 3 次、僵尸 12 次。
+    """两道判据的阈值必须分开：失效 2 次、僵尸 3 次（2026-12-17 S4 裁决 12→3）。
     如果哪天有人把失效也接到 MAX_PLACE_ATTEMPTS 上，这条会红。"""
     assert E.STALE_KILL_AFTER_FAILURES < E.MAX_PLACE_ATTEMPTS

@@ -60,6 +60,9 @@ def _mkdb(tmp_path, tag="反包", direction="UP", close=100.0,
 
 @pytest.fixture(autouse=True)
 def _on(monkeypatch):
+    # ★ 2026-12-17 S1：生产默认 OFFLINE=True（STOP 族下线）；本文件测的是
+    #   策略本体/开关语义，统一把下线开关关掉，再按用例打开 ENABLED。
+    monkeypatch.setattr(F, "OFFLINE", False)
     monkeypatch.setattr(F, "ENABLED", True)
     monkeypatch.setattr(F, "ALLOWED_SYMBOLS", ("BTCUSDT",))
 
@@ -166,7 +169,8 @@ def test_kind与engulf不撞名():
     assert "区间" in F.KIND_FBK
 
 
-def test_环境变量开关():
+def test_环境变量开关(monkeypatch):
+    monkeypatch.setattr(F, "OFFLINE", False)
     assert F.enabled_from({"AI_FBK_CONTINUE": "1"}) is True
     assert F.enabled_from({"AI_FBK_CONTINUE": "on"}) is True
     assert F.enabled_from({}) is False

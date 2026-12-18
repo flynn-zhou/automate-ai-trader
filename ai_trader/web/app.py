@@ -1022,7 +1022,9 @@ def create_app(cfg: AppCfg, feed: Feed, engine=None, tdb=None, journal=None,
         try:
             from ..trading.engine import MAX_PLACE_ATTEMPTS
         except Exception:                      # noqa: BLE001
-            MAX_PLACE_ATTEMPTS = 12
+            # ★ 2026-12-17 S4：重试上限 12→3（与 engine.MAX_PLACE_ATTEMPTS 单一来源，
+            #   这里只是 import 失败时的兜底，必须跟着改）。
+            MAX_PLACE_ATTEMPTS = 3
 
         limit = max(1, min(int(request.args.get("limit", 8) or 8), 40))
         now = _now_ms()

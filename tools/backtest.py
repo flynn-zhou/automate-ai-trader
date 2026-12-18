@@ -3,7 +3,9 @@
 
 设计原则（避免自欺）：
 1. 前视防护：每根 K 只用它**之前**的数据算特征，决策在该根**收盘**执行。
-2. 成本真实：吃单 0.05%/边 + 滑点，和实盘同一套常数。
+2. 成本真实：统一加费口径来自 `ai_trader/trading/research_fees.py`（2026-12-17
+   S2 用户裁决）：taker 0.05%/边 + 1 点滑点，常数取自生产 PendingParams；
+   本回测按「市价吃单进出」保守计（入场/出场都走 taker 分支）。
 3. 一个 PnL 内核：和实盘共用同样的止损/目标/超时/PnL 公式（在这里独立实现并交叉验证）。
 4. 加减仓、部分平仓一律不做——先把最简单的形态测出结论。
 5. 输出必须包含：胜率、赔率、期望、成本占比、按信号/方向拆分、
@@ -24,12 +26,15 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# ★ 这是【永续】taker 0.05%，不是线上费率。
-# 线上跑的是现货，taker 0.10%（trading.taker_fee_for(is_spot=True)）。
-# 用这个常数算现货策略的收益会高估约 6%/年（30 笔/年 x 0.1% 差额）。
-# 现货口径见 tools/liveedge.py（第 61 轮已核定）。
-TAKER = 0.0005
-SLIP = 0.0002          # 单边滑点 2bp
+# ★★ 2026-12-17 用户裁决 S2：「回放/研究统一加费（maker 0.02%/taker 0.05%/
+#   滑点 1 点），策略准入=净 R>0」。
+#   本文件不再自己写费率常数（原 TAKER=0.0005 / SLIP=0.0002）——
+#   唯一来源是 `ai_trader.trading.research_fees`，它又从生产
+#   `pending_plan.PendingParams` 读常数（同一件事不再两个来源）。
+from ai_trader.trading import research_fees as _RF     # noqa: E402
+
+#: 本回测的订单类型口径：信号在 K 收盘成交 = 市价吃单（taker + 滑点）。
+_ORDER_TYPE = "MARKET"
 MIN_STOP = 0.40
 MAX_STOP = 3.0
 RR = 1.6
@@ -183,7 +188,10 @@ def run(bars, cfg, seed=None, random_entry=False):
                 exit_px, reason = c, "timeout"
             if exit_px is not None:
                 gross = (exit_px - pos["entry"]) * pos["qty"] * pos["d"]
-                fee = (pos["entry"] + exit_px) * pos["qty"] * (TAKER + SLIP)
+                # ★ S2：唯一费用口径（research_fees）。本回测出场（含打目标）
+                #   按吃单保守计 —— 原先是 TAKER+SLIP 写死在两处。
+                fee = _RF.cost_usd(pos["entry"], exit_px, pos["qty"],
+                                   order_type=_ORDER_TYPE, exit_is_tp=False)
                 trades.append({"tag": pos["tag"], "side": pos["side"], "reason": reason,
                                "gross": gross, "fee": fee, "net": gross - fee,
                                "bars": i - pos["i0"]})

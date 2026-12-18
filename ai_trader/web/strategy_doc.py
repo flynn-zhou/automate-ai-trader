@@ -52,25 +52,25 @@ PARAMS: List[Dict[str, Any]] = [
     ("止盈 k_target", "6.0 × vol5_median", PP + ":786"),
     ("结构止盈折扣 struct_tp_discount", "0.8", PP + ":787"),
     ("盈亏比地板 min_rr", "2.0", PP + ":803"),
-    ("波动率窗口 vol5_window", "12 根 5m", PP + ":3288"),
-    ("结构位枢轴 structure_pivot", "3", PP + ":3290"),
+    ("波动率窗口 vol5_window", "12 根 5m", PP + ":3602"),
+    ("结构位枢轴 structure_pivot", "3", PP + ":3604"),
     ("止损振幅口径 stop_frac", "1h 振幅 × 0.25", PP + ":751"),
     ("止损振幅下限 stop_floor_mult", "入场 5m 振幅 × 1.0", PP + ":753"),
-    ("影线门槛 min_wick_ratio", "0.10（对 A、B 两根都生效）", PP + ":2299 / :2324"),
-    ("倒V 影线门槛 v_min_wick_pct", "0.50", PP + ":2510"),
-    ("倒V 回看 v_lookback", "3 根", PP + ":2513"),
-    ("拒绝根影线门槛 wick_min_pct", "0.35", PP + ":2593"),
-    ("拒绝次数 reject_min_bars", "2 次", PP + ":2649"),
-    ("拒绝窗口 reject_window", "10 根", PP + ":2631"),
-    ("结构回看 struct_lookback", "0（= 拒绝根本身，非 10 根）", PP + ":2690"),
-    ("口袋容差 wick_proximity_pts", "20 点（下界严格、上界含）", PP + ":2382"),
+    ("影线门槛 min_wick_ratio", "0.10（对 A、B 两根都生效）", PP + ":2548 / :2584"),
+    ("倒V 影线门槛 v_min_wick_pct", "0.50", PP + ":2802"),
+    ("倒V 回看 v_lookback", "3 根", PP + ":2805"),
+    ("拒绝根影线门槛 wick_min_pct", "0.35", PP + ":2885"),
+    ("拒绝次数 reject_min_bars", "2 次", PP + ":2941"),
+    ("拒绝窗口 reject_window", "10 根", PP + ":2923"),
+    ("结构回看 struct_lookback", "0（= 拒绝根本身，非 10 根）", PP + ":2982"),
+    ("口袋容差 wick_proximity_pts", "20 点（下界严格、上界含）", PP + ":2646"),
     ("扫新低回看 sweep_lookback_bars", "2 根（2026-12-11 从 wick_tolerance_bars 拆出）",
-     PP + ":2339 / :2381"),
-    ("下单容忍 entry_tolerance_pts", "10 点", PP + ":2418"),
-    ("挂单存活 horizon_min", "90 分钟", PP + ":1962"),
-    ("吃单费 fee_taker", "0.05%", PP + ":1962"),
-    ("挂单费 fee_maker", "0.02%", PP + ":1962"),
-    ("滑点 slippage_ticks", "10 tick（× tick_size 0.1 = 1.0 点）", PP + ":1962"),
+     PP + ":2506 / :2584"),
+    ("下单容忍 entry_tolerance_pts", "10 点", PP + ":2687"),
+    ("挂单存活 horizon_min", "90 分钟", PP + ":583"),
+    ("吃单费 fee_taker", "0.05%", PP + ":559"),
+    ("挂单费 fee_maker", "0.02%", PP + ":558"),
+    ("滑点 slippage_ticks", "10 tick（× tick_size 0.1 = 1.0 点）", PP + ":563"),
     # ---------------- 15m 反包K（engulf，独立执行链）----------------
     ("反包入场位置 body_ratio", "0.90 × 实体（从开盘往收盘方向走）", ENGULF + ":130"),
     ("反包止盈倍数 target_amp", "0.60 × 振幅（**不是** R，是振幅）", ENGULF + ":133"),
@@ -90,9 +90,9 @@ PARAMS: List[Dict[str, Any]] = [
     ("1h 相邻根反抽上限 adj_bounce_cap", "0.50（两根实体之和的一半）", BS + ":66"),
     ("1h 相邻根振幅上限 adj_amp_ceiling", "4.0 × 中位振幅", BS + ":66"),
     # ---------------- 区间反包延续（fbk_continue）----------------
-    ("反包延续 1R 比例 risk_frac", "入场价 × 0.50%", FBK + ":102"),
-    ("反包延续盈亏比 RR", "2.0 R", FBK + ":105"),
-    ("反包延续 品种白名单", "BTCUSDT（研究里只有它过四条腿）", FBK + ":98"),
+    ("反包延续 1R 比例 risk_frac", "入场价 × 0.50%", FBK + ":118"),
+    ("反包延续盈亏比 RR", "2.0 R", FBK + ":121"),
+    ("反包延续 品种白名单", "BTCUSDT（研究里只有它过四条腿）", FBK + ":114"),
     # ---------------- 4h SMA 趋势 / 1h 唐奇安 / 剥头皮 ----------------
     ("趋势 SMA 周期 sma_lookback", "200 根 4h", CFG + ":208"),
     ("趋势 滞回带 trend_hysteresis_pct", "0.2%（进场/出场各偏 0.2%）", CFG + ":247"),
@@ -120,27 +120,27 @@ PARAMS: List[Dict[str, Any]] = [
 #:   每个 strategy.links 里出现的别名都真实存在、且反向 used_by 一致）。
 #:   命名规则：G- 闸门 / B- 背景 / P- 参数 / S- 策略 / SIG- 信号 / PX- 价位。
 GATES: List[Dict[str, Any]] = [
-    {"key": "1", "alias": "G-GAP-1H", "name": "1h 间距双闸", "where": PP + ":2901",
+    {"key": "1", "alias": "G-GAP-1H", "name": "1h 间距双闸", "where": PP + ":3880",
      "what": "1h 的 ema20 与 ema50 的价差除以收盘价。方向必须与 1h 趋势同向"
              "（做空要求 ema20 < ema50），且间距落在给定区间内。",
      "line": "1h 线只取已收盘那根（bisect_right(_h1_ts, close_ms − 1h) − 1）—— 用未收盘那根就是前视"},
-    {"key": "2", "alias": "G-WINDOW", "name": "开仓窗口闸", "where": PP + ":2736",
+    {"key": "2", "alias": "G-WINDOW", "name": "开仓窗口闸", "where": PP + ":1688",
      "what": "按 1h 区间标签（突破/反转）划出的开仓窗口，要求形态落在窗口内。",
      "line": "由 build_open_windows 产出，带量能闸 WINDOW_VOL_MULT=2.2"},
-    {"key": "3", "alias": "G-HOURCLOSE", "name": "整点收盘闸", "where": PP + ":2845",
+    {"key": "3", "alias": "G-HOURCLOSE", "name": "整点收盘闸", "where": PP + ":3146",
      "what": "只做每小时最后一根收盘的形态。2026-12-11 已整体停用"
              "（HOUR_CLOSE_GATE = {}），机制代码保留。",
      "line": "停用原因：与间距闸串联后三引线降到 1 单/月量级，而它的证据只有 t=+0.40"},
-    {"key": "4", "alias": "G-DEDUPE", "name": "去重 / 一窗一单", "where": PP + ":3471 detect_all",
+    {"key": "4", "alias": "G-DEDUPE", "name": "去重 / 一窗一单", "where": PP + ":3785 detect_all",
      "what": "同一窗口内只返回第一条；dedupe=False 可关（仅用于对比测量）。",
      "line": "窗口键在判定窗口处记录，不事后用 bar_ts 反推"},
-    {"key": "5", "alias": "G-TREND", "name": "趋势背景闸 TREND_GATE", "where": PP + ":3258",
+    {"key": "5", "alias": "G-TREND", "name": "趋势背景闸 TREND_GATE", "where": PP + ":3487",
      "what": "位置决定开不开单：顺势才做。取不到线 = 判不了，也拒。",
      "line": "TREND_WRONG_SIDE / TREND_FLAT / no_trend_line 三种拒法"},
-    {"key": "6", "alias": "G-GUARD", "name": "守卫前条件 guard_preconditions", "where": PP + ":1962 附近",
+    {"key": "6", "alias": "G-GUARD", "name": "守卫前条件 guard_preconditions", "where": PP + ":4324 附近",
      "what": "价格必须在守卫线 ema20@15m 的正确一侧（极性按族定，不按方向）。",
      "line": "GLINE-1：守卫线是常量 GUARD_LINE_KEY，不是任意均线"},
-    {"key": "7", "alias": "G-EXIT", "name": "出口校验 _build", "where": PP + ":3180",
+    {"key": "7", "alias": "G-EXIT", "name": "出口校验 _build", "where": PP + ":3494",
      "what": "no_bar / no_amp / no_h1_amp / already_triggered —— 禁止静默过滤，"
              "每一种跳过都要进 stats。",
      "line": "倒V 的 already_triggered 已在新时钟下结构上不可能出现（见该策略）"},
@@ -178,14 +178,14 @@ GATES: List[Dict[str, Any]] = [
     {"key": "16", "alias": "G-BS-VOL", "name": "1h 量能闸", "where": BS + ":358",
      "what": "突破根量能 ≥ 前 24 根中位量的 vol_mult 倍。**生产默认关闭**（vol_mult=0）。",
      "line": "量比总是算出来并记进证据，只在 vol_mult>0 时才用来过滤"},
-    {"key": "17", "alias": "G-FBK-ENABLED", "name": "反包延续总开关", "where": FBK + ":88",
-     "what": "is_enabled()：显式覆盖 or 环境变量 AI_FBK_CONTINUE=1。默认关。",
+    {"key": "17", "alias": "G-FBK-ENABLED", "name": "反包延续总开关", "where": FBK + ":102",
+     "what": "is_enabled()：显式覆盖 or 环境变量 AI_FBK_CONTINUE=1。默认关。★ 2026-12-17 S1：OFFLINE=True 已下线（env 也不生效）—— 本行闸门当前不生效，重新研究通过改 OFFLINE 一处即恢复。",
      "line": "2026-12-03 修：原来判据有两个来源（日志用环境变量、plans() 用模块常量），"
               "于是日志说在跑、代码从来没跑，48 次 tag 零产出且不留一条拒绝原因"},
-    {"key": "18", "alias": "G-FBK-SYMBOL", "name": "反包延续品种白名单", "where": FBK + ":191",
+    {"key": "18", "alias": "G-FBK-SYMBOL", "name": "反包延续品种白名单", "where": FBK + ":212",
      "what": "只允许 BTCUSDT。",
      "line": "研究里只有 BTC/ETH/SOL 过四条腿检验；BNB 毛 R 0.218 ≈ 成本 0.200，明确排除"},
-    {"key": "19", "alias": "G-FBK-TAG", "name": "区间标签闸", "where": FBK + ":214",
+    {"key": "19", "alias": "G-FBK-TAG", "name": "区间标签闸", "where": FBK + ":237",
      "what": "查 `cur15−1h` 向下取整到整点那一行的 tag，必须等于「反包」且方向明确。",
      "line": "2026-12-03 修：原来精确相等匹配，15m 的 ts 只有 :00 才撞得上整点，"
               "四次机会里只有一次；且区间行写入晚几十秒就再无机会"},
@@ -200,20 +200,20 @@ GATES: List[Dict[str, Any]] = [
     #:   「系统决策不能停，该出什么信号出什么挂单照常，不能挂要在账户流场的
     #:     执行链路出原因即可」。
     {"key": "L1", "alias": "G-CHAIN-UNATTENDED", "name": "无人值守闸 can_open()",
-     "where": ENG + ":10923",
+     "where": ENG + ":11782",
      "what": "硬停 / 临时阻断 / 引擎卡死。挂单链在 `_gate_pending_unattended`，scalp 在 `_open`，都在信号产出**之后**。",
      "line": "2026-12-09 用户裁决：闸只拦最终下单，链路照常跑完并落决策（engine.py:5259-5276）"},
-    {"key": "L2", "alias": "G-CHAIN-MARGIN", "name": "保证金/仓位闸", "where": ENG + ":11358",
+    {"key": "L2", "alias": "G-CHAIN-MARGIN", "name": "保证金/仓位闸", "where": ENG + ":12258",
      "what": "取不到可用保证金、或规模为 0 → 不挂单，并写明原因。",
      "line": "zombie 计划会转 INVALIDATED 而不是永远挂着（pending_zombie_plan）"},
-    {"key": "L3", "alias": "G-CHAIN-EQUITY", "name": "权益过期闸", "where": ENG + ":4893",
+    {"key": "L3", "alias": "G-CHAIN-EQUITY", "name": "权益过期闸", "where": ENG + ":5301",
      "what": "权益查询失败 → **禁入不禁出**（卖多少是已知的，不需要权益）。",
      "line": "2026-12-11 审计 A3：原来 `equity is None` 是死代码（初值 0.0），"
               "0.0 会进 guard 把回撤算成 100%；现在用 _equity_ever_ok 判，信号照常生成"},
-    {"key": "L4", "alias": "G-CHAIN-PRICE", "name": "现价闸", "where": ENG + ":4923",
+    {"key": "L4", "alias": "G-CHAIN-PRICE", "name": "现价闸", "where": ENG + ":5116",
      "what": "取不到 3s 现价 → 本轮不决策（价格是止损/成交判定的输入）。",
      "line": "2026-12-11 审计 A4：原来一行日志都没有，『没在决策』与『没形态』同形；现在 ERROR + engine_no_price 节流 60s"},
-    {"key": "L5", "alias": "G-CHAIN-STALE", "name": "挂单跑偏撤销", "where": ENG + ":8199 _step_pending",
+    {"key": "L5", "alias": "G-CHAIN-STALE", "name": "挂单跑偏撤销", "where": ENG + ":8882 _step_pending",
      "what": "挂单期价格跑偏超过 stale_distance（= 止损距离 × stale_stop_mult）就撤单。",
      "line": "2026-12-11 审计 A2：5m 游标原来在采集**之前**推进，采集抛异常会连持仓的成交/出场判定一起跳过一根"},
 ]
@@ -295,6 +295,7 @@ STRATEGIES: List[Dict[str, Any]] = [
     },
     {
         "id": "inverse_v",
+        "status": "已下线（2026-12-17 用户裁决 S1：STOP 追突破族暂停、下线重新研究）",
         "alias": "S-V",
         "short": "倒V反包",
         "name": "下跌逆向倒V反包突破限价单",
@@ -302,7 +303,7 @@ STRATEGIES: List[Dict[str, Any]] = [
         "order_type": "STOP",
         "clock": "5m 判定，**信号那根 5m 自己的收盘**声明（双节奏）",
         "family": "reversal（反转族：失效只看止损价）",
-        "src": PP + ":2486 detect_inverse_v",
+        "src": PP + ":2766 detect_inverse_v",
         "one_line": "5m 内部冲高被打回（长上影、收在低处），下一根再冲并且收盘回到它开盘之上 —— 追这个反包。",
         "sections": [
             ("背景", "倒 V 根 = 冲高后立刻被打回，留长上影、收在低位 —— 上面有卖压。"
@@ -359,6 +360,7 @@ STRATEGIES: List[Dict[str, Any]] = [
     },
     {
         "id": "ema_reject",
+        "status": "已下线（2026-12-17 用户裁决 S1：STOP 追突破族暂停、下线重新研究）",
         "alias": "S-EMA",
         "short": "EMA 多次拒绝",
         "name": "下跌中继EMA多次拒绝上引线突破限价单",
@@ -366,7 +368,7 @@ STRATEGIES: List[Dict[str, Any]] = [
         "order_type": "STOP",
         "clock": "15m",
         "family": "trend（趋势族：ema 打脸即失效）",
-        "src": PP + ":2601 detect_ema_reject",
+        "src": PP + ":2893 detect_ema_reject",
         "one_line": "反弹被均线反复压回，跌破拒绝根自己的低点才进场 —— 扳机是那个低点，不是均线。",
         "sections": [
             ("背景", "用户口述的完整叙事：<i>「价格失效地站上 ema20 → 几根上引线（反弹被压）"
@@ -770,6 +772,205 @@ LINKS["S-CHANPB"] = {
 }
 
 # ====================================================================== #
+# 「熊市1h反弹ema200做空」（2026-12-16 用户裁决单独上线；T272 web 12 项同步）
+# ====================================================================== #
+#: 「熊市1h反弹ema200做空」的代码落点。
+BEAR1H = "ai_trader/trading/bear_1h_short.py"
+
+#: ★ 定稿参数表 —— 唯一真源（取值与 BearShortParams.production_params() 逐项对齐，
+#: 由 tests/test_bear_1h_short_1216.py::test_production_params_frozen 钉住；
+#: 改值必须走 reports/bear_1h_short_params_2026-12-16.md §8 的纪律）。
+BEAR_1H_SHORT_ROWS: List[Tuple[str, str, str, str, str, str, str]] = [
+    ("背景", "ema_trend_a / ema_trend_b / ema_slow",
+     "144 / 169 / 200（空头排列：e144 < e169 < e200）",
+     BEAR1H + ":70-72", "test_production_params_frozen", "已实现", "P-BEAR-EMA"),
+    ("背景", "bg_no_cross_bars", "200（三线最近 200 根内无交叉）",
+     BEAR1H + ":74 / :190 bg()", "test_production_params_frozen", "已实现", "P-BEAR-BGM"),
+    ("事件", "touch_tau_pct",
+     "0.3%（E2 touch：below-run 中 high ≥ e200×(1+0.3%) 且收盘 < e200 → 下一根收盘入场）",
+     BEAR1H + ":76 / :166 detect_events", "test_touch_and_phase_events", "已实现",
+     "P-BEAR-TAU"),
+    ("事件", "rebound_min_pct", "4.0%（反弹强度：反抽高点 / 跌破以来最低 − 1 ≥ 4%）",
+     BEAR1H + ":78 / :166 detect_events", "test_production_params_frozen", "已实现",
+     "P-BEAR-REB"),
+    ("门控", "gate_tf_ms / gate_zigzag_th", "4h / 15%",
+     BEAR1H + ":80-81 / :307 zigzag4h", "test_gate_live_band_excluded", "已实现",
+     "P-BEAR-GATETF"),
+    ("门控", "gate_struct / gate_th_w", "weekly10 / 10%（周线枢轴带）",
+     BEAR1H + ":83-84 / :328 weekly_pivots", "test_gate_live_band_excluded", "已实现",
+     "P-BEAR-GATESTRUCT"),
+    ("门控", "gate_dd_max_pct",
+     "30%（自上一个已确认 4h 超周期摆动高回撤 ≥ 30% 才放行；live 带不算）",
+     BEAR1H + ":86 / :571 big_drawdown / :602 gate_open",
+     "test_gate_live_band_excluded / test_gate_fail_closed", "已实现", "P-BEAR-GATEDD"),
+    ("出场", "exit_tf_ms / exit_vol_window / exit_vol_rank",
+     "30m / 48 根 / top1（30m 桶量 ≥ 前 48 根 30m 最大量 → 该 30m 收盘平）",
+     BEAR1H + ":88-90 / :617 vol_thresholds · thesis.py:3118 _bear_vol_exit",
+     "test_thesis_limit_fill_then_vol_exit", "已实现（需 15m volume 透传）", "P-BEAR-VOL"),
+    ("出场", "止损",
+     "15m high ≥ stop → 按 stop 价平（同根先到止损算止损）；stop = 事件反弹高点",
+     "thesis.py 粗周期 FILLED 分支（chan= 关掉其它通用出场）",
+     "test_thesis_no_vol_no_exit_then_stop", "已实现", "P-BEAR-STOP"),
+    ("出场", "target_price", "0（无固定止盈；公共止盈按 kind 豁免）",
+     "policy.py:270 KIND_POLICY_EXTRA（public_tp_exempt=True）",
+     "test_production_params_frozen（policy.is_public_tp_exempt(KIND) is True）",
+     "已实现", "P-BEAR-NOTP"),
+    ("时间", "horizon / stale", "不设（to_thesis 对本 kind 置 horizon_min=0、stale_distance=0）",
+     "pending_plan.py:4078 / :4134", "test_to_thesis_zeroes_horizon_and_stale", "已实现",
+     "P-BEAR-HORIZON"),
+    ("方向", "direction", "只做空（DOWN）", BEAR1H + ":94", "test_kind_and_name",
+     "已实现", "P-BEAR-DIR"),
+    ("成本", "cost_pct", "0.07%（maker 0.02 + taker 0.05）", BEAR1H + ":92 cost_pct",
+     "test_production_params_frozen", "近似：生产按真实费率 fee_maker / fee_taker",
+     "P-BEAR-COST"),
+]
+
+
+def _bear_1h_short_param_name(stage: str, key: str) -> str:
+    """参数在页面总表里的显示名：「熊市做空 环节 参数名」（唯一、可反查）。"""
+    return "熊市做空 %s %s" % (stage, key)
+
+
+def _bear_1h_short_table() -> str:
+    body = []
+    for stage, key, val, where, test, status, _alias in BEAR_1H_SHORT_ROWS:
+        body.append(
+            "<tr><td><b>%s</b></td><td><code>%s</code></td><td>%s</td>"
+            "<td class='src'>%s</td><td class='src'>%s</td><td>%s</td></tr>"
+            % (stage, key, val, where, test, status))
+    return ("<table class='st'><thead><tr>"
+            "<th>环节</th><th>参数</th><th>取值</th>"
+            "<th>代码位置</th><th>守门测试</th><th>状态</th>"
+            "</tr></thead><tbody>" + "".join(body) + "</tbody></table>")
+
+
+BEAR_1H_SHORT_STRATEGY: Dict[str, Any] = {
+    "id": "bear_1h_short",
+    "alias": "S-BEAR1H",
+    "tower": "—",
+    "short": "熊市1h反弹ema200做空",
+    "name": "熊市1h反弹ema200做空（1h 反弹到 EMA200 跌破做空，只做空）",
+    "dir_text": "<b>只做空</b>（DOWN，研究只覆盖做空侧；反向没有样本）",
+    "order_type": "LIMIT（SELL 挂单 = 事件 1h 收盘价；止损 = 事件反弹高点）",
+    "clock": "1h 判定（只在 1h 收盘 :45 那根 15m 判；只用已收盘数据）",
+    "family": "reversal（反转族：反弹到 e200 下方破位 → 做空回归）",
+    "src": BEAR1H + ":production_params / evaluate",
+    "one_line": "熊市里 1h 反弹到 EMA200 附近（E1 反抽失败 / E2 触碰 0.3%）就做空，"
+                "大结构（4h 枢轴高）回撤 ≥ 30% 才放行，30m 放量（≥ 前 48 根最大量）平仓。",
+    "sections": [
+        ("背景",
+         "<p>2026-12-16 用户裁决「单独上，策略名：熊市1h反弹ema200做空，按照策略标准做上线开发」。"
+         "定稿口径 <b>v13 因果</b>（10–12 的 15m 结构早入场层有前视，已删除）："
+         "事件按 1h 收盘价入场；门控 = 4h 枢轴高回撤 ≤ −30%；"
+         "出场 = 止损（15m high ≥ stop）+ 30m 放量（≥ 前 48 根 30m 最大量，该 30m 收盘平），"
+         "<b>不设固定止盈</b>。参数与口径 "
+         "<span class='src'>reports/bear_1h_short_params_2026-12-16.md</span>；"
+         "§6 审查 <span class='src'>reports/bear_1h_short_standard_audit_2026-12-16.md</span>；"
+         "止盈研究 <span class='src'>reports/bear_1h_short_tp_1216.md</span>。</p>"),
+        ("定稿参数表（唯一事实来源）",
+         _bear_1h_short_table() +
+         "<p class='note'>★ 取值由 <code>BEAR_1H_SHORT_ROWS</code> 一处派生，"
+         "与 <code>production_params()</code> 由冻结测试逐项对住。</p>"),
+        ("流程（研究口径 → 代码位置）",
+         "<ol>"
+         "<li><b>背景闸</b>：e144 &lt; e169 &lt; e200，且三线最近 200 根内无交叉；"
+         "不成立不出事件（<code>" + BEAR1H + ":190 bg()</code>）。</li>"
+         "<li><b>事件</b>：E1 phase = 反抽上穿 e200 后第一次收盘跌回 e200 下方"
+         "（且反抽高点低于前高、反弹强度 ≥ 4%）；E2 touch = below-run 里 high 触及 "
+         "e200×(1+0.3%) 且收盘仍在 e200 下方、下一根收盘仍 &lt; e200 → 该下一根收盘入场。"
+         "stop = 事件反弹高点（<code>:166 detect_events</code>）。</li>"
+         "<li><b>门控</b>：4h 枢轴带（weekly10 / 10% / 15% ZigZag），"
+         "自上一个<b>已确认</b> 4h 超周期摆动高回撤 ≤ −30% 才放行；"
+         "live 带（未确认）不参与计算，数据不足直接关门（fail-closed）"
+         "（<code>:571 big_drawdown / :602 gate_open</code>）。</li>"
+         "<li><b>挂单</b>：只在 1h 收盘 :45 那根 15m 判，SELL LIMIT @ 事件 1h 收盘价；"
+         "下一根 15m 起 15m high ≥ 挂单价成交（<code>plan_source.py:575 _bear_1h_short_plans</code>）。</li>"
+         "<li><b>出场</b>：① 15m high ≥ stop → stop 价平；"
+         "② 30m 桶量（两根 15m v 之和）≥ 前 48 根 30m 最大量 → 该 30m 收盘平"
+         "（<code>thesis.py:3118 _bear_vol_exit</code>）；"
+         "无固定止盈、无时间闸、无 ema 失效（chan= 关掉其它通用出场）。</li>"
+         "</ol>"),
+        ("接线状态（真实状态，不许含糊）",
+         "<p><b>✓ 已接线</b>（2026-12-16）：<code>plan_source.PlanSource.plans()</code> 调 "
+         "<code>_bear_1h_short_plans()</code>（<span class='src'>plan_source.py:968</span>），"
+         "受 <code>STANDALONE_KINDS</code> + <code>BEAR_1H_SHORT_ENABLED</code> 双闸控制；"
+         "thesis 有 bear_vol_spike 分支；engine 透传 15m volume（<code>_Bar.v</code>）。"
+         "守门测试 <code>tests/test_bear_1h_short_1216.py</code>（13）+ "
+         "<code>tests/test_bear_1h_short_wiring_1216.py</code>（9）。</p>"
+         "<p><b>Web 端同步</b>：本条（正文 + 参数表 + 决策点 + 账户流场塔位）2026-12-16 T272 补齐，"
+         "由 <code>tests/test_web_strategy_sync_1216.py</code> 钉住。</p>"),
+        ("§6 统计门槛（未达标，用户裁决单独上线）",
+         "<p>2026 门控 n=23 胜 17 总 +463.7U 去最大 +361.9U t=+3.12；"
+         "2025 门控 n=9 胜 2 总 −7.8U t=−0.08。成本 0.12% 后 2026 t=+3.07；"
+         "去最大 2026 t=+2.97；但 <b>2026 1–7 月 t=+0.68</b>（收益 83% 在 11–12 月）、"
+         "<b>出场窗 W 邻域不平滑</b>（W=16/24/48/96 → +231/+230/+464/+614U）、"
+         "SOL 2026 为负（−4.8U）。<b>§6 未达标</b>；"
+         "用户 2026-12-16 知情裁决「单独上线」。</p>"
+         "<p>新增止盈研究（用户口径「4h 收盘跌幅&gt;5% 或 1h 跌幅&gt;2500 点」）："
+         "2026 门控 23 笔 <b>0 次</b>提前触发；2025 9 笔 1 次 ΔU −3.3；"
+         "阈值网格里任何能触发的阈值 ΔU 全为负 → <b>不接入</b>"
+         "（<span class='src'>reports/bear_1h_short_tp_1216.md</span>）。</p>"),
+    ],
+    "gates": {
+        "空头背景闸": "e144<e169<e200 且 200 根内无交叉（E1/E2 事件的前提）",
+        "大结构门控": "4h 已确认枢轴高回撤 ≥ 30% 才放行（live 带不算）",
+        "放量出场": "30m 桶量 ≥ 前 48 根 30m 最大量 → 该 30m 收盘平（不是止盈）",
+        "窗口闸": "关（只在 1h 收盘 :45 判）",
+        "整点闸": "关（已停用）",
+    },
+    "stats": [],
+    "stats_note": "本页不复算这条策略的统计。定稿数字来自独立研究管道："
+                  "2026 门控 n=23 胜 17 总 +463.7U 去最大 +361.9U t=+3.12；"
+                  "2025 门控 n=9 胜 2 总 −7.8U 去最大 −91.7U t=−0.08"
+                  "（reports/bear_1h_short_params_2026-12-16.md）。"
+                  "★ §6 未达标（2025 年不灵、2026 收益 83% 集中在 11–12 月、"
+                  "出场窗 W 邻域不平滑），用户 2026-12-16 知情裁决单独上线。",
+    "caveat": "① 只做空；不做多做空反向。"
+              "② 入场用 SELL LIMIT @ 事件 1h 收盘价（价格不回踩则不成交，研究按收盘价必成交）——"
+              "生产比研究略保守。"
+              "③ 30m 放量出场依赖 15m volume 透传；行情源 volume 为 0 时只有止损。"
+              "④ 无固定止盈、公共止盈按 kind 豁免；horizon/stale 均置 0。"
+              "⑤ 2026 利润集中在 11–12 月一次下跌，SOL 为负；不宜据此加仓或继续调参。",
+}
+
+STRATEGIES.append(BEAR_1H_SHORT_STRATEGY)
+
+PARAMS.extend(
+    (_bear_1h_short_param_name(stage, key), val, where)
+    for stage, key, val, where, _test, _status, _alias in BEAR_1H_SHORT_ROWS)
+
+PARAM_ALIAS.update(
+    {_bear_1h_short_param_name(stage, key): alias
+     for stage, key, _val, _where, _test, _status, alias in BEAR_1H_SHORT_ROWS})
+
+GATES.extend([
+    {"key": "23", "alias": "G-BEAR-BG", "name": "空头背景闸（e144<e169<e200 且无交叉）",
+     "where": BEAR1H + ":190 bg()",
+     "what": "e144 &lt; e169 &lt; e200，且三线最近 200 根内无交叉；"
+             "不成立就不产生 E1/E2 事件。",
+     "line": "背景没摆好时任何「反弹失败」都是噪音 —— 这是只做空的理由"},
+    {"key": "24", "alias": "G-BEAR-GATE", "name": "大结构回撤门控 dd ≤ −30%",
+     "where": BEAR1H + ":571 big_drawdown / :602 gate_open",
+     "what": "自上一个<b>已确认</b> 4h 超周期摆动高回撤 ≤ −30% 才放行；"
+             "live 带（未确认）不参与，数据不足 fail-closed（关门）。",
+     "line": "只在大结构已经跌下来的熊市段出手；2026 门控后 23 笔、无门控 44 笔 "
+             "（+463.7U vs +377.5U），门控同时挡住 2025 的假信号"},
+    {"key": "25", "alias": "G-BEAR-VOL", "name": "30m 放量出场（不是止盈）",
+     "where": "thesis.py:3118 _bear_vol_exit",
+     "what": "30m 桶量（两根 15m v 之和）≥ 前 48 根 30m 最大量 → 该 30m 收盘平。"
+             "无固定止盈、无时间闸。",
+     "line": "砸盘最狠的那根 30m 往往也是量能最大的一根 —— 放量出场就是「跌透了就走」；"
+             "新增跌幅止盈（4h&gt;5% / 1h&gt;2500 点）实测 2026 零触发、能触发的阈值全部更差"},
+])
+
+LINKS["S-BEAR1H"] = {
+    "gates": ["G-BEAR-BG", "G-BEAR-GATE", "G-BEAR-VOL"],
+    "params": [row[6] for row in BEAR_1H_SHORT_ROWS],
+    "backgrounds": ["B-DOWNTREND"],
+    "signals": ["SIG-LIMIT-SELL", "PX-STOP", "PX-R"],
+}
+
+# ====================================================================== #
 # 第 15 个决策点（S-CHANPB）搬家了：**它现在住在 strategy_doc_more.json**
 #
 # 2026-12-15：这条策略已经进塔（tower = "chan_pb"，与 account_flow.js 的
@@ -892,7 +1093,7 @@ def code_baseline() -> str:
 SYNC_ITEMS: List[Dict[str, Any]] = [
     {"item": "三引线影线门槛 0.10（A、B 两根）", "code": PP + ":2299 / :2324",
      "doc": "触发判据 ①②", "status": "已同步"},
-    {"item": "三引线扫新低回看 sweep_lookback_bars=2", "code": PP + ":2339 / :2381",
+    {"item": "三引线扫新低回看 sweep_lookback_bars=2", "code": PP + ":2506 / :2584",
      "doc": "触发判据 ④", "status": "已同步"},
     {"item": "三引线口袋判据 A.low < B.low ≤ A.low+20", "code": PP + ":2384",
      "doc": "触发判据 ⑤", "status": "已同步"},
@@ -907,7 +1108,7 @@ SYNC_ITEMS: List[Dict[str, Any]] = [
     {"item": "EMA 候选线由近到远 + 最后一根必须是拒绝根", "code": PP + ":2646-2666",
      "doc": "触发判据 第一步", "status": "已同步"},
     {"item": "闸门 25 道（1~7 形态 / 8~20 各执行链自有 / L1~L5 链路闸）",
-     "code": PP + ":2901 / " + ENGULF + ":587 / " + BS + ":345 / " + FBK + ":214 / " + SIG + ":32",
+     "code": PP + ":2901 / " + ENGULF + ":587 / " + BS + ":345 / " + FBK + ":237 / " + SIG + ":32",
      "doc": "闸门矩阵", "status": "已同步"},
     # ============ 2026-12-11 扩充后新增的核对条目 ============
     {"item": "15 个决策点与账户流场塔位逐一对齐（12 格 + 3 条非塔链）",
@@ -929,15 +1130,15 @@ SYNC_ITEMS: List[Dict[str, Any]] = [
      "code": BS + ":369 / :66",
      "doc": "1h 跌破/突破 · 触发判据", "status": "已同步"},
     {"item": "反包延续：开关单一判据 + 标签向下取整到整点",
-     "code": FBK + ":88 / :214",
+     "code": FBK + ":102 / :237",
      "doc": "区间反包延续 · 修过的两个静默洞", "status": "已同步"},
     {"item": "唐奇安 150/75 且 exit_m < entry_n 有守卫",
      "code": DON + ":87-94",
      "doc": "1h 唐奇安 · 口径", "status": "已同步"},
     {"item": "剥头皮是回退分支（不是默认策略），两条信号阈值",
-     "code": ENG + ":5213 / " + SIG + ":32 / :62",
+     "code": ENG + ":5663 / " + SIG + ":32 / :62",
      "doc": "剥头皮 · 背景", "status": "已同步"},
-    {"item": "净 R = (平仓价−入场价)×方向 / 1R", "code": ENG + ":2828",
+    {"item": "净 R = (平仓价−入场价)×方向 / 1R", "code": ENG + ":3054",
      "doc": "R 是怎么算的", "status": "已同步"},
     # ============ 2026-12-14 新增：「15m回调通道多」的三条核对 ============
     {"item": "15m回调通道多 定稿参数表（13 行）与 production_params() 逐项对值",
@@ -970,13 +1171,13 @@ def build_sync() -> Dict[str, Any]:
 RDOC: List[Dict[str, Any]] = [
     {"h": "1R 是什么",
      "b": "<p><b>1R = |入场价 − 止损价|</b>。它不是固定金额，是这笔交易"
-          "「亏一次要亏多少」的度量。<code>" + ENG + ":2821</code> "
+          "「亏一次要亏多少」的度量。<code>" + ENG + ":3047</code> "
           "<code>_risk = abs(entry − stop)</code>。</p>"
           "<p>生产里 1R 由<b>结构位与波动率共同</b>决定："
           "<code>1R = max(15m 左侧结构位距离, k_stop × vol5_median)</code>，"
           "杠杆是<b>结果</b>不是输入（甲方案，2026-12-04）。</p>"},
     {"h": "净 R 怎么算",
-     "b": "<p><code>" + ENG + ":2828</code>：</p>"
+     "b": "<p><code>" + ENG + ":3054</code>：</p>"
           "<pre>_net_r = ( (平仓价 − 入场价) × 方向系数 ) / 1R&#10;"
           "方向系数：做多 +1，做空 −1</pre>"
           "<p>★ 平仓价<b>未知</b>时（对账发现交易所已无仓、又查不到成交价）："

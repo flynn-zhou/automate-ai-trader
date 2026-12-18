@@ -1317,7 +1317,23 @@ WINDOW_START_TAGS = (TAG_BREAKOUT, TAG_REVERSAL)
 #:
 #: ★ 回测对照时请把本元组与下面的 `ENGULF_SHORT_ENABLED` 一起当变量，
 #:   否则无法把"三引线变差"与"反包做空变差"分开归因。
-ENABLED_KINDS = (KIND_WICKS, KIND_INVERSE_V, KIND_EMA_REJECT)
+#:
+#: ★★★ 2026-12-17（用户裁决 S1）：STOP 追突破族（逆向倒V / 中继EMA多次拒绝）
+#:   **暂停实盘、下线重新研究**；只留三引线（LIMIT 反转族）。
+#:
+#:   依据 reports/strategy_game_theory_analysis_2026-12-17.md（48 笔回放）：
+#:     · STOP 族 19 笔：毛 −3.04R / 净 −5.46R（胜率 21%，每笔费 0.11R）
+#:     · LIMIT 族 29 笔：毛 +2.99R / 净 +0.16R（唯一费后正期望是 15m反包K）
+#:     · trend 家族净 −5.02R，其中 down STOP 15 笔净 −5.62R
+#:   用户原话：「S1：暂停，下线重新研究！」「我们就是上线跑不成熟的策略用来
+#:   跑通系统，目的不是赚钱」。
+#:
+#:   ★ 下线 ≠ 删除：探测器/状态机/测试全保留（已验收资产），只是不再从生产
+#:     计划源启用。生产走 `plans()` → `kinds=ENABLED_KINDS`，并在 RETIRED_KINDS
+#:     里逐个补 `<kind>:已下线` 统计（策略塔显示「已下线」而不是「空转」）。
+#:   ★ 要重新上线：把形态从 `RETIRED_KINDS` 挪回本元组一处即可（注意
+#:     `PATTERN_SPEC` 仍保留它的方向/类型，挪回来直接生效）。
+ENABLED_KINDS = (KIND_WICKS,)
 
 #: ★★ 2026-12-14（T261 P0 修复）：KIND_MPIN **不能**放进 ENABLED_KINDS。
 #:
@@ -1428,11 +1444,24 @@ def standalone_enabled(kind: Any) -> bool:
 #:    即使 T175 全样本 t=-4.67（最确定的负贡献），也**不关、也不降到 0.25**。
 #:    理由仍是上面那条：当前目标是跑通路径/攒样本，不是正期望。
 #:    裁决落在两处：`RETIRED_KINDS` 保持空 + `POSITION_MULT[KIND_WICKS]=0.5`。
-RETIRED_KINDS: tuple = ()
+#:
+#: ★★★ 2026-12-17 用户裁决 S1：「S1：暂停，下线重新研究！」
+#:   STOP 追突破族两条（逆向倒V / 中继EMA多次拒绝）从 `ENABLED_KINDS` 摘到
+#:   这里 → `plan_source.plans()` 自动补 `<kind>:已下线` 统计；塔位 retired。
+#:   三引线照 12-08 裁决继续跑（不在下线名单里）。
+#:   区间反包延续（fbk_continue）也是 STOP 族，另有自己的开关：见
+#:   `fbk_continue.OFFLINE`（同一个 S1 裁决，两处都写清）。
+RETIRED_KINDS: tuple = (KIND_INVERSE_V, KIND_EMA_REJECT)
 
-#: 当前没有下线形态。留空字典而不是删掉，是因为 `plan_source.plans()` 会
-#: 遍历它补 `已下线` 统计 —— 删掉要改两处，留空是一处。
-RETIRED_REASON: Dict[str, str] = {}
+#: 每个下线形态的原因（UI 要显示）。★ 与 `RETIRED_KINDS` 一一对应。
+RETIRED_REASON: Dict[str, str] = {
+    KIND_INVERSE_V: ("2026-12-17 用户裁决 S1：STOP 追突破族暂停、下线重新研究"
+                     "（回放 19 笔毛 −3.04R / 净 −5.46R；"
+                     "见 reports/strategy_game_theory_analysis_2026-12-17.md）"),
+    KIND_EMA_REJECT: ("2026-12-17 用户裁决 S1：STOP 追突破族暂停、下线重新研究"
+                      "（回放 19 笔毛 −3.04R / 净 −5.46R；"
+                      "见 reports/strategy_game_theory_analysis_2026-12-17.md）"),
+}
 
 #: ★★ 分策略**仓位系数**（2026-12-08 用户口径）。
 #:
@@ -1962,6 +1991,18 @@ class PlanContext:
         """同时更新序列与时间戳索引 —— 这两个必须同步，分开改会静默失效。"""
         self._h1 = sorted((_norm(b) for b in (bars_1h or ())), key=lambda b: b.ts)
         self._h1_ts = [b.ts for b in self._h1]
+
+    @property
+    def bars_1h(self) -> List[Any]:
+        """1h 序列（只读公开名）。
+
+        ★ 2026-12-17 修复：`set_bars_1h` 存的是 `_h1`，此前**没有** `bars_1h`
+          属性，而 `plan_source._bear_1h_short_plans` 写的是
+          `getattr(ctx, "bars_1h", ())` → 恒为 () → 新策略每轮 `:no_bars`、
+          上线后 0 次真实扫描（测试用 SimpleNamespace(bars_1h=…) 绕过了真类）。
+          这里让公开名真实存在；其它 1h 读取（`_h1` / `_h1_index` 等）不动。
+        """
+        return self._h1
 
     def set_bars_5m(self, bars_5m: Sequence[Any]) -> None:
         self.bars5 = [_norm(b) for b in (bars_5m or ())]

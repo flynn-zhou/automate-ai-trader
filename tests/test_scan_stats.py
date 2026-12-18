@@ -110,18 +110,22 @@ def test_plan_source_给已下线补统计():
         "`plans()` 不再给已下线形态补统计 → 界面上「已下线」与「空转」同形")
 
 
-def test_三条形态都已上生产():
-    """★ 钉住 2026-12-03 的用户裁决：不管期望，先让系统把路径跑通。
+def test_STOP族已下线_三引线仍在生产():
+    """★ 钉住 2026-12-17 用户裁决 S1：「S1：暂停，下线重新研究！」
 
-    用户原话：「不管是不是正期望，先跑着……亏也要让系统跑出来，
-    各个策略的角落走到最好……先把各种路径跑通再说！」
-    倒V / 三引线 / EMA 三条都要在 `ENABLED_KINDS` 里。
+    2026-12-03 的「三条形态全部上生产」裁决被 S1 部分推翻：
+      · 倒V / 中继EMA拒绝（STOP 追突破族）→ 进 `RETIRED_KINDS`，不再产出计划；
+      · 三引线（LIMIT 反转族）→ 仍在 `ENABLED_KINDS`（12-08 裁决「三引线不关」）。
+    依据 reports/strategy_game_theory_analysis_2026-12-17.md：STOP 族回放 19 笔
+    毛 −3.04R / 净 −5.46R，趋势家族净 −5.02R；LIMIT 族 29 笔净 +0.16R。
 
-    要下线就必须同时改这里并写清理由 —— 这正是本测试的用途：
-    让「悄悄摘掉一条形态」变成一件会红的事。
+    要重新上线/下线就必须同时改这里并写清理由 —— 让「悄悄改策略集合」变红。
     """
-    for kind in (P.KIND_WICKS, P.KIND_INVERSE_V, P.KIND_EMA_REJECT):
-        assert kind in P.ENABLED_KINDS, "%s 不在启用集合里（这是用户明确要求的）" % kind
-    assert set(P.ENABLED_KINDS) == {
-        P.KIND_WICKS, P.KIND_INVERSE_V, P.KIND_EMA_REJECT}, (
-        "启用集合出现了未登记的新形态，请连带更新注释与本测试")
+    assert set(P.ENABLED_KINDS) == {P.KIND_WICKS}, (
+        "S1 之后启用集合只剩三引线；新增/恢复形态请连带更新注释与本测试")
+    assert set(P.RETIRED_KINDS) == {
+        P.KIND_INVERSE_V, P.KIND_EMA_REJECT}, (
+        "S1 下线名单应正好是倒V / EMA拒绝（区间反包延续另有 fbk_continue.OFFLINE）")
+    for kind in P.RETIRED_KINDS:
+        assert "S1" in P.RETIRED_REASON.get(kind, "") and "2026-12-17" in P.RETIRED_REASON[kind], (
+            "%s 的下线原因没写清裁决" % kind)

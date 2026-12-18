@@ -63,21 +63,20 @@
   var CHANNELS = [
     { key: "tri_dn", name: "下跌三引线", match: "下跌三引线", scan: "下跌三引线" },
     { key: "tri_up", name: "上涨三引线", match: "上涨三引线", scan: "上涨三引线" },
-    /* ★★ 2026-12-03（第二次裁决）：倒V / EMA拒绝 **重新上线**。
-     *   用户原话：「不管是不是正期望，先跑着……亏也要让系统跑出来，
-     *   各个策略的角落走到最好，亏损也会考验系统止损是不是对的……
-     *   先把各种路径跑通再说！」
-     *
-     *   所以这 4 格不再是 `retired`，恢复成正常通道。
-     *   统计结论没变（n=9/5，CI 跨 0，只能写「无法判定」）——
-     *   变的是目标：现在要验证的是**执行侧能不能正确走完各条路径**，
-     *   而不是期望值。`retired` 机制保留，下次要下线照原样填 true 即可。 */
-    { key: "v_dn", name: "下跌逆向倒V", match: "下跌逆向倒V", scan: "下跌逆向倒V" },
-    { key: "v_up", name: "上涨逆向倒V", match: "上涨逆向倒V", scan: "上涨逆向倒V" },
-    { key: "ema_dn", name: "下跌中继EMA", match: "下跌中继EMA", scan: "下跌中继EMA" },
-    { key: "ema_up", name: "上涨中继EMA", match: "上涨中继EMA", scan: "上涨中继EMA" },
+    /* ★★ 2026-12-17（用户裁决 S1）：STOP 追突破族**暂停实盘、下线重新研究**。
+     *   用户原话：「S1：暂停，下线重新研究！」
+     *   依据 reports/strategy_game_theory_analysis_2026-12-17.md：STOP 族 19 笔
+     *   毛 −3.04R / 净 −5.46R；区间反包延续 6 笔毛 −3.14R / 净 −4.14R。
+     *   倒V / EMA拒绝 → `retired: true`（与 pending_plan.RETIRED_KINDS 对应，
+     *   服务端仍会给 `<kind>:已下线` 统计）；区间反包延续 → 服务端
+     *   `fbk_continue.OFFLINE` + `反包tag:已下线`。重新上线时两处同步去掉即可。
+     *   三引线（LIMIT 反转族）照 12-08 裁决继续跑，不在这份下线名单里。 */
+    { key: "v_dn", name: "下跌逆向倒V", match: "下跌逆向倒V", scan: "下跌逆向倒V", retired: true },
+    { key: "v_up", name: "上涨逆向倒V", match: "上涨逆向倒V", scan: "上涨逆向倒V", retired: true },
+    { key: "ema_dn", name: "下跌中继EMA", match: "下跌中继EMA", scan: "下跌中继EMA", retired: true },
+    { key: "ema_up", name: "上涨中继EMA", match: "上涨中继EMA", scan: "上涨中继EMA", retired: true },
     { key: "engulf", name: "15m反包K", match: "反包K", scan: "15m反包K" },
-    { key: "fbk", name: "区间反包延续", match: "反包延续", scan: "反包tag" },
+    { key: "fbk", name: "区间反包延续", match: "反包延续", scan: "反包tag", retired: true },
     /* ★★ 2026-12-08（用户实测：1h 那条策略做多那一半在塔上是盲区）。
      *
      *   1h 策略（`break_support`）是**双向**的，产出两个 kind：
@@ -145,7 +144,20 @@
      *     但它在生产里**真的出单** —— 「不进 detect_all」不等于「不在跑」，
      *     这两件事在这个分支上必须分清。 */
     { key: "chan_pb", name: "15m回调通道多", match: "回调通道多",
-      scan: "15m回调通道多", okKey: "扫描总数" }
+      scan: "15m回调通道多", okKey: "扫描总数" },
+    /* ★★ 2026-12-16：新增第 13 格 —— 熊市1h反弹ema200做空（bear_1h_short）。
+     *
+     *   独立策略：kind 固定为「熊市1h反弹ema200做空」，只做空，参数冻结在
+     *   bear_1h_short.production_params()。2026-12-16 用户裁决单独上线（§6 未达标）。
+     *
+     *   ★ match 取「熊市1h反弹」（name 的中间段）：
+     *     · 与其它 12 格两两互不包含（tests/test_web_strategy_sync_1216.py 真算）；
+     *     · 决策流文本里若省略 ema200 后缀也能命中。
+     *   ★ scan 用整个 kind（「熊市1h反弹ema200做空」）：plan_source 的统计键是
+     *     「<kind>:扫描总数 / 信号 / 门控关闭 / 产出」，前缀就是 kind 全串。
+     *   ★ okKey 指向 <kind>:扫描总数 这个键（这条不走 detect_all，没有 :ok 键）。 */
+    { key: "bear_1h_short", name: "熊市1h反弹ema200做空", match: "熊市1h反弹",
+      scan: "熊市1h反弹ema200做空", okKey: "扫描总数" }
   ];
 
   /* 拒绝原因 → 人话。处置完全不同，所以必须分开显示：
@@ -187,7 +199,16 @@
      *   否则「按另一套周期在算」这种失效在页面上完全隐身。
      *   后者是**不变量被破**（时间戳与下标指向不同桶）→ 当轮不产单。 */
     "确认退回15m": "确认退回 15m（缺 5m 数据·降级）",
-    "时间戳与下标不一致": "时间戳与下标不一致（不变量被破）"
+    "时间戳与下标不一致": "时间戳与下标不一致（不变量被破）",
+    /* ★★ 2026-12-16：熊市1h反弹ema200做空（bear_1h_short）自己的原因词。 */
+    bear_vol_spike: "30m 放量出场",
+    "门控关闭": "大结构门控关闭（回撤未达 30%）",
+    "非整点收盘": "非整点收盘（等 1h 收盘再判）",
+    "15m不连续": "15m 序列不连续",
+    "1h对账失败": "1h 与 15m 对账失败（不产单）",
+    "1h时间倒挂": "1h 时间倒挂",
+    "止损不合法": "止损不合法（stop ≤ entry）",
+    "信号": "信号成立"
   };
 
   /* 火花线的分桶：最近 SPARK_H 小时切成 SPARK_N 桶。
@@ -558,7 +579,7 @@
       var cell = document.createElement("div");
       cell.className = "ft-cell ft-" + (retired ? "retired" : state);
       cell.title = (c.name
-        + (retired ? "｜已下线（120 天窗口内样本不足，无法评估）"
+        + (retired ? "｜已下线（暂停实盘；原因见 reports/strategy_game_theory_analysis_2026-12-17.md）"
                    : (last ? "｜最近 " + fmtTs(last.ts) + "｜今日 " + today + " 条｜"
                              + String(last.reason || "").slice(0, 140)
                            : "｜6 小时内无决策"))
